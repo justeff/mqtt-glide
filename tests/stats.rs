@@ -16,7 +16,7 @@ async fn client(url: String, id: &str, sink_capacity: usize) -> (MqttClient, mps
         .client_id(id)
         .expect("client id")
         .inbound_sink(tx)
-        .reconnect(StandardReconnectPolicy::new(
+        .reconnect(StandardReconnectPolicy::backoff(
             Duration::from_millis(20),
             Duration::from_millis(100),
         ))

@@ -92,8 +92,8 @@ struct BuilderConfig {
 /// Fluent builder that applies defaults and connects (spawns the connection driver).
 ///
 /// Defaults (when not overridden):
-/// - reconnect: [`StandardReconnectPolicy::default`] (1 s between attempts, 30 s after repeated
-///   auth failures or a session takeover); the first connect still fails at once with `Err`
+/// - reconnect: [`StandardReconnectPolicy::default`] (backoff from 1 s, doubling up to 30 s, with
+///   jitter); the first connect still fails at once with `Err`
 /// - lifecycle: [`crate::NoopLifecycle`]
 /// - credentials: [`AnonymousCredentials`] (CONNECT without username/password)
 /// - `client_id`: [`ClientId::from_prefix`]`("glide")` when `options.client_id` is `None`
@@ -715,7 +715,7 @@ mod tests {
         struct AlwaysReconnect;
 
         impl ReconnectPolicy for AlwaysReconnect {
-            fn delay_after(&self, outcome: &ConnectionOutcome) -> Option<Duration> {
+            fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &crate::ReconnectContext) -> Option<Duration> {
                 match outcome {
                     ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
                     _ => Some(Duration::from_millis(20)),

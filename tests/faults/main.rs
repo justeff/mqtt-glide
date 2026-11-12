@@ -31,7 +31,7 @@ use mqtt_glide::testing::FaultProxy;
 struct FastReconnect;
 
 impl ReconnectPolicy for FastReconnect {
-    fn delay_after(&self, outcome: &ConnectionOutcome) -> Option<Duration> {
+    fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &mqtt_glide::ReconnectContext) -> Option<Duration> {
         match outcome {
             ConnectionOutcome::Transport(_) | ConnectionOutcome::Protocol(_) => Some(Duration::from_millis(50)),
             _ => None,

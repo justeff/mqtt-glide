@@ -22,7 +22,8 @@ pub enum AuthError {
     /// Credentials could not be obtained from the provider, or an
     /// [`Authenticator`](crate::Authenticator) could not compute its data (transient upstream failure).
     ///
-    /// Does **not** invalidate cached credentials — reconnect may retry after auth backoff.
+    /// Does **not** invalidate cached credentials; the reconnect policy decides whether to try
+    /// again.
     #[error("credentials provider failed: {0}")]
     Provider(String),
 }

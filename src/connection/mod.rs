@@ -185,8 +185,11 @@ pub struct Connection<H: InboundSink = tokio::sync::mpsc::Sender<crate::codec::I
     tls_load: transport::TlsConfigLoad,
     /// Redirects followed since a connection last ended without one.
     redirects_in_row: u8,
-    /// When the current (or last) session came up.
+    /// When the current session came up; taken when it ends.
     session_up_since: Option<Instant>,
+    /// Attempts in a row handed to the [`ReconnectPolicy`] since a session last stayed up for
+    /// its `stable_after` (see [`crate::ReconnectContext::attempt`]).
+    reconnect_attempt: u32,
 }
 
 impl<H: InboundSink> std::fmt::Debug for Connection<H> {
@@ -233,6 +236,7 @@ impl<H: InboundSink> Connection<H> {
             tls_load: None,
             redirects_in_row: 0,
             session_up_since: None,
+            reconnect_attempt: 0,
         }
     }
 
@@ -355,15 +359,16 @@ impl<H: InboundSink> Connection<H> {
     /// Spawn on a Tokio runtime (for example `tokio::spawn(connection.run())`) and
     /// **await** the returned future — it is not fire-and-forget.
     ///
-    /// Reconnects on transport/protocol loss per [`ReconnectPolicy`]; auth and shutdown stop.
+    /// Connects again after a failed attempt or a lost session as the [`ReconnectPolicy`] says;
+    /// a shutdown stops it.
     ///
     /// Returns `Ok(())` once [`crate::MqttClient::shutdown`] stopped it, whatever the
     /// connection was doing at the time (connected, connecting or waiting to reconnect).
     ///
     /// # Errors
     ///
-    /// The outcome that made the driver stop on its own: the broker refused the credentials,
-    /// or the [`ReconnectPolicy`] gave up after a transport or protocol failure.
+    /// The outcome that made the driver stop on its own: the [`ReconnectPolicy`] gave up after
+    /// it, or an application error (such as a closed inbound sink).
     pub async fn run(mut self) -> Result<(), ConnectionOutcome> {
         // Stops with the driver, however it ends (returned or dropped).
         let _sweeper = AbortOnDrop(tokio::spawn(self.ack_deadlines.sweep()));
@@ -478,9 +483,9 @@ impl<H: InboundSink> Connection<H> {
                 self.run_one_session_from_halves(read_half, write_half, deadline, link)
                     .await
             }
-            Some(Err(outcome)) => self.finish_session(outcome, false).await,
+            Some(Err(outcome)) => self.finish_session(outcome).await,
             None => {
-                self.finish_session(ConnectionOutcome::Shutdown(ShutdownError::Cancelled), false)
+                self.finish_session(ConnectionOutcome::Shutdown(ShutdownError::Cancelled))
                     .await
             }
         }
@@ -529,7 +534,7 @@ impl<H: InboundSink> Connection<H> {
                     self.disconnect_normally(&mut framed_write).await;
                 }
                 return self
-                    .finish_session(ConnectionOutcome::Shutdown(ShutdownError::Cancelled), false)
+                    .finish_session(ConnectionOutcome::Shutdown(ShutdownError::Cancelled))
                     .await;
             }
         };
@@ -584,7 +589,7 @@ impl<H: InboundSink> Connection<H> {
 
         let pending = match subscriptions::snapshot_for_resubscribe(&self.subscription_registry) {
             Ok(filters) => filters,
-            Err(outcome) => return self.finish_session(outcome, false).await,
+            Err(outcome) => return self.finish_session(outcome).await,
         };
 
         // Session Present = 1 after Clean Start = 1 is a broker bug. Reconnecting into the same
@@ -600,7 +605,7 @@ impl<H: InboundSink> Connection<H> {
             )
             .await;
             drop((framed_read, framed_write));
-            return self.finish_session(outcome, false).await;
+            return self.finish_session(outcome).await;
         }
         // No session on the broker: the client MUST discard its own state too
         // ([MQTT-3.2.2-5]), so unacknowledged publishes are not resent. Never-sent ones still go.
@@ -684,7 +689,7 @@ impl<H: InboundSink> Connection<H> {
             // Disconnection, or the broker publishes the Will.
             self.disconnect_normally(&mut framed_write).await;
             return self
-                .finish_session(ConnectionOutcome::Shutdown(ShutdownError::Cancelled), false)
+                .finish_session(ConnectionOutcome::Shutdown(ShutdownError::Cancelled))
                 .await;
         }
         self.state = ConnectionState::Connected;
@@ -797,7 +802,8 @@ impl<H: InboundSink> Connection<H> {
         from_active_session: bool,
         redirect: Option<redirect::ServerRedirect>,
     ) -> SessionDisposition {
-        if from_active_session && redirect::ends_streak(self.session_up_since.map(|since| since.elapsed())) {
+        let session_lasted = self.end_session_clock(from_active_session);
+        if redirect::ends_streak(session_lasted) {
             self.redirects_in_row = 0;
         }
         if let Some(redirect) = redirect
@@ -813,7 +819,36 @@ impl<H: InboundSink> Connection<H> {
             }
             return self.backoff_then_retry(Duration::ZERO).await;
         }
-        self.finish_session(outcome, from_active_session).await
+        self.conclude_session(outcome, from_active_session, session_lasted)
+            .await
+    }
+
+    /// How long the session that just ended was up (`None` if it never got ready), and the
+    /// end of the reconnect streak if that was long enough. Taken once per session end, so a
+    /// stale start time cannot count again.
+    fn end_session_clock(&mut self, from_active_session: bool) -> Option<Duration> {
+        let up_since = self.session_up_since.take();
+        let session_lasted = up_since.filter(|_| from_active_session).map(|since| since.elapsed());
+        if session_lasted.is_some_and(|lasted| lasted >= self.reconnect.stable_after()) {
+            self.reconnect_attempt = 0;
+        }
+        session_lasted
+    }
+
+    /// One more attempt in a row, and the policy's delay for it.
+    fn reconnect_delay(&mut self, outcome: &ConnectionOutcome, session_lasted: Option<Duration>) -> Option<Duration> {
+        self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+        let ctx = crate::client::ReconnectContext::new(self.reconnect_attempt, session_lasted);
+        let delay = self.reconnect.delay_after(outcome, &ctx);
+        if let Some(delay) = delay {
+            tracing::info!(
+                outcome = outcome.category(),
+                attempt = ctx.attempt,
+                ?delay,
+                "reconnecting"
+            );
+        }
+        delay
     }
 
     /// Points the next connection (0x9C) or every later one (0x9D) at the referenced server.
@@ -847,8 +882,20 @@ impl<H: InboundSink> Connection<H> {
         true
     }
 
-    /// Emits `Disconnected`, applies reconnect policy, and decides whether to retry.
-    async fn finish_session(&mut self, outcome: ConnectionOutcome, from_active_session: bool) -> SessionDisposition {
+    /// Emits `Disconnected`, applies reconnect policy, and decides whether to retry, for a
+    /// connection that ended before its session came up.
+    async fn finish_session(&mut self, outcome: ConnectionOutcome) -> SessionDisposition {
+        self.session_up_since = None;
+        self.conclude_session(outcome, false, None).await
+    }
+
+    /// Ends a connection, once it is known whether its session was up and for how long.
+    async fn conclude_session(
+        &mut self,
+        outcome: ConnectionOutcome,
+        from_active_session: bool,
+        session_lasted: Option<Duration>,
+    ) -> SessionDisposition {
         self.count_session_end(&outcome, from_active_session);
         self.redirects_in_row = 0;
         self.state = ConnectionState::Draining;
@@ -862,7 +909,7 @@ impl<H: InboundSink> Connection<H> {
                 self.state = ConnectionState::Stopped;
                 SessionDisposition::Stop(Self::map_final_result(outcome))
             }
-            ConnectionOutcome::Auth(_) => match self.reconnect.delay_after(&outcome) {
+            ConnectionOutcome::Auth(_) => match self.reconnect_delay(&outcome, session_lasted) {
                 None => {
                     if invalidate_credentials {
                         self.invalidate_auth().await;
@@ -884,7 +931,7 @@ impl<H: InboundSink> Connection<H> {
                 }
             },
             ConnectionOutcome::Transport(_) | ConnectionOutcome::Protocol(_) => {
-                match self.reconnect.delay_after(&outcome) {
+                match self.reconnect_delay(&outcome, session_lasted) {
                     None => {
                         self.state = ConnectionState::Stopped;
                         SessionDisposition::Stop(Err(outcome))

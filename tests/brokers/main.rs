@@ -40,7 +40,7 @@ use helpers::{
 struct TransportOnlyReconnect;
 
 impl ReconnectPolicy for TransportOnlyReconnect {
-    fn delay_after(&self, outcome: &ConnectionOutcome) -> Option<Duration> {
+    fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &mqtt_glide::ReconnectContext) -> Option<Duration> {
         match outcome {
             ConnectionOutcome::Transport(_) | ConnectionOutcome::Protocol(_) => Some(Duration::from_millis(100)),
             _ => None,
@@ -54,7 +54,7 @@ struct CountingTransportReconnect {
 }
 
 impl ReconnectPolicy for CountingTransportReconnect {
-    fn delay_after(&self, outcome: &ConnectionOutcome) -> Option<Duration> {
+    fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &mqtt_glide::ReconnectContext) -> Option<Duration> {
         match outcome {
             ConnectionOutcome::Transport(_) => {
                 self.transport_consults.fetch_add(1, Ordering::SeqCst);
@@ -73,7 +73,7 @@ struct CountingStopOnAuth {
 }
 
 impl ReconnectPolicy for CountingStopOnAuth {
-    fn delay_after(&self, outcome: &ConnectionOutcome) -> Option<Duration> {
+    fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &mqtt_glide::ReconnectContext) -> Option<Duration> {
         match outcome {
             ConnectionOutcome::Auth(_) => {
                 self.auth_consults.fetch_add(1, Ordering::SeqCst);

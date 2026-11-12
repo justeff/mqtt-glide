@@ -14,7 +14,7 @@ async fn client(url: &str, ack_timeout: Duration) -> MqttClient {
     ClientBuilder::new(url)
         .expect("url")
         .discard_inbound()
-        .reconnect(StandardReconnectPolicy::new(
+        .reconnect(StandardReconnectPolicy::backoff(
             Duration::from_millis(20),
             Duration::from_millis(200),
         ))

@@ -258,7 +258,7 @@ A caller that stops waiting earlier (its `ack_timeout` ran out during a long rec
 
 | Setting | Default | Change it when |
 |---------|--------:|----------------|
-| reconnect policy | `StandardReconnectPolicy::default()`: 1 s between attempts, 30 s after repeated auth failures or a session takeover; the first connect fails at once | other delays (`StandardReconnectPolicy::new`), or `NoReconnect` for a one-shot tool whose dropped connection should stay dropped |
+| reconnect policy | `StandardReconnectPolicy::default()`: backoff from 1 s, doubling up to 30 s, with jitter; the first connect fails at once | other bounds (`StandardReconnectPolicy::backoff`), or `NoReconnect` for a one-shot tool whose dropped connection should stay dropped |
 | `client_id` | random UUID | you need session resume across restarts (`.client_id("…")?`) |
 | `clean_start` / `session_expiry` | `true` / unset | same (needs the stable `client_id` too) |
 | `topic_alias_maximum` / `outbound_topic_aliases` | `0` / `0` | long topics published or received often: aliases replace the topic bytes after the first message per connection |
@@ -394,7 +394,7 @@ If the broker refuses a restored filter (for example after an ACL change), the c
 |----------------|------|
 | `CredentialsProvider` | Async `credentials()` before each `CONNECT`; `invalidate()` on CONNECT-level `NotAuthorized` only |
 | `Authenticator` | Enhanced authentication (§4.12): `method()`, async `start()` per `CONNECT` and per re-authentication, an `AuthExchange` answering each broker challenge (`respond`) and checking the broker's final data (`finish`); `invalidate()` like the credentials. See [Enhanced authentication](#enhanced-authentication) |
-| `ReconnectPolicy` | `delay_after(outcome) -> Option<Duration>` (`None` = stop). The outcome of a broker `DISCONNECT` or refused `CONNACK` includes the broker's Reason String (and Server Reference). Ready-made: `StandardReconnectPolicy` + `mark_live()` |
+| `ReconnectPolicy` | `delay_after(outcome, ctx) -> Option<Duration>` (`None` = stop); `ctx` has the attempt in a row and how long the session lasted. The outcome of a broker `DISCONNECT` or refused `CONNACK` includes the broker's Reason String (and Server Reference). Ready-made: `StandardReconnectPolicy` |
 | `LifecycleHook` | Sync `Connected` / `Disconnected` side effects on the driver task; keep short (no await). `ClientBuilder` already waits for the first `Connected`. For async waits use the [`SessionPhase`](https://docs.rs/mqtt-glide/latest/mqtt_glide/enum.SessionPhase.html) watch (`client.session_phase()`, any client) and `client.is_connected()` for a snapshot |
 | `InboundSink` | Injectable inbound handoff; built-ins: `tokio::mpsc`, `OnInboundSink` (`.on_inbound`), `flume` and `async-channel` (features). Custom sinks **MUST** be cancel-safe |
 
@@ -475,7 +475,7 @@ Broader flows live under [`examples/`](examples/) and are the better starting po
 | [`pipeline.rs`](examples/pipeline.rs) | `publish_window` + `.push(Publish::new(..))` / `.drain()` (mixed topics) |
 | [`request_response.rs`](examples/request_response.rs) | `client.requester(topic)` + `request(..).await`, answering with `Publish::reply_to` |
 | [`tls.rs`](examples/tls.rs) | `mqtts://` with system roots, or `TlsConfig` with a private CA, client certificate and ALPN |
-| [`hooks.rs`](examples/hooks.rs) | `CredentialsProvider`, `LifecycleHook`, `mark_live()` |
+| [`hooks.rs`](examples/hooks.rs) | `CredentialsProvider`, `LifecycleHook`, `StandardReconnectPolicy::backoff` |
 | [`graceful_shutdown.rs`](examples/graceful_shutdown.rs) | SIGTERM handling: unsubscribe a shared group, `shutdown()`, drain the channel until it ends |
 
 ### Defaults and semantics
@@ -492,7 +492,7 @@ Broader flows live under [`examples/`](examples/) and are the better starting po
 | `CredentialsProvider::invalidate` | no-op | On `CONNACK` `NotAuthorized` / `BadUserNameOrPassword` and on a broker `DISCONNECT` `NotAuthorized` / `BadAuthenticationMethod`, which brokers also send for an ACL violation with valid credentials; never on a `SUBACK` refusal |
 | `Authenticator::invalidate` | no-op | Same rule as `CredentialsProvider::invalidate`, plus when `AuthExchange::finish` rejects the broker |
 
-`StandardReconnectPolicy::mark_live()`: call once the session is fully ready (typically after subscriptions succeed). The next transport failure then retries immediately (`Duration::ZERO`) once, before falling back to the configured delay; only if the session lasted at least that delay, so a broker that drops every connection right away is not dialled in a loop. Auth failures use the normal delay, then `max_auth_backoff` after a streak (`DEFAULT_AUTH_FAILURE_THRESHOLD`). Credential cache clearing is `CredentialsProvider::invalidate`, not this policy.
+`StandardReconnectPolicy`: each failed attempt in a row doubles the delay from the first one up to the maximum (1 s and 30 s by default), of which a random half is waited, so a fleet does not redial a recovering broker in lockstep. A session that stayed up for the maximum (at most 30 s) ends the streak, and its loss is redialled within the first delay. Rate limits, quotas, bans (CONNACK 0x8A, 0x97, 0x9F; DISCONNECT 0x9F) and a session takeover wait half to all of the maximum at once. After an outage the client may return up to the maximum after the broker; a publish that waits longer than its `ack_timeout` fails with `PublishTimeout`. Credential cache clearing is `CredentialsProvider::invalidate`, not this policy.
 
 Custom `InboundSink` cancel safety: built-ins (`tokio::mpsc`, `OnInboundSink`, `flume`, `async-channel`) are fine. If you implement `InboundSink`, dropping `send()` before `Ok(())` **MUST** mean the message was not accepted by your consumer. On shutdown the driver may drop a pending send and will withhold `PUBACK` in that case. `.on_inbound` runs on the connection read task; keep the handler short or use a channel sink.
 

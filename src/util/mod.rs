@@ -31,6 +31,12 @@ pub(crate) fn extend_deadline(deadline: tokio::time::Instant, extra: Duration) -
     deadline.checked_add(extra).unwrap_or(deadline + FAR_FUTURE)
 }
 
+/// A uniform random number in `0.0..=1.0`, for jitter (from the v4 UUID generator the crate
+/// already has, so no extra dependency).
+pub(crate) fn random_unit() -> f64 {
+    uuid::Uuid::new_v4().as_u64_pair().0 as f64 / u64::MAX as f64
+}
+
 /// About 30 years, as Tokio's own timers use for a deadline that does not fit.
 const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
 

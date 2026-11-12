@@ -19,7 +19,7 @@ async fn client(url: &str, id: &str) -> (MqttClient, mpsc::Receiver<InboundMessa
         .client_id(id)
         .expect("client id")
         .inbound_sink(tx)
-        .reconnect(StandardReconnectPolicy::new(
+        .reconnect(StandardReconnectPolicy::backoff(
             Duration::from_millis(20),
             Duration::from_millis(200),
         ))
@@ -196,7 +196,7 @@ async fn a_dropped_client_reconnects_resubscribes_and_its_will_goes_out() {
         .expect("client id")
         .will("status/device", "offline")
         .inbound_sink(tx)
-        .reconnect(StandardReconnectPolicy::new(
+        .reconnect(StandardReconnectPolicy::backoff(
             Duration::from_millis(20),
             Duration::from_millis(200),
         ))
@@ -365,7 +365,7 @@ async fn a_client_whose_session_was_taken_over_does_not_take_it_back() {
         .client_id("vcom-dispatch")
         .expect("client id")
         .discard_inbound()
-        .reconnect(StandardReconnectPolicy::new(
+        .reconnect(StandardReconnectPolicy::backoff(
             Duration::from_millis(20),
             Duration::from_secs(5),
         ))
@@ -409,7 +409,7 @@ async fn persistent_client(url: &str, id: &str) -> (MqttClient, mpsc::Receiver<I
         .client_id(id)
         .expect("client id")
         .inbound_sink(tx)
-        .reconnect(StandardReconnectPolicy::new(
+        .reconnect(StandardReconnectPolicy::backoff(
             Duration::from_millis(20),
             Duration::from_millis(200),
         ))

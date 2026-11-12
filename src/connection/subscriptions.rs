@@ -234,8 +234,7 @@ pub(crate) fn restore_retry_delay(attempt: u32) -> Duration {
     let full = RESTORE_RETRY_FIRST
         .saturating_mul(1 << attempt.min(16))
         .min(RESTORE_RETRY_MAX);
-    let random = uuid::Uuid::new_v4().as_u64_pair().0 as f64 / u64::MAX as f64;
-    full.mul_f64(0.5 + random / 2.0)
+    full.mul_f64(0.5 + crate::util::random_unit() / 2.0)
 }
 
 /// Returns whether a SUBACK reason code grants a subscription.

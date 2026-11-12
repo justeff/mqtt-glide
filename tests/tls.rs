@@ -277,7 +277,7 @@ async fn certificate_files_are_read_again_on_reconnect() {
     let client = ClientBuilder::new(proxy.url("localhost"))
         .expect("url")
         .options(|o| o.tls(tls).connect_timeout(TIMEOUT))
-        .reconnect(StandardReconnectPolicy::new(
+        .reconnect(StandardReconnectPolicy::backoff(
             Duration::from_millis(20),
             Duration::from_millis(200),
         ))

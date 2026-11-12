@@ -1,10 +1,10 @@
-//! Extension hooks: `CredentialsProvider`, `LifecycleHook`, `StandardReconnectPolicy::mark_live`.
+//! Extension hooks: `CredentialsProvider`, `LifecycleHook`, `StandardReconnectPolicy`.
 //!
 //! - `credentials()` runs before each `CONNECT` (async; return username + password).
 //! - `invalidate()` runs on CONNECT-level `NotAuthorized` only (never SUBACK ACL).
 //! - `on_lifecycle` runs on the driver task for Connected / Disconnected side effects
 //!   (keep it short — prefer the `SessionPhase` watch for readiness checks).
-//! - `mark_live()` arms one immediate transport retry after the session is fully ready.
+//! - `StandardReconnectPolicy::backoff` sets the first and the longest reconnect delay.
 //!
 //! ```shell
 //! MQTT_GLIDE_BROKER=mqtt://127.0.0.1:1883 cargo run --example hooks
@@ -58,25 +58,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let broker = std::env::var("MQTT_GLIDE_BROKER").unwrap_or_else(|_| "mqtt://127.0.0.1:1883".into());
     let (tx, _rx) = mpsc::channel(256);
 
-    let policy = StandardReconnectPolicy::new(
-        Duration::from_secs(3),   // transport / protocol delay
-        Duration::from_secs(300), // auth-streak backoff cap
-    );
+    // Doubles from 3 s up to 5 min, of which a random half is waited.
+    let policy = StandardReconnectPolicy::backoff(Duration::from_secs(3), Duration::from_secs(300));
 
     let client = ClientBuilder::new(&broker)?
         .credentials(TokenProvider {
             token: Arc::new(Mutex::new("initial-token".into())),
         })
-        .reconnect(policy.clone())
+        .reconnect(policy)
         .lifecycle(LogLifecycle)
         .inbound_sink(tx)
         .connect()
         .await?;
 
     client.subscribe([("sensors/+/temp", QoS::AtLeastOnce)]).await?;
-
-    // Session fully ready — next transport blip retries immediately once.
-    policy.mark_live();
 
     client
         .publish("sensors/room1/temp", "22.5")

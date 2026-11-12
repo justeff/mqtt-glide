@@ -162,7 +162,7 @@ async fn auth_failure_reconnect_replenishes_channel_before_invalidate() {
         invalidations: Arc::clone(&invalidations),
         release: Arc::clone(&release),
     };
-    let policy = StandardReconnectPolicy::new(Duration::from_millis(300), Duration::from_secs(5));
+    let policy = StandardReconnectPolicy::backoff(Duration::from_millis(300), Duration::from_secs(5));
 
     let options = local_options(port, "invalidate-order").connect_timeout(Duration::from_secs(1));
     let (tx, _rx) = mpsc::channel(4);
@@ -266,7 +266,7 @@ async fn clean_start_session_present_stops_without_reconnect() {
     let options = local_options(port, "desync-clean")
         .clean_start(true)
         .connect_timeout(Duration::from_secs(1));
-    let policy = StandardReconnectPolicy::new(Duration::from_millis(50), Duration::from_secs(1));
+    let policy = StandardReconnectPolicy::backoff(Duration::from_millis(50), Duration::from_secs(1));
     let (tx, _rx) = mpsc::channel(4);
     let mut started = TestClient::spawn(options, static_credentials(), policy, tx);
 
@@ -387,7 +387,7 @@ async fn lost_session_resubscribes_on_reconnect() {
         .clean_start(false)
         .session_expiry(Some(Duration::from_secs(60)))
         .connect_timeout(Duration::from_secs(1));
-    let policy = StandardReconnectPolicy::new(Duration::from_millis(50), Duration::from_secs(1));
+    let policy = StandardReconnectPolicy::backoff(Duration::from_millis(50), Duration::from_secs(1));
     let (tx, _rx) = mpsc::channel(4);
     let started = TestClient::connected(options, static_credentials(), policy, tx).await;
     started
@@ -697,7 +697,7 @@ async fn broker_disconnect_during_resubscribe_keeps_its_reason() {
     })
     .await;
 
-    let policy = StandardReconnectPolicy::new(Duration::from_millis(20), Duration::from_secs(30));
+    let policy = StandardReconnectPolicy::backoff(Duration::from_millis(20), Duration::from_secs(30));
     let (tx, _rx) = mpsc::channel(4);
     let mut started = TestClient::connected(local_options(port, "taken-over"), static_credentials(), policy, tx).await;
     started
@@ -829,7 +829,7 @@ async fn not_authorized_during_resubscribe_invalidates_credentials() {
     let credentials = CountingInvalidate {
         invalidations: Arc::clone(&invalidations),
     };
-    let policy = StandardReconnectPolicy::new(Duration::from_millis(20), Duration::from_secs(30));
+    let policy = StandardReconnectPolicy::backoff(Duration::from_millis(20), Duration::from_secs(30));
     let (tx, _rx) = mpsc::channel(4);
     let started = TestClient::connected(local_options(port, "refused-restore"), credentials, policy, tx).await;
     started

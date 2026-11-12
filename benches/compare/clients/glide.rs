@@ -36,7 +36,7 @@ impl CredentialsProvider for BenchCredentials {
 struct NoReconnect;
 
 impl ReconnectPolicy for NoReconnect {
-    fn delay_after(&self, _outcome: &ConnectionOutcome) -> Option<Duration> {
+    fn delay_after(&self, _outcome: &ConnectionOutcome, _ctx: &mqtt_glide::ReconnectContext) -> Option<Duration> {
         None
     }
 }

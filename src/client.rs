@@ -211,20 +211,81 @@ impl CredentialsProvider for AnonymousCredentials {
     }
 }
 
-/// Decides reconnect delay after a connection outcome.
+/// Decides whether and when the driver connects again after a connection attempt or session
+/// ended.
 ///
-/// Return `None` to stop reconnecting (shutdown). For a ready-made fixed-delay /
-/// auth-backoff policy see [`crate::StandardReconnectPolicy`].
+/// The driver keeps the count of attempts in a row and hands it in with [`ReconnectContext`],
+/// so a policy needs no state of its own and one value can serve several clients. The
+/// default is [`crate::StandardReconnectPolicy`] (exponential backoff with jitter).
+///
+/// # Examples
+///
+/// Give up after five failures in a row, otherwise wait a fixed two seconds:
+///
+/// ```
+/// use std::time::Duration;
+/// use mqtt_glide::{ConnectionOutcome, ReconnectContext, ReconnectPolicy};
+///
+/// struct FiveTries;
+///
+/// impl ReconnectPolicy for FiveTries {
+///     fn delay_after(&self, outcome: &ConnectionOutcome, ctx: &ReconnectContext) -> Option<Duration> {
+///         match outcome {
+///             ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
+///             _ if ctx.attempt > 5 => None,
+///             _ => Some(Duration::from_secs(2)),
+///         }
+///     }
+/// }
+///
+/// let ctx = ReconnectContext::new(6, None);
+/// let outcome = ConnectionOutcome::Transport(mqtt_glide::TransportError::Connection("refused".into()));
+/// assert_eq!(FiveTries.delay_after(&outcome, &ctx), None);
+/// ```
 pub trait ReconnectPolicy: Send + Sync {
-    /// Delay before the next connect attempt after `outcome`.
+    /// Delay before the next connect attempt after `outcome`; `None` stops the driver.
     ///
-    /// `None` means stop (no further reconnect).
-    fn delay_after(&self, outcome: &ConnectionOutcome) -> Option<Duration>;
+    /// Not called for a shutdown the application asked for, nor for a broker redirect the
+    /// client follows (it connects to the other server at once).
+    fn delay_after(&self, outcome: &ConnectionOutcome, ctx: &ReconnectContext) -> Option<Duration>;
+
+    /// How long a session must stay up to end a streak of failures: the next
+    /// [`ReconnectContext::attempt`] is 1 again. A session that ends sooner (a broker that
+    /// accepts the connection and drops it) counts as one more attempt in a row.
+    fn stable_after(&self) -> Duration {
+        crate::DEFAULT_MAX_DELAY
+    }
 }
 
 impl<T: ReconnectPolicy + ?Sized> ReconnectPolicy for Arc<T> {
-    fn delay_after(&self, outcome: &ConnectionOutcome) -> Option<Duration> {
-        (**self).delay_after(outcome)
+    fn delay_after(&self, outcome: &ConnectionOutcome, ctx: &ReconnectContext) -> Option<Duration> {
+        (**self).delay_after(outcome, ctx)
+    }
+
+    fn stable_after(&self) -> Duration {
+        (**self).stable_after()
+    }
+}
+
+/// What the driver knows about the attempts in a row when it asks the [`ReconnectPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReconnectContext {
+    /// Attempts in a row that ended, this one included, since a session last stayed up for
+    /// [`ReconnectPolicy::stable_after`] (or since the driver started). 1 for the first.
+    pub attempt: u32,
+    /// How long the session this outcome ended was connected; `None` if the attempt ended
+    /// before the session was ready (dial, CONNACK or subscription restore failed).
+    pub session_lasted: Option<Duration>,
+}
+
+impl ReconnectContext {
+    /// A context, for testing a policy.
+    pub fn new(attempt: u32, session_lasted: Option<Duration>) -> Self {
+        Self {
+            attempt,
+            session_lasted,
+        }
     }
 }
 
@@ -236,7 +297,7 @@ impl<T: ReconnectPolicy + ?Sized> ReconnectPolicy for Arc<T> {
 pub struct NoReconnect;
 
 impl ReconnectPolicy for NoReconnect {
-    fn delay_after(&self, _outcome: &ConnectionOutcome) -> Option<Duration> {
+    fn delay_after(&self, _outcome: &ConnectionOutcome, _ctx: &ReconnectContext) -> Option<Duration> {
         None
     }
 }
@@ -1406,7 +1467,7 @@ mod tests {
     struct ImmediateReconnect;
 
     impl ReconnectPolicy for ImmediateReconnect {
-        fn delay_after(&self, outcome: &ConnectionOutcome) -> Option<Duration> {
+        fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &crate::ReconnectContext) -> Option<Duration> {
             match outcome {
                 ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
                 _ => Some(Duration::ZERO),
@@ -3247,7 +3308,7 @@ mod tests {
         /// Long backoff so the test can observe the disconnected window.
         struct SlowReconnect;
         impl ReconnectPolicy for SlowReconnect {
-            fn delay_after(&self, outcome: &ConnectionOutcome) -> Option<Duration> {
+            fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &crate::ReconnectContext) -> Option<Duration> {
                 match outcome {
                     ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
                     _ => Some(Duration::from_secs(30)),

@@ -61,14 +61,14 @@ impl CredentialsProvider for CountingInvalidate {
 pub struct NoReconnect;
 
 impl ReconnectPolicy for NoReconnect {
-    fn delay_after(&self, _outcome: &ConnectionOutcome) -> Option<Duration> {
+    fn delay_after(&self, _outcome: &ConnectionOutcome, _ctx: &mqtt_glide::ReconnectContext) -> Option<Duration> {
         None
     }
 }
 
 /// Reconnect policy that retries 20 ms after every failure.
 pub fn quick_retry() -> StandardReconnectPolicy {
-    StandardReconnectPolicy::new(Duration::from_millis(20), Duration::from_millis(20))
+    StandardReconnectPolicy::backoff(Duration::from_millis(20), Duration::from_millis(20))
 }
 
 /// URL of a peer broker listening on `127.0.0.1:port`.

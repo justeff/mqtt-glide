@@ -95,7 +95,7 @@ async fn client(
         .client_id("authenticated")
         .expect("client id")
         .authenticator(Arc::clone(authenticator))
-        .reconnect(StandardReconnectPolicy::new(
+        .reconnect(StandardReconnectPolicy::backoff(
             Duration::from_millis(20),
             Duration::from_millis(20),
         ))
@@ -298,7 +298,7 @@ async fn reauthenticate_needs_an_authenticator_and_a_connection() {
     let client = ClientBuilder::new(broker.url())
         .expect("url")
         .authenticator(Arc::clone(&authenticator))
-        .reconnect(StandardReconnectPolicy::new(
+        .reconnect(StandardReconnectPolicy::backoff(
             Duration::from_secs(60),
             Duration::from_secs(60),
         ))
@@ -333,7 +333,7 @@ async fn reauthenticate_does_not_wait_for_the_next_connection() {
         let client = ClientBuilder::new(broker.url())
             .expect("url")
             .authenticator(Arc::clone(&authenticator))
-            .reconnect(StandardReconnectPolicy::new(
+            .reconnect(StandardReconnectPolicy::backoff(
                 Duration::from_secs(60),
                 Duration::from_secs(60),
             ))

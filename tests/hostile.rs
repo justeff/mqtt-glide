@@ -359,7 +359,7 @@ impl Reconnect {
 }
 
 impl ReconnectPolicy for Reconnect {
-    fn delay_after(&self, _outcome: &ConnectionOutcome) -> Option<Duration> {
+    fn delay_after(&self, _outcome: &ConnectionOutcome, _ctx: &mqtt_glide::ReconnectContext) -> Option<Duration> {
         self.0
     }
 }
@@ -999,10 +999,10 @@ async fn reconnect_delay_is_respected(#[case] misbehave: Misbehave) {
     );
 }
 
-/// The documented `StandardReconnectPolicy::mark_live()` on every `Connected` must not turn a
-/// broker that completes the handshake and drops the connection into a busy reconnect loop.
+/// A broker that completes the handshake and drops every connection at once is dialled with
+/// growing delays: a session shorter than `stable_after` does not end the streak.
 #[tokio::test]
-async fn mark_live_after_every_connect_does_not_busy_loop() {
+async fn a_broker_that_drops_every_session_at_once_is_dialled_with_growing_delays() {
     let connects = Arc::new(AtomicUsize::new(0));
     let counter = connects.clone();
     let (port, broker) = evil(move |l| async move {
@@ -1013,34 +1013,24 @@ async fn mark_live_after_every_connect_does_not_busy_loop() {
         }
     })
     .await;
-    let policy = StandardReconnectPolicy::new(Duration::from_millis(300), Duration::from_secs(1));
+    let policy = StandardReconnectPolicy::backoff(Duration::from_millis(300), Duration::from_secs(1));
     let (tx, _rx) = mpsc::channel::<InboundMessage>(16);
-    let (client, connection, mut phase) = connect(
+    let (client, connection, _phase) = connect(
         base_options(port),
         StaticCredentials::new("u", "p"),
-        policy.clone(),
+        policy,
         tx,
         NoopLifecycle,
     )
     .unwrap();
     let run = tokio::spawn(connection.run());
-    let marker = tokio::spawn(async move {
-        while phase.changed().await.is_ok() {
-            if matches!(&*phase.borrow(), SessionPhase::Connected { .. }) {
-                policy.mark_live();
-            }
-        }
-    });
     tokio::time::sleep(Duration::from_secs(3)).await;
     let n = connects.load(Ordering::SeqCst);
     client.shutdown().await.unwrap();
     let _ = timeout(Duration::from_secs(10), run).await;
-    marker.abort();
     broker.abort();
-    assert!(
-        (2..=40).contains(&n),
-        "mark_live defeats the reconnect delay: {n} connects in 3 s with a 300 ms delay"
-    );
+    // At least 0.15, 0.3, 0.5, 0.5, … s apart: 8 connects at most in 3 s.
+    assert!((2..=8).contains(&n), "{n} connects in 3 s");
     assert_no_library_panic();
 }
 
@@ -1489,7 +1479,7 @@ impl Fleet {
             .keep_alive(Duration::from_secs(2))
             .ack_timeout(Duration::from_secs(3))
             .command_channel_capacity(std::num::NonZeroUsize::new(256).unwrap());
-        let policy = StandardReconnectPolicy::new(Duration::from_millis(100), Duration::from_secs(1));
+        let policy = StandardReconnectPolicy::backoff(Duration::from_millis(100), Duration::from_secs(1));
         let (client, connection, _phase) =
             connect(options, StaticCredentials::new("u", "p"), policy, sink, NoopLifecycle).expect("connect wiring");
         (client, tokio::spawn(connection.run()))

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `ReconnectPolicy::delay_after` takes a `ReconnectContext` (the attempt in a row, how long the session lasted), and `stable_after` says when a session ends the streak. Migration: add `_ctx: &ReconnectContext`
+- `StandardReconnectPolicy` holds no state and is `Copy`: `new(delay, max_auth_backoff)` is now `backoff(first, max)`, whose delays grow; `DEFAULT_RECONNECT_DELAY` is `DEFAULT_FIRST_DELAY`, plus `DEFAULT_MAX_DELAY`
+- Reconnects back off: `StandardReconnectPolicy::default()` waits about 1, 2, 4, 8 and 16 s, then 15 to 30 s, instead of 1 s each time, so a fleet no longer redials a recovering broker in lockstep. A session that stayed up 30 s starts over. Rate limits, quotas and bans (CONNACK 0x8A, 0x97, 0x9F; DISCONNECT 0x9F) and a session takeover wait 15 to 30 s at once
+- Auth failures no longer add up over the life of the process: a broker that ends every long session with 0x87 (an expired token) is redialled within a second each time, not after 30 s from the tenth time on
+
+### Removed
+
+- `StandardReconnectPolicy::mark_live` (the driver now sees how long a session lasted), `record_subscribe_auth_failure`, `consecutive_auth_failures`, `with_auth_failure_threshold`, `auth_failure_threshold`, `DEFAULT_AUTH_FAILURE_THRESHOLD` and `DEFAULT_MAX_AUTH_BACKOFF`
+
+### Added
+
+- `ReconnectContext`, `StandardReconnectPolicy::backoff`, `DEFAULT_FIRST_DELAY`, `DEFAULT_MAX_DELAY`
+
 ## [0.5.3] - 2026-11-30
 
 ### Added

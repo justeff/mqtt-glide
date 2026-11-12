@@ -62,7 +62,7 @@ async fn run_returns_observable_result_on_shutdown() {
 struct SlowReconnect;
 
 impl ReconnectPolicy for SlowReconnect {
-    fn delay_after(&self, _outcome: &ConnectionOutcome) -> Option<Duration> {
+    fn delay_after(&self, _outcome: &ConnectionOutcome, _ctx: &crate::ReconnectContext) -> Option<Duration> {
         Some(Duration::from_secs(60))
     }
 }
@@ -193,6 +193,137 @@ async fn a_redirect_while_connecting_does_not_end_the_streak() {
         "the sixth redirect in a row is not followed"
     );
     assert!(connection.redirect_once.is_none());
+}
+
+/// Records what the driver hands the policy and asks for an immediate retry.
+struct RecordingPolicy {
+    calls: std::sync::Mutex<Vec<crate::ReconnectContext>>,
+}
+
+/// How long a session must last to end the streak in the [`RecordingPolicy`] tests.
+const STABLE: Duration = Duration::from_secs(60);
+
+impl ReconnectPolicy for RecordingPolicy {
+    fn delay_after(&self, _outcome: &ConnectionOutcome, ctx: &crate::ReconnectContext) -> Option<Duration> {
+        self.calls.lock().expect("calls").push(*ctx);
+        Some(Duration::ZERO)
+    }
+
+    fn stable_after(&self) -> Duration {
+        STABLE
+    }
+}
+
+impl RecordingPolicy {
+    /// The attempt numbers so far, and whether each ended a session that got ready.
+    fn attempts(&self) -> Vec<(u32, bool)> {
+        let calls = self.calls.lock().expect("calls");
+        calls
+            .iter()
+            .map(|ctx| (ctx.attempt, ctx.session_lasted.is_some()))
+            .collect()
+    }
+}
+
+/// A driver that never dials: the tests below end sessions by hand.
+fn recording_driver(
+    options: ConnectOptions,
+) -> (
+    Arc<RecordingPolicy>,
+    crate::MqttClient,
+    Connection<flume::Sender<InboundMessage>>,
+) {
+    let policy = Arc::new(RecordingPolicy {
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let (tx, _rx) = flume::bounded::<InboundMessage>(4);
+    let (client, connection, _phase) = connect(
+        options,
+        static_test_credentials(),
+        Arc::clone(&policy),
+        tx,
+        NoopLifecycle,
+    )
+    .expect("connect wiring");
+    (policy, client, connection)
+}
+
+fn local_options() -> ConnectOptions {
+    ConnectOptions::new(BrokerUrl::parse("mqtt://127.0.0.1:1883").expect("valid url"))
+}
+
+fn transport_loss() -> ConnectionOutcome {
+    ConnectionOutcome::Transport(TransportError::Connection("reset".into()))
+}
+
+impl Connection<flume::Sender<InboundMessage>> {
+    /// Ends a session that came up `lasted` ago.
+    async fn end_session_after(&mut self, lasted: Duration, outcome: ConnectionOutcome) -> SessionDisposition {
+        self.session_up_since = Instant::now().checked_sub(lasted);
+        self.finish_session_or_redirect(outcome, true, None).await
+    }
+}
+
+/// The driver counts attempts in a row: failed dials, a session the broker drops at once and
+/// one whose subscription restore failed all add one; a session that lasted `stable_after`
+/// starts the count again.
+#[tokio::test]
+async fn reconnect_attempts_count_until_a_session_lasts() {
+    let (policy, _client, mut connection) = recording_driver(local_options());
+    for _ in 0..2 {
+        connection.finish_session(transport_loss()).await;
+    }
+    connection
+        .end_session_after(Duration::from_secs(1), transport_loss())
+        .await;
+    // CONNACK came, the restore failed: not a ready session (the driver's own path for it).
+    connection.session_up_since = Some(Instant::now());
+    connection
+        .finish_session_or_redirect(transport_loss(), false, None)
+        .await;
+    connection.end_session_after(STABLE, transport_loss()).await;
+    connection.finish_session(transport_loss()).await;
+    assert_eq!(
+        policy.attempts(),
+        [(1, false), (2, false), (3, true), (4, false), (1, true), (2, false)]
+    );
+}
+
+/// A broker that ends every long session with 0x87 (an expired token) leaves each reconnect
+/// the first of its streak, however often it happens: the auth outcome does not pile up.
+#[tokio::test]
+async fn a_token_expiring_after_every_long_session_never_escalates() {
+    let (policy, _client, mut connection) = recording_driver(local_options());
+    for _ in 0..12 {
+        let expired = map_broker_disconnect_outcome(&crate::codec::Disconnect {
+            reason_code: crate::codec::DisconnectReasonCode::NotAuthorized,
+            ..crate::codec::Disconnect::default()
+        });
+        assert!(matches!(expired, ConnectionOutcome::Auth(_)));
+        connection.end_session_after(STABLE * 2, expired).await;
+    }
+    assert_eq!(policy.attempts(), vec![(1, true); 12]);
+}
+
+/// A long session ended by a redirect the client follows ends the streak too, though the
+/// policy is not asked about the redirect itself.
+#[tokio::test]
+async fn a_long_session_ended_by_a_followed_redirect_ends_the_streak() {
+    let (policy, _client, mut connection) = recording_driver(local_options().follow_server_redirects(true));
+    for _ in 0..3 {
+        connection.finish_session(transport_loss()).await;
+    }
+    connection.session_up_since = Instant::now().checked_sub(STABLE);
+    let moved = redirect::ServerRedirect {
+        reference: "other.example".into(),
+        permanent: false,
+    };
+    let disposition = connection
+        .finish_session_or_redirect(transport_loss(), true, Some(moved))
+        .await;
+    assert!(matches!(disposition, SessionDisposition::Retry));
+    connection.finish_session(transport_loss()).await;
+    assert_eq!(policy.attempts(), [(1, false), (2, false), (3, false), (1, false)]);
 }
 
 #[tokio::test]

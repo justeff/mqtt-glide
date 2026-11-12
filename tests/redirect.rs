@@ -22,7 +22,7 @@ use tokio::time::timeout;
 struct Immediately;
 
 impl ReconnectPolicy for Immediately {
-    fn delay_after(&self, outcome: &ConnectionOutcome) -> Option<Duration> {
+    fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &mqtt_glide::ReconnectContext) -> Option<Duration> {
         match outcome {
             ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
             _ => Some(Duration::ZERO),
