@@ -1,7 +1,7 @@
 //! Write-half I/O helpers: encode/flush, inbound PUBACK feed, control coalesce, graceful disconnect.
 
 use std::num::NonZeroU16;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -41,6 +41,10 @@ pub(super) enum FlushAbort<'a> {
         /// Set when bytes leave the socket below TLS or WebSocket, which drain their own
         /// buffers inside the flush; `None` on plain TCP.
         socket_written: Option<&'a AtomicBool>,
+        /// Counts flushes that found the socket full and then got bytes out. Room in a full
+        /// send buffer comes only from the broker's TCP acknowledging data, so each count
+        /// proves the broker alive, however long its PINGRESP waits behind the backlog.
+        blocked_progress: &'a AtomicU32,
     },
     /// Graceful DISCONNECT path: do not race already-cancelled tokens; caller bounds with timeout.
     Graceful,
@@ -621,14 +625,24 @@ where
             shutdown_notify,
             stall_limit,
             socket_written,
+            blocked_progress,
         } => {
             // Notes whether the flush got any bytes out since the stall timer last looked.
             let progressed = AtomicBool::new(false);
+            // Set once a poll found the socket full.
+            let blocked = AtomicBool::new(false);
             let flush = std::future::poll_fn(|cx| {
                 let buffered = framed.write_buffer().len();
                 let polled = Sink::<Packet>::poll_flush(std::pin::Pin::new(&mut *framed), cx);
                 if framed.write_buffer().len() < buffered {
                     progressed.store(true, Ordering::Relaxed);
+                    if blocked.load(Ordering::Relaxed) {
+                        blocked_progress.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                // A spent cooperative budget stops the flush too, with room in the socket.
+                if polled.is_pending() && tokio::task::coop::has_budget_remaining() {
+                    blocked.store(true, Ordering::Relaxed);
                 }
                 polled
             });
@@ -638,10 +652,10 @@ where
             if let Some(result) = flush.as_mut().now_or_never() {
                 return result.map_err(map_encode_error);
             }
-            // The socket is full. Keep-alive pings come from this task, so a broker that stops
-            // reading but keeps the connection open is only noticed here. The limit is for a
-            // flush that gets nothing out: a large publish on a slow link takes longer than it
-            // and is no dead broker.
+            // The socket is full, or the task's budget spent. Keep-alive pings come from this
+            // task, so a broker that stops reading but keeps the connection open is only noticed
+            // here. The limit is for a flush that gets nothing out: a large publish on a slow
+            // link takes longer than it and is no dead broker.
             let stalled = async {
                 match stall_limit {
                     Some(limit) => {
@@ -666,10 +680,10 @@ where
                 result = flush => result.map_err(map_encode_error),
                 _ = shutdown_notify.cancelled() => Err(WriteOutcome::Shutdown),
                 _ = cancel.cancelled() => Err(WriteOutcome::Cancelled),
-                () = stalled => Err(WriteOutcome::Transport(TransportError::Connection(format!(
-                    "broker stopped reading: write blocked for {:?}",
-                    stall_limit.unwrap_or_default()
-                )))),
+                () = stalled => Err(WriteOutcome::Transport(TransportError::Unresponsive {
+                    awaited: crate::error::Awaited::WriteProgress,
+                    after: stall_limit.unwrap_or_default(),
+                })),
             }
         }
         FlushAbort::Graceful => framed.flush().await.map_err(map_encode_error),

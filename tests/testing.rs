@@ -661,3 +661,142 @@ async fn closing_clones_of_a_requester_leaves_another_requester_working() {
         .expect("the second requester still gets it");
     assert_eq!(&response.payload[..], b"pong");
 }
+
+/// A client whose broker gets `ack_stall_timeout` 1 s (and `ack_timeout` below it).
+async fn watched_client(url: &str, id: &str, resumable: bool) -> MqttClient {
+    let (tx, _rx) = mpsc::channel(64);
+    ClientBuilder::new(url)
+        .expect("url")
+        .client_id(id)
+        .expect("client id")
+        .inbound_sink(tx)
+        .reconnect(StandardReconnectPolicy::backoff(
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        ))
+        .options(|options| {
+            let options = options
+                .ack_timeout(Duration::from_millis(500))
+                .ack_stall_timeout(Some(Duration::from_secs(1)));
+            if resumable {
+                options.clean_start(false).session_expiry(Some(Duration::from_secs(60)))
+            } else {
+                options
+            }
+        })
+        .connect()
+        .await
+        .expect("connect")
+}
+
+/// A broker that keeps the connection up but never acknowledges a publish: the client ends
+/// the connection after the ack stall timeout (between 1 and 1.5 s here) as unresponsive, and
+/// the caller who would have waited for ever learns that the connection was lost.
+#[tokio::test]
+async fn a_broker_that_drops_a_publish_is_left_after_the_ack_stall_timeout() {
+    use mqtt_glide::{Awaited, ConnectionOutcome, SessionPhase};
+
+    let broker = TestBroker::start().await.expect("broker");
+    let client = watched_client(&broker.url(), "dropped", false).await;
+    let mut phase = client.session_phase();
+    broker.withhold_pubacks(true);
+    let started = tokio::time::Instant::now();
+    let completion = client
+        .publish("t", "x")
+        .qos(QoS::AtLeastOnce)
+        .ack_timeout(None)
+        .start()
+        .await
+        .expect("queued");
+    let ended = tokio::time::timeout(Duration::from_secs(5), completion.wait_for(None))
+        .await
+        .expect("answered");
+    assert!(
+        matches!(ended, Err(ref error) if error.error == AppError::ConnectionLost),
+        "{ended:?}"
+    );
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_millis(900)..Duration::from_millis(2500)).contains(&waited),
+        "{waited:?}"
+    );
+    let outcome = phase
+        .wait_for(|phase| matches!(phase, SessionPhase::Disconnected(_)))
+        .await
+        .expect("phase")
+        .clone();
+    assert!(
+        matches!(
+            outcome,
+            SessionPhase::Disconnected(ConnectionOutcome::Transport(TransportError::Unresponsive {
+                awaited: Awaited::PubAck,
+                ..
+            }))
+        ),
+        "{outcome:?}"
+    );
+}
+
+/// In a resumed session the publish is resent after the stall ([MQTT-4.4.0-1]), and a broker
+/// that drops it on three connections in a row gets it no more: the caller learns it was given
+/// up, maybe delivered.
+#[tokio::test]
+async fn a_publish_left_unanswered_on_three_connections_is_given_up() {
+    let broker = TestBroker::start().await.expect("broker");
+    let client = watched_client(&broker.url(), "poisoned", true).await;
+    broker.withhold_pubacks(true);
+    let completion = client
+        .publish("t", "x")
+        .qos(QoS::AtLeastOnce)
+        .ack_timeout(None)
+        .start()
+        .await
+        .expect("queued");
+    let given_up = tokio::time::timeout(Duration::from_secs(8), completion.wait_for(None))
+        .await
+        .expect("answered");
+    let error = given_up.expect_err("given up");
+    assert_eq!(error.error, AppError::PublishUnanswered);
+    assert!(error.may_have_been_delivered());
+    let received = broker.received();
+    assert_eq!(received.len(), 3, "sent on three connections");
+    assert_eq!(
+        received.iter().map(|publish| publish.dup).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+}
+
+/// A read task held up by the application's own inline handler is no unresponsive broker:
+/// the PUBACK waits unread in the socket while the handler blocks, and the ack watchdog does
+/// not end the connection over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocking_inline_handler_is_not_blamed_on_the_broker() {
+    let broker = TestBroker::start().await.expect("broker");
+    let client = ClientBuilder::new(broker.url())
+        .expect("url")
+        .client_id("inline")
+        .expect("client id")
+        .on_inbound(|message: InboundMessage| {
+            if &*message.topic == "slow/work" {
+                std::thread::sleep(Duration::from_millis(2_600));
+            }
+        })
+        .options(|options| {
+            options
+                .ack_timeout(Duration::from_millis(500))
+                .ack_stall_timeout(Some(Duration::from_secs(1)))
+        })
+        .connect()
+        .await
+        .expect("connect");
+    client
+        .subscribe([("slow/#", QoS::AtMostOnce)])
+        .await
+        .expect("subscribe");
+
+    broker.publish(Publish::new("slow/work", "x"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let answered = client.publish("out", "y").qos(QoS::AtLeastOnce).ack_timeout(None).await;
+    assert!(answered.is_ok(), "{answered:?}");
+    assert_eq!(broker.connect_count(), 1, "the connection stayed");
+}

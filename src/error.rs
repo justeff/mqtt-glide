@@ -73,6 +73,46 @@ pub enum TransportError {
     /// TLS handshake or certificate validation failed.
     #[error("tls error: {0}")]
     Tls(String),
+    /// The connection was open but the broker did not answer: no reply to what the client
+    /// was waiting for came within `after`, while the client itself kept up. The client ends
+    /// such a connection and reconnects.
+    #[error("broker unresponsive: {awaited} not received within {after:?}")]
+    #[non_exhaustive]
+    Unresponsive {
+        /// What the client waited for.
+        awaited: Awaited,
+        /// How long it waited.
+        after: std::time::Duration,
+    },
+}
+
+/// What an unresponsive broker did not send ([`TransportError::Unresponsive`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Awaited {
+    /// A PINGRESP, or any other packet, after a PINGREQ (Keep Alive, §3.1.2.10).
+    PingResp,
+    /// Room in the socket: the broker stopped reading, so nothing the client wrote left it.
+    WriteProgress,
+    /// The PUBACK of the oldest QoS 1 publish in flight
+    /// ([`ConnectOptions::ack_stall_timeout`](crate::ConnectOptions::ack_stall_timeout)).
+    PubAck,
+    /// The SUBACK of a SUBSCRIBE.
+    SubAck,
+    /// The UNSUBACK of an UNSUBSCRIBE.
+    UnsubAck,
+}
+
+impl fmt::Display for Awaited {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::PingResp => "PINGRESP",
+            Self::WriteProgress => "write progress",
+            Self::PubAck => "PUBACK",
+            Self::SubAck => "SUBACK",
+            Self::UnsubAck => "UNSUBACK",
+        })
+    }
 }
 
 /// MQTT protocol violation or unexpected control packet.
@@ -176,6 +216,14 @@ pub enum AppError {
     /// The broker may still have it ([`Delivery::Unknown`](crate::Delivery::Unknown)).
     #[error("publish given up: the broker disconnected with {0:?} each time it was sent")]
     PublishRefusedByDisconnect(crate::codec::DisconnectReasonCode),
+    /// A QoS 1 publish of a resumed session was given up: on the last three connections it was
+    /// sent on, the broker did not acknowledge it within
+    /// [`ConnectOptions::ack_stall_timeout`](crate::ConnectOptions::ack_stall_timeout) while
+    /// it was the oldest unacknowledged publish. Resending it would only repeat that; the
+    /// publishes behind it go on. The broker may still have it
+    /// ([`Delivery::Unknown`](crate::Delivery::Unknown)).
+    #[error("publish given up: the broker did not acknowledge it on three connections")]
+    PublishUnanswered,
 }
 
 /// Graceful or requested shutdown.

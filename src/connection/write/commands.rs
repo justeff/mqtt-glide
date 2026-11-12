@@ -160,6 +160,7 @@ where
                         filters: vec![(ByteString::from_static("test/waiter"), SubscriptionOptions::default())],
                         id: None,
                         refused_locally: Vec::new(),
+                        watched_since: None,
                     },
                 );
             }
@@ -174,6 +175,7 @@ where
                     PendingUnsubscribe {
                         reply,
                         filters: vec![ByteString::from_static("test/waiter")],
+                        watched_since: None,
                     },
                 );
             }
@@ -605,6 +607,7 @@ where
             filters: filters.clone(),
             id,
             refused_locally,
+            watched_since: None,
         },
     );
 
@@ -745,6 +748,7 @@ where
         PendingUnsubscribe {
             reply,
             filters: filters.clone(),
+            watched_since: None,
         },
     );
 

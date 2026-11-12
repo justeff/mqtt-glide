@@ -263,23 +263,34 @@ impl<H: InboundSink> Connection<H> {
         }
     }
 
-    /// A session ended. If the broker ended it with a DISCONNECT whose reason can refuse a publish,
-    /// charges the oldest publish that was on the wire, which is where the broker stopped
-    /// acknowledging, and gives it up after [`write::BROKER_REFUSALS_BEFORE_GIVING_UP`] such
-    /// connections in a row.
+    /// A session ended. If the broker ended it with a DISCONNECT whose reason can refuse a
+    /// publish, or the ack watchdog ended it because the oldest publish stayed unacknowledged,
+    /// charges the oldest publish that was on the wire, which is where the broker stopped, and
+    /// gives it up after [`write::BROKER_REFUSALS_BEFORE_GIVING_UP`] such connections in a row.
     ///
     /// A connection that ends any other way clears the counts: they are for refusals in a row.
-    fn count_broker_refusal(&self, reason: Option<DisconnectReasonCode>) {
+    fn count_broker_refusal(&self, outcome: &ConnectionOutcome, reason: Option<DisconnectReasonCode>) {
         let mut carry = self
             .session_carry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(reason) = reason.filter(|&reason| refuses_publish(reason)) else {
-            carry.oldest_on_wire = None;
-            for entry in &mut carry.unacked {
-                entry.refusals = 0;
+        let unanswered = matches!(
+            outcome,
+            ConnectionOutcome::Transport(TransportError::Unresponsive {
+                awaited: crate::Awaited::PubAck,
+                ..
+            })
+        );
+        let give_up_with = match reason.filter(|&reason| refuses_publish(reason)) {
+            Some(reason) => AppError::PublishRefusedByDisconnect(reason),
+            None if unanswered => AppError::PublishUnanswered,
+            None => {
+                carry.oldest_on_wire = None;
+                for entry in &mut carry.unacked {
+                    entry.refusals = 0;
+                }
+                return;
             }
-            return;
         };
         let Some(oldest) = carry.oldest_on_wire.take() else {
             return;
@@ -295,11 +306,11 @@ impl<H: InboundSink> Connection<H> {
         let entry = carry.unacked.remove(index);
         drop(carry);
         tracing::warn!(
-            ?reason,
+            error = %give_up_with,
             topic = %entry.message.topic,
-            "giving up a QoS 1 publish: the broker disconnected each time it was sent"
+            "giving up a QoS 1 publish"
         );
-        entry.reply.send(Err(AppError::PublishRefusedByDisconnect(reason)));
+        entry.reply.send(Err(give_up_with));
     }
 
     /// Fails carried *unacknowledged* publishes: the broker has no session to resend into.
@@ -697,7 +708,7 @@ impl<H: InboundSink> Connection<H> {
         // Read-join before DISCONNECT: write waits for this oneshot (fired when read drops).
         let (read_done_tx, read_done_rx) = tokio::sync::oneshot::channel();
         // Shared with write-task keepalive watchdog: stall skip + any-inbound liveness.
-        let handoff_stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handoff_stalled = Arc::new(read::HandoffStall::default());
 
         let framed_write = write::SharedWriter::new(framed_write);
         let read_handle = tokio::spawn(read::run(
@@ -760,6 +771,10 @@ impl<H: InboundSink> Connection<H> {
             socket_written,
             stats: self.channels.stats.clone(),
             ack_timeout: self.options.ack_timeout,
+            ack_stall_timeout: self
+                .options
+                .ack_stall_timeout
+                .map(|timeout| timeout.max(self.options.ack_timeout)),
         };
         // The task hands the command receiver back with its outcome.
         let write_handle = tokio::spawn(async move {
@@ -790,7 +805,7 @@ impl<H: InboundSink> Connection<H> {
         )
         .await;
         self.channels.stats.outbound_window(0, 0);
-        self.count_broker_refusal(broker_reason);
+        self.count_broker_refusal(&outcome, broker_reason);
         self.finish_session_or_redirect(outcome, true, redirect).await
     }
 

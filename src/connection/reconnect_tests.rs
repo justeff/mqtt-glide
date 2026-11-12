@@ -95,9 +95,12 @@ async fn queued_publish_survives_a_failed_reconnect_attempt() {
 
 /// A broker that stops reading but keeps the connection open: once the socket is full the
 /// write task cannot send PINGREQ either, so the blocked write itself ends the session after
-/// 1.5 x Keep Alive.
+/// 1.5 x Keep Alive, or with Keep Alive off after the ack stall timeout.
+#[rstest::rstest]
+#[case::keep_alive(Duration::from_secs(1), None)]
+#[case::no_keep_alive(Duration::ZERO, Some(Duration::from_secs(1)))]
 #[tokio::test]
-async fn broker_that_stops_reading_ends_the_session() {
+async fn broker_that_stops_reading_ends_the_session(#[case] keep_alive: Duration, #[case] ack_stall: Option<Duration>) {
     let port = spawn_broker_once(|mut framed_read, mut framed_write| async move {
         if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
             return;
@@ -107,7 +110,10 @@ async fn broker_that_stops_reading_ends_the_session() {
     })
     .await;
     let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
-    let options = ConnectOptions::new(url).keep_alive(Duration::from_secs(1));
+    let options = ConnectOptions::new(url)
+        .keep_alive(keep_alive)
+        .ack_timeout(Duration::from_millis(500))
+        .ack_stall_timeout(ack_stall);
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
     let (client, connection, mut phase) = connect(
         options,
@@ -132,7 +138,16 @@ async fn broker_that_stops_reading_ends_the_session() {
     let ended = timeout(Duration::from_secs(8), await_disconnected(&mut phase)).await;
     match ended {
         Ok(crate::SessionPhase::Disconnected(crate::ConnectionOutcome::Transport(error))) => {
-            assert!(error.to_string().contains("stopped reading"), "{error}");
+            assert!(
+                matches!(
+                    error,
+                    crate::TransportError::Unresponsive {
+                        awaited: crate::Awaited::WriteProgress,
+                        ..
+                    }
+                ),
+                "{error}"
+            );
         }
         other => panic!("expected a transport loss within 8 s, got {other:?}"),
     }

@@ -62,6 +62,7 @@ struct WriteSessionOverrides {
     retain_available: bool,
     inflight_capacity: NonZeroU16,
     session_carry: Option<SessionCarry>,
+    keep_alive: Duration,
 }
 
 impl Default for WriteSessionOverrides {
@@ -71,6 +72,7 @@ impl Default for WriteSessionOverrides {
             retain_available: true,
             inflight_capacity: nonzero!(4u16),
             session_carry: None,
+            keep_alive: Duration::from_secs(3600),
         }
     }
 }
@@ -111,14 +113,14 @@ where
     });
     let session = WriteSession {
         generation: Generation(1),
-        keep_alive: Duration::from_secs(3600),
+        keep_alive: overrides.keep_alive,
         subscription_registry: Arc::clone(&subscription_registry),
         cancel: cancel.clone(),
         shutdown_notify: shutdown_notify.clone(),
         graceful_disconnect_timeout: Duration::from_secs(2),
         max_qos: overrides.max_qos,
         retain_available: overrides.retain_available,
-        handoff_stalled: Arc::new(AtomicBool::new(false)),
+        handoff_stalled: Arc::default(),
         inbound_activity: Arc::new(AtomicBool::new(false)),
         bench_inbound_publish_ack_counter: None,
         session_carry: overrides.session_carry,
@@ -129,6 +131,7 @@ where
         socket_written: None,
         stats: Default::default(),
         ack_timeout: Duration::from_secs(30),
+        ack_stall_timeout: None,
     };
     let join = tokio::spawn(async move {
         let mut command_rx = command_rx;
@@ -329,6 +332,7 @@ async fn shutdown_fail_all_waiters_releases_subscribe_unsubscribe_and_publish() 
             filters: vec![(filter(), SubscriptionOptions::default())],
             id: None,
             refused_locally: Vec::new(),
+            watched_since: None,
         },
     );
     let retry_id = inflight.alloc_subscribe().expect("alloc restore retry");
@@ -339,6 +343,7 @@ async fn shutdown_fail_all_waiters_releases_subscribe_unsubscribe_and_publish() 
             filters: vec![(filter(), SubscriptionOptions::default())],
             id: None,
             refused_locally: Vec::new(),
+            watched_since: None,
         },
     );
     let unsubscribe_id = inflight.alloc_subscribe().expect("alloc unsubscribe");
@@ -348,6 +353,7 @@ async fn shutdown_fail_all_waiters_releases_subscribe_unsubscribe_and_publish() 
         PendingUnsubscribe {
             reply: unsubscribe_tx,
             filters: vec![filter()],
+            watched_since: None,
         },
     );
     let publish_id = inflight.alloc_publish().expect("alloc publish");
@@ -1837,6 +1843,7 @@ async fn control_packet_behind_a_full_buffer_still_obeys_the_cancel() {
         shutdown_notify: &shutdown_notify,
         stall_limit: None,
         socket_written: None,
+        blocked_progress: &std::sync::atomic::AtomicU32::new(0),
     };
     let send = io::send_packet(&mut framed, crate::codec::Packet::PingRequest, abort);
     let cancel_soon = async {
@@ -1853,4 +1860,111 @@ async fn control_packet_behind_a_full_buffer_still_obeys_the_cancel() {
     .await
     .expect("the cancel ends the send");
     assert!(outcome.is_err(), "a cancelled send reports the cancel");
+}
+
+/// A slow uplink: the broker drains the full socket a little at a time, and its PINGRESP
+/// would wait behind the backlog for longer than Keep Alive. A full socket that drains
+/// proves the broker alive, so the watchdog does not end the connection.
+#[tokio::test]
+async fn a_full_socket_the_broker_keeps_draining_is_no_dead_broker() {
+    use tokio::io::AsyncReadExt;
+
+    let (framed, mut peer_end) = duplex_framed_write();
+    let harness = spawn_write_task(
+        framed,
+        WriteSessionOverrides {
+            keep_alive: Duration::from_secs(1),
+            ..Default::default()
+        },
+    );
+    // About 5 KiB/s, and never a packet back.
+    let broker = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if peer_end.read(&mut buf).await.unwrap_or(0) == 0 {
+                break;
+            }
+        }
+    });
+    let message = PublishMessage {
+        topic: ByteString::from_static("t"),
+        payload: Bytes::from(vec![b'x'; 1024]),
+        properties: Default::default(),
+    };
+    let until = tokio::time::Instant::now() + Duration::from_secs(6);
+    // A publish whose caller is gone is not sent: keep the tickets.
+    let mut tickets = Vec::new();
+    while tokio::time::Instant::now() < until {
+        let (reply, ticket) = publish_reply(true);
+        tickets.push(ticket);
+        let publish = ClientCommand::Publish {
+            message: message.clone(),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            reply,
+        };
+        if harness.command_tx.send(publish).await.is_err() {
+            break;
+        }
+    }
+    if harness.join.is_finished() {
+        let outcome = harness.join.await.expect("join");
+        panic!("the connection ended while the broker kept reading: {outcome:?}");
+    }
+    harness.cancel.cancel();
+    broker.abort();
+}
+
+/// A flush that stops because the task used up its cooperative budget found no full socket: it
+/// is no sign of a live broker, and counting it kept the watchdogs from ever firing under load.
+#[tokio::test]
+async fn a_spent_budget_is_no_blocked_flush() {
+    let (socket, mut broker) = tokio::io::duplex(64);
+    // A task of its own, like the write task: polled with a cooperative budget.
+    tokio::spawn(async move {
+        let mut framed = FramedWrite::new(socket, V5Codec::with_max_packet_size(0));
+        framed.write_buffer_mut().extend_from_slice(&[0xC0, 0x00]);
+        let (cancel, shutdown_notify) = (StopSignal::new(), tokio_util::sync::CancellationToken::new());
+        let blocked_progress = AtomicU32::new(0);
+        let flush_abort = FlushAbort::Hot {
+            cancel: &cancel,
+            shutdown_notify: &shutdown_notify,
+            stall_limit: None,
+            socket_written: None,
+            blocked_progress: &blocked_progress,
+        };
+        let mut flush = Box::pin(flush_writes(&mut framed, flush_abort));
+        std::future::poll_fn(|cx| {
+            while let std::task::Poll::Ready(unit) = tokio::task::coop::poll_proceed(cx) {
+                unit.made_progress();
+            }
+            assert!(flush.as_mut().poll(cx).is_pending(), "flushed with a spent budget");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(flush.await, Ok(()));
+        assert_eq!(blocked_progress.load(Ordering::Relaxed), 0, "counted as blocked");
+
+        // A full socket that the broker then reads is one.
+        let flush_abort = FlushAbort::Hot {
+            cancel: &cancel,
+            shutdown_notify: &shutdown_notify,
+            stall_limit: None,
+            socket_written: None,
+            blocked_progress: &blocked_progress,
+        };
+        framed.write_buffer_mut().extend_from_slice(&[0; 100]);
+        let reader = tokio::spawn(async move {
+            let mut read = vec![0; 102];
+            tokio::io::AsyncReadExt::read_exact(&mut broker, &mut read)
+                .await
+                .expect("read");
+        });
+        assert_eq!(flush_writes(&mut framed, flush_abort).await, Ok(()));
+        reader.await.expect("broker");
+        assert!(blocked_progress.load(Ordering::Relaxed) > 0, "a full socket that moved");
+    })
+    .await
+    .expect("write task");
 }

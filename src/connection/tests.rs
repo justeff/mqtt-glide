@@ -566,12 +566,10 @@ async fn missing_pingresp_disconnects_after_keep_alive() {
     .expect("phase watch");
 
     match &*disconnected {
-        SessionPhase::Disconnected(ConnectionOutcome::Transport(TransportError::Connection(msg))) => {
-            assert!(
-                msg.contains("PINGRESP timed out"),
-                "expected PINGRESP timeout message, got {msg}"
-            );
-        }
+        SessionPhase::Disconnected(ConnectionOutcome::Transport(TransportError::Unresponsive {
+            awaited: crate::Awaited::PingResp,
+            ..
+        })) => {}
         other => panic!("expected Transport PINGRESP timeout, got {other:?}"),
     }
     assert!(

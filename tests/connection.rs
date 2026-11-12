@@ -1554,3 +1554,55 @@ async fn connect_given_up_by_the_caller_stops_the_driver() {
     assert!(closed, "the connection the caller gave up on was left open");
     join_peer(peer).await;
 }
+
+/// A broker that keeps the connection up but never answers a SUBSCRIBE or UNSUBSCRIBE: the ack
+/// watchdog ends the connection as unresponsive, naming the answer it waited for.
+#[rstest]
+#[case::subscribe(mqtt_glide::Awaited::SubAck)]
+#[case::unsubscribe(mqtt_glide::Awaited::UnsubAck)]
+#[tokio::test]
+async fn a_broker_that_drops_a_request_is_left_after_the_ack_stall_timeout(#[case] awaited: mqtt_glide::Awaited) {
+    let (port, peer) = spawn_peer_broker(|broker| async move {
+        let mut session = broker.accept_connected().await;
+        // Reads everything, answers nothing.
+        while session.read.next().await.is_some() {}
+    })
+    .await;
+    let options = local_options(port, "dropped-request")
+        .ack_timeout(Duration::from_millis(300))
+        .ack_stall_timeout(Some(Duration::from_secs(1)));
+    let (tx, _rx) = mpsc::channel(4);
+    let mut started = TestClient::connected(options, static_credentials(), NoReconnect, tx).await;
+
+    let started_at = tokio::time::Instant::now();
+    let answer = if awaited == mqtt_glide::Awaited::SubAck {
+        started
+            .client
+            .subscribe([("dropped/t", QoS::AtLeastOnce)])
+            .await
+            .map(drop)
+    } else {
+        started.client.unsubscribe(["dropped/t"]).await.map(drop)
+    };
+    assert!(answer.is_err(), "no answer: the caller's ack timeout ends the wait");
+    let ended = wait_for_phase(&mut started.phase, Duration::from_secs(5), |phase| {
+        matches!(phase, SessionPhase::Disconnected(_))
+    })
+    .await;
+    assert!(
+        started_at.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        started_at.elapsed()
+    );
+    assert!(
+        matches!(
+            ended,
+            SessionPhase::Disconnected(ConnectionOutcome::Transport(mqtt_glide::TransportError::Unresponsive {
+                awaited: found,
+                ..
+            })) if found == awaited
+        ),
+        "{ended:?}"
+    );
+    peer.abort();
+}

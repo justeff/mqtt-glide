@@ -50,7 +50,7 @@ pub(crate) struct ReadSession {
     /// Connection generation for stale PUBACK discard.
     pub generation: Generation,
     /// Set while the read task is blocked on a full handoff — keepalive watchdog must not fire.
-    pub handoff_stalled: Arc<AtomicBool>,
+    pub handoff_stalled: Arc<HandoffStall>,
     /// Set on any inbound bytes and on every decoded frame (clears the ping watchdog).
     pub inbound_activity: Arc<AtomicBool>,
     /// Inbound Topic Alias bindings of this connection (continued from the resubscribe wait).
@@ -170,6 +170,7 @@ where
     let generation = session.generation;
     let read_burst = io_batch(false);
     let handoff_stalled = session.handoff_stalled;
+    handoff_stalled.socket_drained();
     let inbound_activity = session.inbound_activity;
     let mut topic_aliases = session.topic_aliases;
     let response_router = session.response_router;
@@ -224,6 +225,7 @@ where
                 }
             }
             frame = next_frame(&mut read_ahead, &mut framed) => {
+                handoff_stalled.reading();
                 let mut pending = frame;
                 for burst_idx in 0..read_burst {
                     match pending {
@@ -286,7 +288,10 @@ where
                     // Drain already-buffered frames without awaiting another socket read.
                     match framed.next().now_or_never() {
                         Some(next) => pending = next,
-                        None => break,
+                        None => {
+                            handoff_stalled.socket_drained();
+                            break;
+                        }
                     }
                 }
                 // Only now: nothing more is buffered, so a broker that waits for these PUBACKs
@@ -549,7 +554,7 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
     acks: &mut AcksOut<W>,
     cancel: &StopSignal,
     shutdown_notify: &StopSignal,
-    handoff_stalled: &AtomicBool,
+    handoff_stalled: &HandoffStall,
     inbound_activity: &AtomicBool,
 ) -> Option<ReadOutcome> {
     let puback_id = match inbound_publish_policy(&packet) {
@@ -601,14 +606,75 @@ enum PublishAccept {
     WriteTaskGone,
 }
 
-/// Clears [`AtomicBool`] stall flag on drop (including cancel/cutoff paths).
-struct HandoffStallGuard<'a> {
-    flag: &'a AtomicBool,
+/// Ends a [`HandoffStall`] wait when dropped, also on the cancel and cut-off paths.
+#[must_use = "the wait ends when the guard is dropped"]
+pub(crate) struct HandoffStallGuard<'a> {
+    stall: &'a HandoffStall,
 }
 
 impl Drop for HandoffStallGuard<'_> {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
+        self.stall.end();
+    }
+}
+
+/// The read task waiting on a full inbound handoff, or busy (an inline handler, a backlog) so
+/// that it does not read the socket: the client, not the broker, is then the bottleneck, and
+/// the write task's watchdogs must not blame the broker for it.
+#[derive(Debug, Default)]
+pub(crate) struct HandoffStall {
+    /// Set while the read task waits (the PINGRESP watchdog looks at this).
+    pub(crate) stalled: AtomicBool,
+    /// Counts each start and end of a wait, so the ack watchdog also sees a wait that began
+    /// and ended between two of its looks.
+    events: std::sync::atomic::AtomicU32,
+    /// Set while the read task has read all the socket held and waits for more.
+    reading_idle: AtomicBool,
+    /// Counts the times the read task found the socket drained.
+    drained: std::sync::atomic::AtomicU32,
+}
+
+impl HandoffStall {
+    /// Starts a wait, which lasts until the guard is dropped.
+    pub(crate) fn begin(&self) -> HandoffStallGuard<'_> {
+        self.stalled.store(true, Ordering::Release);
+        self.events.fetch_add(1, Ordering::Release);
+        HandoffStallGuard { stall: self }
+    }
+
+    fn end(&self) {
+        self.stalled.store(false, Ordering::Release);
+        self.events.fetch_add(1, Ordering::Release);
+    }
+
+    /// Whether the read task waits right now. Acquire pairs with the Release in
+    /// [`Self::begin`]: seen late, a stall would let the PINGRESP watchdog fire.
+    pub(crate) fn is_stalled(&self) -> bool {
+        self.stalled.load(Ordering::Acquire)
+    }
+
+    /// Starts and ends of waits so far.
+    pub(crate) fn events(&self) -> u32 {
+        self.events.load(Ordering::Acquire)
+    }
+
+    /// The read task took a frame and handles what follows: not reading the socket meanwhile.
+    pub(crate) fn reading(&self) {
+        self.reading_idle.store(false, Ordering::Relaxed);
+    }
+
+    /// The read task read all the socket held: whatever the broker sent was read.
+    pub(crate) fn socket_drained(&self) {
+        self.drained.fetch_add(1, Ordering::Release);
+        self.reading_idle.store(true, Ordering::Release);
+    }
+
+    /// Whether the read task waits for the socket right now, and how often it found it drained.
+    pub(crate) fn reading_state(&self) -> (bool, u32) {
+        (
+            self.reading_idle.load(Ordering::Acquire),
+            self.drained.load(Ordering::Acquire),
+        )
     }
 }
 
@@ -635,7 +701,7 @@ async fn accept_publish_preferring_completed_push<H: InboundSink, W: AsyncWrite 
     stats: &crate::stats::Stats,
     cancel: &StopSignal,
     shutdown_notify: &StopSignal,
-    handoff_stalled: &AtomicBool,
+    handoff_stalled: &HandoffStall,
     inbound_activity: &AtomicBool,
 ) -> PublishAccept {
     match handoff.try_send(message) {
@@ -646,8 +712,7 @@ async fn accept_publish_preferring_completed_push<H: InboundSink, W: AsyncWrite 
             if acks.send(control_tx).await.is_err() {
                 return PublishAccept::WriteTaskGone;
             }
-            handoff_stalled.store(true, Ordering::Release);
-            let _stall_guard = HandoffStallGuard { flag: handoff_stalled };
+            let _stall_guard = handoff_stalled.begin();
             let _stall_timer = stats.handoff_stall();
             let outcome = tokio::select! {
                 biased;
@@ -829,7 +894,7 @@ mod tests {
         let cancel = StopSignal::new();
         let shutdown_notify = StopSignal::new();
         shutdown_notify.cancel();
-        let stalled = AtomicBool::new(false);
+        let stalled = super::HandoffStall::default();
         let activity = AtomicBool::new(false);
 
         let outcome = accept_publish_preferring_completed_push(
@@ -846,7 +911,7 @@ mod tests {
         .await;
         assert_eq!(outcome, PublishAccept::Accepted);
         assert_eq!(&*rx.try_recv().expect("in flume").payload, b"in");
-        assert!(!stalled.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!stalled.is_stalled());
         // Fast-path accept (not stalled) must not invent catch-up activity.
         assert!(!activity.load(std::sync::atomic::Ordering::Acquire));
     }
@@ -858,7 +923,7 @@ mod tests {
         tx.try_send(sample_publish(b"fill")).expect("fill");
         let cancel = StopSignal::new();
         let shutdown_notify = StopSignal::new();
-        let stalled = std::sync::Arc::new(AtomicBool::new(false));
+        let stalled = std::sync::Arc::new(super::HandoffStall::default());
         let activity = std::sync::Arc::new(AtomicBool::new(false));
 
         let push = tokio::spawn({
@@ -885,7 +950,7 @@ mod tests {
         // Allow the send to park on the full handoff before we cut off.
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
-        assert!(stalled.load(std::sync::atomic::Ordering::Acquire));
+        assert!(stalled.is_stalled());
         shutdown_notify.cancel();
 
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), push)
@@ -893,7 +958,7 @@ mod tests {
             .expect("cutoff timeout")
             .expect("join");
         assert_eq!(outcome, PublishAccept::CutOff);
-        assert!(!stalled.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!stalled.is_stalled());
         assert!(!activity.load(std::sync::atomic::Ordering::Acquire));
     }
 
@@ -905,7 +970,7 @@ mod tests {
         tx.try_send(sample_publish(b"fill")).expect("fill");
         let cancel = StopSignal::new();
         let shutdown_notify = StopSignal::new();
-        let stalled = std::sync::Arc::new(AtomicBool::new(false));
+        let stalled = std::sync::Arc::new(super::HandoffStall::default());
         let activity = std::sync::Arc::new(AtomicBool::new(false));
 
         let push = tokio::spawn({
@@ -931,7 +996,7 @@ mod tests {
         });
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
-        assert!(stalled.load(std::sync::atomic::Ordering::Acquire));
+        assert!(stalled.is_stalled());
 
         let _ = rx.try_recv().expect("drain fill");
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), push)
@@ -939,7 +1004,7 @@ mod tests {
             .expect("accept timeout")
             .expect("join");
         assert_eq!(outcome, PublishAccept::Accepted);
-        assert!(!stalled.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!stalled.is_stalled());
         assert!(activity.load(std::sync::atomic::Ordering::Acquire));
     }
 
@@ -1007,7 +1072,7 @@ mod tests {
             &crate::stats::Stats::default(),
             &StopSignal::new(),
             &StopSignal::new(),
-            &AtomicBool::new(false),
+            &super::HandoffStall::default(),
             &AtomicBool::new(false),
         )
         .await;

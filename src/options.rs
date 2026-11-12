@@ -39,6 +39,9 @@ const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(60);
 /// Default deadline waiting for PUBACK / SUBACK / UNSUBACK after the matching request.
 pub const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default [`ConnectOptions::ack_stall_timeout`].
+pub const DEFAULT_ACK_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Default budget for TCP dial + optional TLS + CONNACK ([`ConnectOptions::connect_timeout`]).
 ///
 /// Default **5 s**. One shared deadline; stage-specific timeout errors still
@@ -50,6 +53,88 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default **2 s**. Applied as the write-task read-join + flush budget via
 /// [`ConnectOptions::graceful_disconnect_timeout`].
 pub const DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// TCP keepalive probe timing for [`ConnectOptions::tcp_keepalive`].
+///
+/// After `idle` without traffic the operating system sends a probe every `interval`, and
+/// after `retries` unanswered probes it closes the connection, which the client then sees as
+/// a lost connection. On Linux and Android the same total also bounds how long written data
+/// may stay unacknowledged (`TCP_USER_TIMEOUT`), because probes do not run while data is
+/// outstanding; it then also ends a connection whose broker stopped reading. Where the
+/// operating system has no setting for the interval or the retries (for example OpenBSD),
+/// only `idle` applies.
+///
+/// Through an [`HttpProxy`](crate::HttpProxy) the probes reach only the proxy, and a broker
+/// that is alive but no longer reads still answers them.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+/// use mqtt_glide::{BrokerUrl, ConnectOptions, TcpKeepalive};
+///
+/// let options = ConnectOptions::new(BrokerUrl::parse("mqtt://127.0.0.1:1883").expect("valid"))
+///     .keep_alive(Duration::ZERO)
+///     .tcp_keepalive(TcpKeepalive::new(Duration::from_secs(60), Duration::from_secs(10), 3));
+/// # drop(options);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpKeepalive {
+    idle: Duration,
+    interval: Duration,
+    retries: u32,
+}
+
+impl TcpKeepalive {
+    /// The first probe after `idle` without traffic, then one every `interval`; the
+    /// connection ends after `retries` unanswered probes.
+    pub const fn new(idle: Duration, interval: Duration, retries: u32) -> Self {
+        Self {
+            idle,
+            interval,
+            retries,
+        }
+    }
+
+    /// Time without traffic before the first probe.
+    pub(crate) const fn idle(&self) -> Duration {
+        self.idle
+    }
+
+    /// Time between probes.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    pub(crate) const fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    /// Unanswered probes before the connection ends.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    pub(crate) const fn retries(&self) -> u32 {
+        self.retries
+    }
+
+    /// How long until a dead path ends the connection: `idle + interval × retries`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn give_up_after(&self) -> Duration {
+        self.idle.saturating_add(self.interval.saturating_mul(self.retries))
+    }
+}
 
 /// Broker endpoint and session parameters for [`crate::connect`].
 ///
@@ -93,11 +178,18 @@ pub struct ConnectOptions {
     /// On Linux a fixed size turns off receive buffer autotuning for the socket, and the
     /// kernel doubles the value and caps it at `net.core.rmem_max`.
     pub tcp_recv_buffer_size: Option<NonZeroU32>,
+    /// TCP keepalive probes on the socket. `None` (default) leaves them off: MQTT Keep Alive
+    /// already notices a dead peer, unless it is off ([`Self::keep_alive`] zero).
+    pub tcp_keepalive: Option<TcpKeepalive>,
     /// TLS settings; set, they turn on TLS even for an `mqtt://` / `ws://` URL. `None` with an
     /// `mqtts://` / `wss://` URL means [`TlsConfig::system_roots`].
     pub tls: Option<TlsConfig>,
     /// Deadline for awaiting PUBACK / SUBACK / UNSUBACK ([`DEFAULT_ACK_TIMEOUT`] when unset).
     pub ack_timeout: Duration,
+    /// How long the broker may leave the oldest QoS 1 publish in flight, or a SUBSCRIBE or
+    /// UNSUBSCRIBE, unanswered before the client ends the connection and reconnects (at least
+    /// [`Self::ack_timeout`]; `None`: never). See [`Self::ack_stall_timeout`](Self::ack_stall_timeout()).
+    pub ack_stall_timeout: Option<Duration>,
     /// Shared budget for TCP dial + optional TLS + waiting for CONNACK
     /// ([`DEFAULT_CONNECT_TIMEOUT`] when unset). Stage-specific timeout messages still apply.
     pub connect_timeout: Duration,
@@ -191,8 +283,10 @@ impl ConnectOptions {
             tcp_nodelay: true,
             tcp_send_buffer_size: None,
             tcp_recv_buffer_size: None,
+            tcp_keepalive: None,
             tls: None,
             ack_timeout: DEFAULT_ACK_TIMEOUT,
+            ack_stall_timeout: Some(DEFAULT_ACK_STALL_TIMEOUT),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             graceful_disconnect_timeout: DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT,
             command_channel_capacity: NonZeroUsize::new(COMMAND_CHANNEL_CAPACITY)
@@ -273,7 +367,8 @@ impl ConnectOptions {
     }
 
     /// Sets the MQTT keep-alive interval: whole seconds, fractions dropped (under one second
-    /// turns keep-alive off), at most 65 535 s.
+    /// turns keep-alive off), at most 65 535 s. With keep-alive off a dead network path is
+    /// not noticed; [`Self::tcp_keepalive`] can still notice it.
     pub fn keep_alive(mut self, keep_alive: Duration) -> Self {
         self.keep_alive = keep_alive;
         self
@@ -334,6 +429,12 @@ impl ConnectOptions {
         self
     }
 
+    /// Turns on TCP keepalive probes ([`Self::tcp_keepalive`]).
+    pub fn tcp_keepalive(mut self, keepalive: TcpKeepalive) -> Self {
+        self.tcp_keepalive = Some(keepalive);
+        self
+    }
+
     /// Connects over TLS with these settings: custom CA, client certificate, ALPN, server name.
     ///
     /// Turns on TLS even for an `mqtt://` / `ws://` URL.
@@ -349,6 +450,24 @@ impl ConnectOptions {
     /// resent after it, so keep it above the reconnect delay when duplicates matter.
     pub fn ack_timeout(mut self, ack_timeout: Duration) -> Self {
         self.ack_timeout = ack_timeout;
+        self
+    }
+
+    /// Sets how long the broker may leave the oldest QoS 1 publish, SUBSCRIBE or UNSUBSCRIBE
+    /// unanswered before the client ends the connection as
+    /// [`TransportError::Unresponsive`](crate::TransportError::Unresponsive) and reconnects
+    /// (default [`DEFAULT_ACK_STALL_TIMEOUT`], 30 s; `None` turns this off).
+    ///
+    /// It catches a broker that silently drops publishes while still answering pings: each lost
+    /// publish would hold a slot of the send window until the connection ends. A resumed
+    /// session resends the publish. A broker that answers, however slowly, is never blamed, nor
+    /// is time the client itself held things up. It fires after one to one and a half of the
+    /// timeout, never sooner than [`Self::ack_timeout`], and closes without a DISCONNECT, so the
+    /// broker publishes the Will.
+    ///
+    /// With Keep Alive off it also ends a connection whose broker stopped reading.
+    pub fn ack_stall_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.ack_stall_timeout = timeout;
         self
     }
 
@@ -443,6 +562,7 @@ mod tests {
         assert!(options.clean_start);
         assert!(options.tcp_nodelay);
         assert!(options.tcp_send_buffer_size.is_none());
+        assert!(options.tcp_keepalive.is_none());
         assert!(options.tcp_recv_buffer_size.is_none());
         assert!(!options.request_response_information);
         assert!(options.session_expiry.is_none());

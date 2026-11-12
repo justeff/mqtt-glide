@@ -246,7 +246,7 @@ What happens to your publishes when the connection drops and the client reconnec
 | Publish state at the drop | Clean Start (`true`) | Resumed session (`clean_start(false)`, `session_expiry` > 0) |
 |---|---|---|
 | Never sent (parked behind Receive Maximum, or still queued) | sent on the next connection | sent on the next connection |
-| QoS 1 sent, `PUBACK` missing | fails with `AppError::ConnectionLost` | resent in order with its original packet id and `DUP` set ([MQTT-4.4.0-1]) and what is left of its Message Expiry Interval (at least 1 s); fails with `ConnectionLost` if CONNACK reports no session, and with `PublishRefusedByDisconnect` once the broker has ended three connections in a row with a DISCONNECT that refuses a publish (`NotAuthorized`, `QuotaExceeded`, `PacketTooLarge`, ...) while it was the oldest unacknowledged one |
+| QoS 1 sent, `PUBACK` missing | fails with `AppError::ConnectionLost` | resent in order with its original packet id and `DUP` set ([MQTT-4.4.0-1]) and what is left of its Message Expiry Interval (at least 1 s); fails with `ConnectionLost` if CONNACK reports no session, and with `PublishRefusedByDisconnect` once the broker has ended three connections in a row with a DISCONNECT that refuses a publish (`NotAuthorized`, `QuotaExceeded`, `PacketTooLarge`, ...) while it was the oldest unacknowledged one, or with `PublishUnanswered` once three connections in a row ended because the broker left it unacknowledged past `ack_stall_timeout` |
 
 That holds for QoS 0 too: a value published during an outage arrives after it, and the subscribers take it for current. When a stale value is worse than none, as with live sensor readings, set `fail_fast_when_disconnected(true)` and publishes fail with `AppError::NotConnected` until the connection is back.
 
@@ -265,8 +265,9 @@ A caller that stops waiting earlier (its `ack_timeout` ran out during a long rec
 | `fail_fast_when_disconnected` | `false` (queue) | a publish that cannot go out now is worthless, or you buffer yourself: commands then fail with `AppError::NotConnected` during reconnects; check `client.is_connected()` for a snapshot |
 | `command_channel_capacity` | `32` | you keep more than ~32 publishes in flight |
 | `receive_maximum` | `256` | the broker is far away or messages arrive in large bursts (raise to 1024 or more); one slow member of a shared subscription should not hold many messages (lower it) |
-| `keep_alive` | 60 s | your broker or NAT expects otherwise |
+| `keep_alive` | 60 s | your broker or NAT expects otherwise; with `0` set `tcp_keepalive`, or a dead path goes unnoticed |
 | `connect_timeout` / `ack_timeout` | 5 s / 5 s | links are slow or the broker is far |
+| `ack_stall_timeout` | 30 s | your broker can take longer than that to acknowledge anything at all (`None` turns the check off) |
 | `graceful_disconnect_timeout` | 2 s | shutdown must flush a large backlog |
 | `max_packet_size` (inbound) | 1 MiB | you accept larger payloads |
 | `wait_connected` | `true` | you want `connect()` to return before CONNACK |
@@ -483,6 +484,7 @@ Broader flows live under [`examples/`](examples/) and are the better starting po
 | Knob | Default | Notes |
 |------|--------:|-------|
 | `ack_timeout` | 5 s | Shared `PUBACK` / `SUBACK` / `UNSUBACK` await |
+| `ack_stall_timeout` | 30 s | The oldest `PUBACK`, or a `SUBACK` / `UNSUBACK`, missing this long on a live connection ends it as `TransportError::Unresponsive` (a broker that keeps acknowledging, and time the client held things up, never count); `None` turns it off |
 | Request timeout | 10 s | `DEFAULT_REQUEST_TIMEOUT`; per request via `.timeout(..)` |
 | `connect_timeout` | 5 s | Shared TCP + TLS + `CONNACK` budget |
 | `graceful_disconnect_timeout` | 2 s | Caps the whole `shutdown` drain: queued sends, outbound `PUBACK` wait, inbound delivery + `PUBACK` flush, `DISCONNECT` |
@@ -496,7 +498,7 @@ Broader flows live under [`examples/`](examples/) and are the better starting po
 
 Custom `InboundSink` cancel safety: built-ins (`tokio::mpsc`, `OnInboundSink`, `flume`, `async-channel`) are fine. If you implement `InboundSink`, dropping `send()` before `Ok(())` **MUST** mean the message was not accepted by your consumer. On shutdown the driver may drop a pending send and will withhold `PUBACK` in that case. `.on_inbound` runs on the connection read task; keep the handler short or use a channel sink.
 
-Spec **SHOULD**s this client adopts: `CONNACK` within `connect_timeout`; `PINGRESP` watchdog (~1× Keep Alive) with handoff-stall exemption.
+Spec **SHOULD**s this client adopts: `CONNACK` within `connect_timeout`; `PINGRESP` watchdog (~1× Keep Alive) with handoff-stall exemption, ending the connection as `TransportError::Unresponsive`. A full socket the broker keeps draining counts as a live broker, so a backlog on a slow uplink does not end it. Bytes the kernel accepted whole but has not sent yet cannot be seen: if a burst of that size takes longer than Keep Alive (or `ack_stall_timeout`, for a QoS 1 publish) to go out, set a longer one or a smaller `tcp_send_buffer_size`.
 
 ## Testing your application
 
@@ -595,6 +597,7 @@ Legend: ✅ supported · ⚠️ partial / deferred · ❌ not implemented (open 
 | Request/response | ✅ | `client.requester(response_topic)` → `request(topic, payload).await` resolves with the response (correlation handled, responses bypass the inbound sink, `ResponseTimeout`); `Publish::reply_to(&request, payload)` on the answering side. Opt-in `request_response_information(true)` asks the broker for a response topic prefix (`SessionParams::response_information`) |
 | Will message (`CONNECT`) | ✅ | `.will(topic, payload)` (+ `.will_qos` / `.will_retain`); QoS 0\|1; power: `WillMessage` |
 | Socket buffers (`SO_SNDBUF` / `SO_RCVBUF`) | ✅ opt-in | `ConnectOptions::tcp_send_buffer_size` / `tcp_recv_buffer_size`, set before the TCP handshake; unset, the OS default (with its autotuning) applies |
+| TCP keepalive | ✅ opt-in | `ConnectOptions::tcp_keepalive(TcpKeepalive::new(idle, interval, retries))`; on Linux also `TCP_USER_TIMEOUT` for the same total. For connections with MQTT Keep Alive off |
 | Broker diagnostics (Reason String, User Properties) | ✅ | Passed through on `PUBACK` rejections (`PublishRejection`), `SUBACK` / `UNSUBACK` (`SubscribeResponse` / `UnsubscribeResponse`), and in the outcome of a broker `DISCONNECT` / refused `CONNACK`. The client's own outbound `DISCONNECT` carries no reason string |
 | Client counters (`MqttClient::stats`) | ✅ opt-in | `stats` feature; see [Metrics](#metrics). No dependencies, no metrics system chosen for you |
 | Test helpers (`TestBroker`, `FaultProxy`) | ✅ opt-in | `testing` feature; see [Testing your application](#testing-your-application) |

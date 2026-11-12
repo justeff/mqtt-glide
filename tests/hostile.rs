@@ -864,7 +864,13 @@ async fn keep_alive_detects_a_stalled_broker(#[case] stall: Stall) {
     );
     let result = h.finish(10).await;
     assert!(
-        matches!(&result, Err(ConnectionOutcome::Transport(TransportError::Connection(msg))) if msg.contains("PINGRESP timed out")),
+        matches!(
+            &result,
+            Err(ConnectionOutcome::Transport(TransportError::Unresponsive {
+                awaited: mqtt_glide::Awaited::PingResp,
+                ..
+            }))
+        ),
         "the keep-alive watchdog must end the session: {result:?}"
     );
     within(10, broker).await.unwrap();

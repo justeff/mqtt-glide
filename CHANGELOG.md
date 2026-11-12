@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `StandardReconnectPolicy` holds no state and is `Copy`: `new(delay, max_auth_backoff)` is now `backoff(first, max)`, whose delays grow; `DEFAULT_RECONNECT_DELAY` is `DEFAULT_FIRST_DELAY`, plus `DEFAULT_MAX_DELAY`
 - Reconnects back off: `StandardReconnectPolicy::default()` waits about 1, 2, 4, 8 and 16 s, then 15 to 30 s, instead of 1 s each time, so a fleet no longer redials a recovering broker in lockstep. A session that stayed up 30 s starts over. Rate limits, quotas and bans (CONNACK 0x8A, 0x97, 0x9F; DISCONNECT 0x9F) and a session takeover wait 15 to 30 s at once
 - Auth failures no longer add up over the life of the process: a broker that ends every long session with 0x87 (an expired token) is redialled within a second each time, not after 30 s from the tenth time on
+- A broker that does not answer ends the connection as `TransportError::Unresponsive` (with `Awaited::PingResp` or `Awaited::WriteProgress`) instead of a `TransportError::Connection` text
+- A broker that leaves the oldest QoS 1 publish in flight, or a SUBSCRIBE or UNSUBSCRIBE, unanswered for `ack_stall_timeout` (default 30 s) now ends the connection as `TransportError::Unresponsive`, and the client reconnects; before, each dropped publish kept a slot of the window until the client stopped sending. A resumed session resends the publish and gives it up with `AppError::PublishUnanswered` after three such connections. `ack_stall_timeout(None)` turns this off. With Keep Alive off the same timeout bounds a write the broker stopped reading
 
 ### Removed
 
@@ -21,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `ReconnectContext`, `StandardReconnectPolicy::backoff`, `DEFAULT_FIRST_DELAY`, `DEFAULT_MAX_DELAY`
+- `TransportError::Unresponsive` with `Awaited`
+- `ConnectOptions::ack_stall_timeout` and `DEFAULT_ACK_STALL_TIMEOUT`, `AppError::PublishUnanswered`
+- `ConnectOptions::tcp_keepalive` with `TcpKeepalive` (idle, interval, retries; on Linux also `TCP_USER_TIMEOUT`), so a connection with MQTT Keep Alive off still notices a dead network path
+
+### Fixed
+
+- A slow uplink with a backlog longer than Keep Alive no longer ends the connection as a missing PINGRESP while the broker keeps reading
 
 ## [0.5.3] - 2026-11-30
 

@@ -55,7 +55,7 @@ struct ReadTaskHandle {
     cancel: StopSignal,
     stop: StopSignal,
     inbound_activity: Arc<AtomicBool>,
-    handoff_stalled: Arc<AtomicBool>,
+    handoff_stalled: Arc<crate::connection::read::HandoffStall>,
     handoff_rx: flume::Receiver<InboundMessage>,
     control_rx: mpsc::Receiver<ControlMessage>,
     writer: crate::connection::write::SharedWriter<tokio::io::Sink>,
@@ -92,7 +92,7 @@ where
     let stop = StopSignal::new();
     let (read_done_tx, _read_done_rx) = oneshot::channel();
     let inbound_activity = Arc::new(AtomicBool::new(false));
-    let handoff_stalled = Arc::new(AtomicBool::new(false));
+    let handoff_stalled = Arc::new(crate::connection::read::HandoffStall::default());
     let writer = busy_writer();
 
     let join = tokio::spawn(crate::connection::read::run(
@@ -161,7 +161,7 @@ where
         graceful_disconnect_timeout: Duration::from_millis(200),
         max_qos: QoS::AtLeastOnce,
         retain_available: true,
-        handoff_stalled: Arc::new(AtomicBool::new(false)),
+        handoff_stalled: Arc::default(),
         inbound_activity: Arc::new(AtomicBool::new(false)),
         bench_inbound_publish_ack_counter: None,
         session_carry: None,
@@ -172,6 +172,7 @@ where
         socket_written: None,
         stats: Default::default(),
         ack_timeout: Duration::from_secs(30),
+        ack_stall_timeout: None,
     };
     let join = tokio::spawn(async move {
         let mut command_rx = command_rx;
@@ -663,13 +664,13 @@ async fn read_task_handoff_full_then_drain() {
     .await
     .expect("first publish should fill handoff");
     assert!(
-        !harness.handoff_stalled.load(Ordering::Acquire),
+        !harness.handoff_stalled.is_stalled(),
         "accepted fill must not mark handoff_stalled"
     );
 
     peer.write_all(&wire).await.expect("second publish");
     peer.flush().await.expect("flush second");
-    wait_until(&harness.handoff_stalled, true, "handoff_stalled").await;
+    wait_until(&harness.handoff_stalled.stalled, true, "handoff_stalled").await;
 
     tokio::select! {
         biased;
@@ -692,7 +693,7 @@ async fn read_task_handoff_full_then_drain() {
         .expect("second handoff timeout")
         .expect("second handoff");
     assert_eq!(&*second.topic, "io/mock");
-    wait_until(&harness.handoff_stalled, false, "handoff_stalled cleared").await;
+    wait_until(&harness.handoff_stalled.stalled, false, "handoff_stalled cleared").await;
 
     harness.cancel.cancel();
     let outcome = timeout(Duration::from_secs(2), harness.join)
@@ -731,7 +732,7 @@ async fn read_task_cut_off_by_shutdown_does_not_puback_unaccepted_publish() {
     peer.write_all(&wire_for(1)).await.expect("first publish");
     peer.write_all(&wire_for(2)).await.expect("second publish");
     peer.flush().await.expect("flush");
-    wait_until(&harness.handoff_stalled, true, "handoff_stalled").await;
+    wait_until(&harness.handoff_stalled.stalled, true, "handoff_stalled").await;
 
     harness.stop.cancel();
     let outcome = timeout(Duration::from_secs(2), harness.join)
@@ -799,7 +800,7 @@ async fn read_task_writes_puback_itself_when_the_writer_is_free() {
             response_router: Arc::default(),
             stats: Default::default(),
             generation: Generation(1),
-            handoff_stalled: Arc::new(AtomicBool::new(false)),
+            handoff_stalled: Arc::default(),
             inbound_activity: Arc::new(AtomicBool::new(false)),
             reauth: None,
             inbound_publish_ack_counter: None,

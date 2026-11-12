@@ -95,11 +95,13 @@ pub use codec::{
     UnsubscribeAckReason, UserProperties, UserProperty, WillMessage,
 };
 pub use connection::{Connection, LifecycleHook, NoopLifecycle, SessionParams, SessionPhase};
-pub use error::{AppError, AuthError, ConnectError, ConnectionOutcome, ProtocolError, ShutdownError, TransportError};
+pub use error::{
+    AppError, AuthError, Awaited, ConnectError, ConnectionOutcome, ProtocolError, ShutdownError, TransportError,
+};
 pub use inbound_sink::{InboundSink, InboundSinkClosed, InboundTrySendError, OnInboundSink};
 pub use options::{
-    COMMAND_CHANNEL_CAPACITY, ConnectOptions, DEFAULT_ACK_TIMEOUT, DEFAULT_CONNECT_TIMEOUT,
-    DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT, DEFAULT_RECEIVE_MAXIMUM,
+    COMMAND_CHANNEL_CAPACITY, ConnectOptions, DEFAULT_ACK_STALL_TIMEOUT, DEFAULT_ACK_TIMEOUT, DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT, DEFAULT_RECEIVE_MAXIMUM, TcpKeepalive,
 };
 pub use policies::{DEFAULT_FIRST_DELAY, DEFAULT_MAX_DELAY, StandardReconnectPolicy};
 pub use request::{DEFAULT_REQUEST_TIMEOUT, RequestBuilder, Requester};

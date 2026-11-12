@@ -4,6 +4,7 @@
 //! write buffer) and flushed once after draining ready siblings — fewer TCP syscalls under load.
 //! PING / DISCONNECT still flush immediately.
 
+mod ack_watch;
 mod acks;
 mod commands;
 mod io;
@@ -15,7 +16,7 @@ mod tests;
 
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -213,6 +214,13 @@ pub(crate) const WRITE_BUFFER_START_BYTES: usize = 8 * 1024;
 /// keep-alive tick.
 const WRITE_BUFFER_RETAIN_BYTES: usize = 64 * 1024;
 
+/// Whether a flush found the socket full and got bytes out since the watchdog that keeps
+/// `seen` last asked: the broker's TCP acknowledged data, so the broker is alive.
+fn peer_drained_socket(blocked_progress: &AtomicU32, seen: &mut u32) -> bool {
+    let now = blocked_progress.load(Ordering::Relaxed);
+    std::mem::replace(seen, now) != now
+}
+
 /// Gives back the memory a burst of large publishes left in the empty write buffer.
 ///
 /// The buffer keeps its largest capacity after a write (up to [`WRITE_BUFFER_HARD_FLUSH_BYTES`]
@@ -287,11 +295,15 @@ pub(super) struct PendingSubscribe {
     /// Filters of the caller's list answered without the broker: (position, reason); merged
     /// into the SUBACK's reason codes for the reply.
     pub(super) refused_locally: Vec<(usize, crate::codec::SubscribeAckReason)>,
+    /// The ack watchdog's look that first saw it unanswered ([`ack_watch::AckWatch`]).
+    pub(super) watched_since: Option<u32>,
 }
 
 pub(super) struct PendingUnsubscribe {
     pub(super) reply: UnsubscribeReply,
     pub(super) filters: Vec<ByteString>,
+    /// As [`PendingSubscribe::watched_since`].
+    pub(super) watched_since: Option<u32>,
 }
 
 impl SubUnsubWaiters {
@@ -300,6 +312,23 @@ impl SubUnsubWaiters {
             subscribe: PacketIdMap::default(),
             unsubscribe: PacketIdMap::default(),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.subscribe.is_empty() && self.unsubscribe.is_empty()
+    }
+
+    /// Every request with the ack watchdog's mark, for [`ack_watch::AckWatch::look`].
+    fn watched(&mut self) -> impl Iterator<Item = (&mut Option<u32>, crate::error::Awaited)> {
+        let subscribes = self
+            .subscribe
+            .values_mut()
+            .map(|pending| (&mut pending.watched_since, crate::error::Awaited::SubAck));
+        let unsubscribes = self
+            .unsubscribe
+            .values_mut()
+            .map(|pending| (&mut pending.watched_since, crate::error::Awaited::UnsubAck));
+        subscribes.chain(unsubscribes)
     }
 }
 
@@ -587,7 +616,7 @@ pub(crate) struct WriteSession {
     /// Broker Retain Available from CONNACK ([MQTT-3.2.2-14]).
     pub retain_available: bool,
     /// Read-task flag: true while blocked on a full handoff (keepalive watchdog exception).
-    pub handoff_stalled: Arc<AtomicBool>,
+    pub handoff_stalled: Arc<crate::connection::read::HandoffStall>,
     /// Read-task flag: set on any decoded inbound frame (keepalive liveness).
     pub inbound_activity: Arc<AtomicBool>,
     /// Optional bench hook — incremented per inbound QoS-1 PUBACK fed to the write buffer.
@@ -609,6 +638,8 @@ pub(crate) struct WriteSession {
     /// [`crate::ConnectOptions::ack_timeout`]: a retried restore SUBSCRIBE unanswered for
     /// this long ends the connection.
     pub ack_timeout: Duration,
+    /// [`crate::ConnectOptions::ack_stall_timeout`], at least `ack_timeout`; `None`: off.
+    pub ack_stall_timeout: Option<Duration>,
 }
 
 /// Runs the write task until cancelled, shut down, or signalled to exit.
@@ -663,11 +694,21 @@ where
     // give up after 1.5 x Keep Alive, the span after which a broker gives up on a silent
     // client (§3.1.2.10).
     let socket_written = session.socket_written;
+    let blocked_progress = AtomicU32::new(0);
+    // `blocked_progress` when the PINGRESP watchdog last looked.
+    let mut ping_seen_progress = 0;
+    let mut ack_watch = ack_watch::AckWatch::new(session.ack_stall_timeout);
     let flush_abort = FlushAbort::Hot {
         cancel: &cancel,
         shutdown_notify: &shutdown_notify,
-        stall_limit: (!keep_alive.is_zero()).then(|| keep_alive * 3 / 2),
+        // Without Keep Alive the ack watchdog's timeout bounds a write nobody reads.
+        stall_limit: if keep_alive.is_zero() {
+            ack_watch.as_ref().map(ack_watch::AckWatch::limit)
+        } else {
+            Some(keep_alive * 3 / 2)
+        },
         socket_written: socket_written.as_deref(),
+        blocked_progress: &blocked_progress,
     };
 
     // Each step below takes the writer only while it writes, so that the read task can write
@@ -711,7 +752,11 @@ where
     // drop deregisters from) the token under its mutex.
     let shutdown_wait = shutdown_notify.cancelled();
     let cancel_wait = cancel.cancelled();
-    tokio::pin!(shutdown_wait, cancel_wait);
+    // The ack watchdog's timer, created once and reset only when it is armed or looks, so a
+    // publish costs it nothing (see `ack_watch`).
+    let ack_look = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(shutdown_wait, cancel_wait, ack_look);
+    let mut ack_look_armed = false;
 
     loop {
         // A PUBACK handled in the previous iteration may have freed window slots.
@@ -758,6 +803,13 @@ where
         // may wake this loop (a broker withholding PUBACKs, Keep Alive off): look again now and
         // then, so the gate opens once the parked queue holds only publishes nobody waits for.
         let gate_closed = publish_waiters.parked_full();
+        if !ack_look_armed
+            && let Some(watch) = &ack_watch
+            && !(publish_waiters.by_id.is_empty() && waiters.is_empty())
+        {
+            ack_look.as_mut().reset(crate::util::deadline_after(watch.interval()));
+            ack_look_armed = true;
+        }
 
         tokio::select! {
             biased;
@@ -834,10 +886,14 @@ where
                 if inbound_activity.swap(false, Ordering::AcqRel) {
                     awaiting_pingresp = false;
                 }
+                // So does a full socket that drained: the PINGRESP may wait behind a backlog
+                // longer than Keep Alive on a slow uplink.
+                if peer_drained_socket(&blocked_progress, &mut ping_seen_progress) {
+                    awaiting_pingresp = false;
+                }
                 // MQTT §3.1.2.10 SHOULD: no broker traffic within ~keep_alive after PINGREQ → close.
                 // Exception: full-handoff stall (self-induced unread) must not look like a dead peer.
-                // Acquire pairs with read-task Release on handoff_stalled.
-                if awaiting_pingresp && !handoff_stalled.load(Ordering::Acquire) {
+                if awaiting_pingresp && !handoff_stalled.is_stalled() {
                     let _ = apply_queued_acks(
                         &mut control_rx,
                         &mut waiters,
@@ -850,9 +906,10 @@ where
                         &mut waiters,
                         &mut publish_waiters,
                         &mut inflight,
-                        WriteOutcome::Transport(TransportError::Connection(format!(
-                            "PINGRESP timed out after {keep_alive:?}"
-                        ))),
+                        WriteOutcome::Transport(TransportError::Unresponsive {
+                            awaited: crate::error::Awaited::PingResp,
+                            after: keep_alive,
+                        }),
                     );
                 }
                 if let Err(outcome) = send_packet(&mut framed, Packet::PingRequest, flush_abort).await {
@@ -893,14 +950,18 @@ where
                         if inbound_activity.swap(false, Ordering::AcqRel) {
                             awaiting_pingresp = false;
                         }
-                        if awaiting_pingresp && !handoff_stalled.load(Ordering::Acquire) {
+                        if peer_drained_socket(&blocked_progress, &mut ping_seen_progress) {
+                            awaiting_pingresp = false;
+                        }
+                        if awaiting_pingresp && !handoff_stalled.is_stalled() {
                             return finish_write_outcome(
                                 &mut waiters,
                                 &mut publish_waiters,
                                 &mut inflight,
-                                WriteOutcome::Transport(TransportError::Connection(format!(
-                                    "PINGRESP timed out after {keep_alive:?}"
-                                ))),
+                                WriteOutcome::Transport(TransportError::Unresponsive {
+                                    awaited: crate::error::Awaited::PingResp,
+                                    after: keep_alive,
+                                }),
                             );
                         }
                         if let Err(outcome) =
@@ -1261,6 +1322,42 @@ where
                         outcome,
                     )
                     .await;
+                }
+            }
+            // After the control arm: acknowledgements already queued are applied first.
+            () = &mut ack_look, if ack_look_armed => {
+                let Some(watch) = ack_watch.as_mut() else {
+                    continue;
+                };
+                if publish_waiters.by_id.is_empty() && waiters.is_empty() {
+                    ack_look_armed = false;
+                    continue;
+                }
+                ack_look.as_mut().reset(crate::util::deadline_after(watch.interval()));
+                let held_up = watch.client_held_up(&handoff_stalled, &blocked_progress);
+                let head = publish_waiters.by_id.values().map(|publish| publish.seq).min();
+                if let Some(awaited) = watch.look(held_up, head, waiters.watched()) {
+                    if shutdown_notify.is_cancelled() || cancel.is_cancelled() {
+                        continue;
+                    }
+                    tracing::warn!(%awaited, after = ?watch.limit(), "broker unresponsive: ending the connection");
+                    let _ = apply_queued_acks(
+                        &mut control_rx,
+                        &mut waiters,
+                        &mut publish_waiters,
+                        &mut inflight,
+                        &subscription_registry,
+                        generation,
+                    );
+                    return finish_write_outcome(
+                        &mut waiters,
+                        &mut publish_waiters,
+                        &mut inflight,
+                        WriteOutcome::Transport(TransportError::Unresponsive {
+                            awaited,
+                            after: watch.limit(),
+                        }),
+                    );
                 }
             }
             exit = stub_exit => {

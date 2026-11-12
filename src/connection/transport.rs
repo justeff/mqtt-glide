@@ -397,7 +397,13 @@ pub(crate) async fn open_tcp(options: &ConnectOptions, deadline: Instant) -> Res
         }
     };
 
-    if let Err(error) = stream.set_nodelay(options.tcp_nodelay) {
+    let configured = stream
+        .set_nodelay(options.tcp_nodelay)
+        .and_then(|()| match options.tcp_keepalive {
+            Some(keepalive) => set_tcp_keepalive(&stream, keepalive),
+            None => Ok(()),
+        });
+    if let Err(error) = configured {
         return Err(ConnectionOutcome::Transport(TransportError::Connection(
             error.to_string(),
         )));
@@ -418,6 +424,29 @@ pub(crate) async fn open_tcp(options: &ConnectOptions, deadline: Instant) -> Res
     }
 
     Ok(stream)
+}
+
+/// Turns on keepalive probes with the given timing (see [`TcpKeepalive`]).
+fn set_tcp_keepalive(stream: &TcpStream, keepalive: crate::TcpKeepalive) -> io::Result<()> {
+    let socket = socket2::SockRef::from(stream);
+    let params = socket2::TcpKeepalive::new().with_time(keepalive.idle());
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    ))]
+    let params = params
+        .with_interval(keepalive.interval())
+        .with_retries(keepalive.retries());
+    socket.set_tcp_keepalive(&params)?;
+    // Probes wait while written data is unacknowledged; this bounds that case too.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    socket.set_tcp_user_timeout(Some(keepalive.give_up_after()))?;
+    Ok(())
 }
 
 /// [`TcpStream::connect`] with the socket options that must be set before the handshake:
@@ -866,6 +895,41 @@ mod tests {
             .expect("tcp");
         let (server, _) = accept.await.expect("join accept");
         assert_eq!(stream.peer_addr().expect("peer"), server.local_addr().expect("local"));
+    }
+
+    /// The keepalive timing lands on the socket (and, on Linux, the matching user timeout);
+    /// without the option the probes stay off.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn open_tcp_sets_the_keepalive_timing() {
+        use crate::TcpKeepalive;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let accept = tokio::spawn(async move {
+            for _ in 0..2 {
+                let _ = listener.accept().await.expect("accept");
+            }
+        });
+        let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid");
+        let plain = ConnectOptions::new(url.clone());
+        let keepalive = TcpKeepalive::new(Duration::from_secs(60), Duration::from_secs(10), 3);
+        let probing = ConnectOptions::new(url).tcp_keepalive(keepalive);
+
+        let deadline = crate::util::std_deadline_after(Duration::from_secs(5));
+        let stream = open_tcp(&plain, deadline).await.expect("tcp");
+        assert!(!socket2::SockRef::from(&stream).keepalive().expect("read"));
+
+        let stream = open_tcp(&probing, deadline).await.expect("tcp");
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().expect("read"));
+        assert_eq!(socket.tcp_keepalive_time().expect("read"), Duration::from_secs(60));
+        assert_eq!(socket.tcp_keepalive_interval().expect("read"), Duration::from_secs(10));
+        assert_eq!(socket.tcp_keepalive_retries().expect("read"), 3);
+        #[cfg(target_os = "linux")]
+        assert_eq!(socket.tcp_user_timeout().expect("read"), Some(Duration::from_secs(90)));
+        accept.await.expect("join accept");
     }
 
     #[tokio::test]
