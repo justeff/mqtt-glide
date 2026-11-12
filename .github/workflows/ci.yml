@@ -110,6 +110,20 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  windows:
+    name: build on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+      # Socket options (TCP keepalive) differ per platform, and the Linux jobs never compile the
+      # Windows ones. ring, as aws-lc needs extra build tools there.
+      - name: cargo check (ring)
+        run: cargo check --lib --no-default-features --features tls-rustls-ring,testing,stats
+
   conformance:
     name: conformance matrix up to date
     runs-on: ubuntu-latest
