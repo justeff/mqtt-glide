@@ -4,7 +4,7 @@ use std::fmt;
 
 use crate::client::Password;
 
-use super::broker_url::{BrokerUrlError, split_host_port};
+use super::broker_url::{BrokerUrlError, is_host, split_host_port};
 
 /// Default port of an `http://` proxy URL without one.
 const DEFAULT_HTTP_PORT: u16 = 80;
@@ -34,13 +34,20 @@ pub struct HttpProxy {
 }
 
 impl HttpProxy {
-    /// A proxy at `host:port` without authentication.
+    /// A proxy at `host:port` without authentication. `host` is a host name or IP address
+    /// (IPv6 without brackets); [`crate::connect`] refuses anything else.
     pub fn new(host: impl Into<String>, port: u16) -> Self {
         Self {
             host: host.into(),
             port,
             credentials: None,
         }
+    }
+
+    /// Whether the host given to [`Self::new`] can be one: a single `:` means a port was
+    /// passed with it.
+    pub(crate) fn has_valid_host(&self) -> bool {
+        is_host(&self.host) && self.host.matches(':').count() != 1
     }
 
     /// Parses `http://[user:password@]host[:port]` (port defaults to 80; percent-escapes in

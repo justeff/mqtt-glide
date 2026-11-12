@@ -104,6 +104,67 @@ async fn session_runs_through_the_tunnel() {
     proxy.abort();
 }
 
+/// A proxy that refuses the credentials is tried three times, slowly, then the driver stops:
+/// they are fixed, and more attempts could lock the account. The refusals count from the
+/// first, not the failures before it (here a proxy still restarting), and by status: a proxy
+/// that words its reason phrase differently each time is the same refusal.
+#[tokio::test]
+async fn rejected_proxy_credentials_are_tried_three_times() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_port = listener.local_addr().expect("addr").port();
+    let accepted = Arc::new(Mutex::new(0));
+    let proxy = tokio::spawn({
+        let accepted = Arc::clone(&accepted);
+        async move {
+            loop {
+                let (mut client, _) = listener.accept().await.expect("accept");
+                let attempt = {
+                    let mut accepted = accepted.lock().expect("lock");
+                    *accepted += 1;
+                    *accepted
+                };
+                // Restarting at first: the connection drops before any answer.
+                if attempt <= 2 {
+                    drop(client);
+                    continue;
+                }
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(client.read_u8().await.expect("request byte"));
+                }
+                client
+                    .write_all(format!("HTTP/1.1 407 Proxy Authentication Required ({attempt})\r\n\r\n").as_bytes())
+                    .await
+                    .expect("respond");
+            }
+        }
+    });
+
+    let (tx, _rx) = mpsc::channel::<InboundMessage>(4);
+    let proxy_config = HttpProxy::new("127.0.0.1", proxy_port).basic_auth("svc", "wrong");
+    let (_client, connection, _phase) = connect(
+        options(1, proxy_config),
+        static_credentials(),
+        mqtt_glide::StandardReconnectPolicy::backoff(Duration::from_millis(20), Duration::from_millis(20)),
+        tx,
+        NoopLifecycle,
+    )
+    .expect("wiring");
+    let outcome = timeout(Duration::from_secs(5), connection.run()).await.expect("run");
+    assert!(
+        matches!(
+            outcome,
+            Err(ConnectionOutcome::Transport(TransportError::ProxyRefused {
+                status: 407,
+                ..
+            }))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(*accepted.lock().expect("lock"), 5);
+    proxy.abort();
+}
+
 /// A proxy that refuses the tunnel ends the attempt with a transport error naming its status.
 #[tokio::test]
 async fn refused_tunnel_is_a_transport_error() {
@@ -121,9 +182,7 @@ async fn refused_tunnel_is_a_transport_error() {
     .expect("wiring");
     let outcome = timeout(Duration::from_secs(5), connection.run()).await.expect("run");
     match outcome {
-        Err(ConnectionOutcome::Transport(TransportError::Connection(message))) => {
-            assert!(message.contains("407"), "{message}");
-        }
+        Err(ConnectionOutcome::Transport(TransportError::ProxyRefused { status, .. })) => assert_eq!(status, 407),
         other => panic!("expected a transport error, got {other:?}"),
     }
     proxy.await.expect("proxy");

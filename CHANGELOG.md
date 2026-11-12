@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ReconnectPolicy::delay_after` takes a `ReconnectContext` (the attempt in a row, how long the session lasted), and `stable_after` says when a session ends the streak. Migration: add `_ctx: &ReconnectContext`
 - `StandardReconnectPolicy` holds no state and is `Copy`: `new(delay, max_auth_backoff)` is now `backoff(first, max)`, whose delays grow; `DEFAULT_RECONNECT_DELAY` is `DEFAULT_FIRST_DELAY`, plus `DEFAULT_MAX_DELAY`
 - `MqttClient::requester` reports a refused response topic as `AppError::SubscribeRefused` instead of `InvalidRequest`
+- An HTTP proxy that refuses the tunnel is `TransportError::ProxyRefused { status, .. }` instead of a `TransportError::Connection` text. `StandardReconnectPolicy` tries a 407 three times, 15 to 30 s apart, then stops: the proxy credentials are fixed, and repeating them can lock the account. The driver logs a warning whenever its policy gives up
+- 0x8C Bad authentication method is `AuthError::BadAuthenticationMethod` in a CONNACK (was `TransportError::ConnectRefused`) and in a DISCONNECT (was `AuthError::NotAuthorized`), and no longer calls `invalidate()`; a CONNECT refused with it is retried after 15 to 30 s
 - Reconnects back off: `StandardReconnectPolicy::default()` waits about 1, 2, 4, 8 and 16 s, then 15 to 30 s, instead of 1 s each time, so a fleet no longer redials a recovering broker in lockstep. A session that stayed up 30 s starts over. Rate limits, quotas and bans (CONNACK 0x8A, 0x97, 0x9F; DISCONNECT 0x9F) and a session takeover wait 15 to 30 s at once
 - Auth failures no longer add up over the life of the process: a broker that ends every long session with 0x87 (an expired token) is redialled within a second each time, not after 30 s from the tenth time on
 - A broker that does not answer ends the connection as `TransportError::Unresponsive` (with `Awaited::PingResp` or `Awaited::WriteProgress`) instead of a `TransportError::Connection` text
@@ -24,11 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `ReconnectContext`, `StandardReconnectPolicy::backoff`, `DEFAULT_FIRST_DELAY`, `DEFAULT_MAX_DELAY`
+- `ReconnectContext` (with `same_in_row`), `StandardReconnectPolicy::backoff`, `DEFAULT_FIRST_DELAY`, `DEFAULT_MAX_DELAY`
 - `TransportError::Unresponsive` with `Awaited`
 - `ConnectOptions::ack_stall_timeout` and `DEFAULT_ACK_STALL_TIMEOUT`, `AppError::PublishUnanswered`
 - `ShutdownError::ClientDropped`
 - `AppError::SubscribeRefused`, `AppError::UnsubscribeRefused`
+- `TransportError::ProxyRefused`, `AuthError::BadAuthenticationMethod`
 - `TestBroker::refuse_unsubscribe`, `UnsubscribeAckReason::is_success`
 - `ConnectOptions::tcp_keepalive` with `TcpKeepalive` (idle, interval, retries; on Linux also `TCP_USER_TIMEOUT`), so a connection with MQTT Keep Alive off still notices a dead network path
 
@@ -37,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A slow uplink with a backlog longer than Keep Alive no longer ends the connection as a missing PINGRESP while the broker keeps reading
 - `shutdown()`: a PUBACK, SUBACK or UNSUBACK that arrives while it drains completes its request instead of failing as `ConnectionLost`, and a SUBSCRIBE or UNSUBSCRIBE already sent waits for its acknowledgement before the DISCONNECT
 - `Requester::close` reports an unsubscribe the broker refused (`AppError::UnsubscribeRefused`) instead of `Ok(())`; the subscription remains and its messages reach the inbound sink
+- `connect` refuses a host given to `HttpProxy::new` that is no host name or address, such as `proxy:3128` (`InvalidRequest`), instead of failing the name lookup on every attempt
 
 ## [0.5.3] - 2026-11-30
 

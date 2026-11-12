@@ -216,7 +216,10 @@ impl CredentialsProvider for AnonymousCredentials {
 ///
 /// The driver keeps the count of attempts in a row and hands it in with [`ReconnectContext`],
 /// so a policy needs no state of its own and one value can serve several clients. The
-/// default is [`crate::StandardReconnectPolicy`] (exponential backoff with jitter).
+/// default is [`crate::StandardReconnectPolicy`] (exponential backoff with jitter). A policy
+/// that retries every transport outcome also retries a proxy refusing its credentials
+/// ([`TransportError::ProxyRefused`](crate::TransportError::ProxyRefused) with status 407),
+/// which can lock the proxy account.
 ///
 /// # Examples
 ///
@@ -277,15 +280,27 @@ pub struct ReconnectContext {
     /// How long the session this outcome ended was connected; `None` if the attempt ended
     /// before the session was ready (dial, CONNACK or subscription restore failed).
     pub session_lasted: Option<Duration>,
+    /// Of those attempts, the last ones in a row that ended with this same outcome, this one
+    /// included: 1 when the one before ended otherwise. The peer's wording does not count (a
+    /// proxy's reason phrase, a broker's Reason String). A proxy that refuses the credentials
+    /// after a network outage, say, counts from its first refusal.
+    pub same_in_row: u32,
 }
 
 impl ReconnectContext {
-    /// A context, for testing a policy.
+    /// A context, for testing a policy: every attempt so far ended with this outcome.
     pub fn new(attempt: u32, session_lasted: Option<Duration>) -> Self {
         Self {
             attempt,
             session_lasted,
+            same_in_row: attempt,
         }
+    }
+
+    /// The same context with `same_in_row` attempts in a row that ended with this outcome.
+    pub fn same_in_row(mut self, same_in_row: u32) -> Self {
+        self.same_in_row = same_in_row;
+        self
     }
 }
 
@@ -662,7 +677,8 @@ impl MqttClient {
     /// - [`AppError::NotConnected`]: no connection is up; the next one authenticates afresh.
     /// - [`AppError::Backpressure`]: several re-authentications are waiting already.
     /// - [`AppError::Auth`]: the authenticator failed, or the broker refused the client
-    ///   (DISCONNECT 0x87 Not authorized or 0x8C Bad authentication method). The connection was
+    ///   (DISCONNECT 0x87 Not authorized, or 0x8C Bad authentication method as
+    ///   [`AuthError::BadAuthenticationMethod`](crate::AuthError::BadAuthenticationMethod)). The connection was
     ///   closed, unless [`Authenticator::start`](crate::Authenticator::start) failed (nothing
     ///   was sent then); the client reconnects per its [`ReconnectPolicy`] and authenticates anew.
     /// - [`AppError::ReauthenticationTimeout`]: the broker did not answer an AUTH within
@@ -1279,6 +1295,19 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     if let Some(authenticator) = options.authenticator.as_ref() {
         authenticator.validate()?;
     }
+    // Every attempt would fail the socket setup or the name lookup.
+    if let Some(reason) = options
+        .tcp_keepalive
+        .as_ref()
+        .and_then(crate::TcpKeepalive::invalid_reason)
+    {
+        return Err(ConnectError::Application(AppError::InvalidRequest(reason.into())));
+    }
+    if options.http_proxy.as_ref().is_some_and(|proxy| !proxy.has_valid_host()) {
+        return Err(ConnectError::Application(AppError::InvalidRequest(
+            "HTTP proxy host must be a host name or IP address, without port or brackets".into(),
+        )));
+    }
     // Basic splits at the first ':'; `HttpProxy::parse` refuses such a name, `basic_auth`
     // cannot, and every attempt would send other credentials than the ones given.
     if let Some((user, _)) = options.http_proxy.as_ref().and_then(crate::HttpProxy::credentials)
@@ -1481,6 +1510,34 @@ mod tests {
         assert!(matches!(err, ConnectError::Application(AppError::InvalidRequest(_))));
     }
 
+    /// TCP keepalive timing the operating system refuses fails at `connect`, not on every
+    /// attempt.
+    #[rstest::rstest]
+    #[case(
+        crate::TcpKeepalive::new(Duration::from_millis(500), Duration::from_secs(5), 3),
+        false
+    )]
+    #[case(
+        crate::TcpKeepalive::new(Duration::from_secs(60), Duration::from_secs(40_000), 3),
+        false
+    )]
+    #[case(crate::TcpKeepalive::new(Duration::from_secs(60), Duration::from_secs(5), 0), false)]
+    #[case(
+        crate::TcpKeepalive::new(Duration::from_secs(60), Duration::from_secs(5), 128),
+        false
+    )]
+    #[case(
+        crate::TcpKeepalive::new(Duration::from_secs(1), Duration::from_secs(32_767), 127),
+        true
+    )]
+    fn connect_checks_the_tcp_keepalive_timing(#[case] keepalive: crate::TcpKeepalive, #[case] valid: bool) {
+        let url = BrokerUrl::parse("mqtt://127.0.0.1:9").expect("url");
+        let options = ConnectOptions::new(url).tcp_keepalive(keepalive);
+        let (tx, _rx) = flume::bounded(1);
+        let result = connect(options, AnonymousCredentials, NoReconnect, tx, NoopLifecycle);
+        assert_eq!(result.is_ok(), valid, "{keepalive:?}");
+    }
+
     #[test]
     fn connect_rejects_clean_start_false_without_client_id() {
         let url = BrokerUrl::parse("mqtt://127.0.0.1:9").expect("url");
@@ -1500,6 +1557,32 @@ mod tests {
         let err = connect(options, AnonymousCredentials, NoReconnect, tx, NoopLifecycle)
             .expect_err("Basic cannot carry the name");
         assert!(matches!(err, ConnectError::Application(AppError::InvalidRequest(_))));
+    }
+
+    /// A proxy host that is no host name or address fails at `connect` rather than in the name
+    /// lookup of every attempt.
+    #[rstest::rstest]
+    #[case("", false)]
+    #[case("http://proxy", false)]
+    #[case("pro xy", false)]
+    #[case("[::1]", false)]
+    #[case("proxy:3128", false)]
+    #[case("a/b", false)]
+    #[case("proxy.internal", true)]
+    #[case("10.0.0.1", true)]
+    #[case("fd00::1", true)]
+    fn connect_checks_the_proxy_host(#[case] host: &str, #[case] valid: bool) {
+        let url = BrokerUrl::parse("mqtt://127.0.0.1:9").expect("url");
+        let options = ConnectOptions::new(url).http_proxy(crate::HttpProxy::new(host, 3128));
+        let (tx, _rx) = flume::bounded(1);
+        let result = connect(options, AnonymousCredentials, NoReconnect, tx, NoopLifecycle);
+        match result {
+            Ok(_) => assert!(valid, "{host:?} accepted"),
+            Err(err) => {
+                assert!(!valid, "{host:?} refused: {err:?}");
+                assert!(matches!(err, ConnectError::Application(AppError::InvalidRequest(_))));
+            }
+        }
     }
 
     /// Reconnects immediately after transport/protocol outcomes — used by tests that never wire a

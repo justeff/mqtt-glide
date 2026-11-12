@@ -251,12 +251,18 @@ pub(crate) fn connack_failure_outcome(
     server_reference: Option<ByteString>,
 ) -> ConnectionOutcome {
     match reason {
-        ConnectAckReason::NotAuthorized | ConnectAckReason::BadUserNameOrPassword => {
+        ConnectAckReason::NotAuthorized
+        | ConnectAckReason::BadUserNameOrPassword
+        | ConnectAckReason::BadAuthenticationMethod => {
             let detail = super::broker_detail(reason_string.as_deref(), server_reference.as_deref());
             if !detail.is_empty() {
-                tracing::warn!(reason = ?reason, detail = %detail, "CONNACK refused credentials");
+                tracing::warn!(reason = ?reason, detail = %detail, "CONNACK refused the client's authentication");
             }
-            ConnectionOutcome::Auth(AuthError::NotAuthorized)
+            ConnectionOutcome::Auth(if reason == ConnectAckReason::BadAuthenticationMethod {
+                AuthError::BadAuthenticationMethod
+            } else {
+                AuthError::NotAuthorized
+            })
         }
         reason => ConnectionOutcome::Transport(TransportError::ConnectRefused {
             reason,
@@ -323,6 +329,25 @@ pub(crate) async fn on_auth_failure(
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    /// Every CONNACK refusal maps to the outcome of its kind: an authentication failure, or the
+    /// refusal with its reason.
+    #[test]
+    fn every_connack_refusal_maps_by_kind() {
+        for code in 0x80..=u8::MAX {
+            let reason = ConnectAckReason::from(code);
+            let expected = match code {
+                0x86 | 0x87 => ConnectionOutcome::Auth(AuthError::NotAuthorized),
+                0x8C => ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod),
+                _ => ConnectionOutcome::Transport(TransportError::ConnectRefused {
+                    reason,
+                    reason_string: None,
+                    server_reference: None,
+                }),
+            };
+            assert_eq!(connack_failure_outcome(reason, None, None), expected, "{code:#x}");
+        }
+    }
 
     use bytes::Bytes;
     use nonzero_ext::nonzero;

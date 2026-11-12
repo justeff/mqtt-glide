@@ -26,6 +26,11 @@ pub enum AuthError {
     /// again.
     #[error("credentials provider failed: {0}")]
     Provider(String),
+    /// The broker does not accept the [`Authenticator`](crate::Authenticator)'s method (CONNACK
+    /// or DISCONNECT 0x8C Bad authentication method). Does not invalidate credentials: other
+    /// ones would not help.
+    #[error("broker does not accept the authentication method")]
+    BadAuthenticationMethod,
 }
 
 /// Transport-level failure (TCP, TLS, DNS), or the broker refusing or ending the connection.
@@ -83,6 +88,16 @@ pub enum TransportError {
         awaited: Awaited,
         /// How long it waited.
         after: std::time::Duration,
+    },
+    /// The HTTP proxy ([`ConnectOptions::http_proxy`](crate::ConnectOptions::http_proxy))
+    /// refused the tunnel to the broker, for example 407 Proxy Authentication Required.
+    #[error("HTTP proxy refused the tunnel: {status_line}")]
+    #[non_exhaustive]
+    ProxyRefused {
+        /// HTTP status of the proxy's answer.
+        status: u16,
+        /// Its status line, shortened and with control characters escaped.
+        status_line: String,
     },
 }
 

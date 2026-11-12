@@ -188,14 +188,19 @@ pub(crate) fn split_host_port(host_port: &str, default_port: u16) -> Result<(Str
     if host.is_empty() {
         return Err(BrokerUrlError::EmptyHost);
     }
-    // The host goes into DNS lookups, the TLS server name and an HTTP proxy's request line.
-    if host
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '\\' | '?' | '#' | '[' | ']'))
-    {
+    if !is_host(host) {
         return Err(BrokerUrlError::InvalidHost);
     }
     Ok((host.to_owned(), port))
+}
+
+/// Whether `host` can be a host name or IP address (IPv6 without brackets). It goes into DNS
+/// lookups, the TLS server name and an HTTP proxy's request line.
+pub(crate) fn is_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '\\' | '?' | '#' | '[' | ']'))
 }
 
 #[cfg(test)]

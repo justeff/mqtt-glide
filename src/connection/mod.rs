@@ -192,6 +192,9 @@ pub struct Connection<H: InboundSink = tokio::sync::mpsc::Sender<crate::codec::I
     /// Attempts in a row handed to the [`ReconnectPolicy`] since a session last stayed up for
     /// its `stable_after` (see [`crate::ReconnectContext::attempt`]).
     reconnect_attempt: u32,
+    /// The outcome of the last of those attempts, and how many in a row ended with it (see
+    /// [`crate::ReconnectContext::same_in_row`]).
+    last_outcome: Option<(ConnectionOutcome, u32)>,
 }
 
 impl<H: InboundSink> std::fmt::Debug for Connection<H> {
@@ -239,6 +242,7 @@ impl<H: InboundSink> Connection<H> {
             redirects_in_row: 0,
             session_up_since: None,
             reconnect_attempt: 0,
+            last_outcome: None,
         }
     }
 
@@ -665,7 +669,7 @@ impl<H: InboundSink> Connection<H> {
             }
             // Close the connection now, not after the reconnect delay.
             drop((framed_read, framed_write));
-            // The broker refused the client after its CONNACK (DISCONNECT 0x87 / 0x8C): the
+            // The broker refused the client after its CONNACK (DISCONNECT 0x87): the
             // cached credentials go, as for the same DISCONNECT in a running session.
             if matches!(failure.outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized)) {
                 self.invalidate_auth().await;
@@ -861,6 +865,7 @@ impl<H: InboundSink> Connection<H> {
         let session_lasted = up_since.filter(|_| from_active_session).map(|since| since.elapsed());
         if session_lasted.is_some_and(|lasted| lasted >= self.reconnect.stable_after()) {
             self.reconnect_attempt = 0;
+            self.last_outcome = None;
         }
         session_lasted
     }
@@ -868,15 +873,21 @@ impl<H: InboundSink> Connection<H> {
     /// One more attempt in a row, and the policy's delay for it.
     fn reconnect_delay(&mut self, outcome: &ConnectionOutcome, session_lasted: Option<Duration>) -> Option<Duration> {
         self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
-        let ctx = crate::client::ReconnectContext::new(self.reconnect_attempt, session_lasted);
+        let same_in_row = match &self.last_outcome {
+            Some((last, count)) if same_outcome(last, outcome) => count.saturating_add(1),
+            _ => 1,
+        };
+        self.last_outcome = Some((outcome.clone(), same_in_row));
+        let ctx = crate::client::ReconnectContext::new(self.reconnect_attempt, session_lasted).same_in_row(same_in_row);
         let delay = self.reconnect.delay_after(outcome, &ctx);
-        if let Some(delay) = delay {
-            tracing::info!(
+        match delay {
+            Some(delay) => tracing::info!(
                 outcome = outcome.category(),
                 attempt = ctx.attempt,
                 ?delay,
                 "reconnecting"
-            );
+            ),
+            None => tracing::warn!(%outcome, attempt = ctx.attempt, "the reconnect policy gave up"),
         }
         delay
     }
@@ -1163,6 +1174,27 @@ pub(crate) fn closing_reason(will_on_drop: bool) -> DisconnectReasonCode {
     }
 }
 
+/// Whether two outcomes count as the same for [`crate::ReconnectContext::same_in_row`]: the
+/// peer's own wording (a proxy's reason phrase, a broker's Reason String) does not matter.
+fn same_outcome(a: &ConnectionOutcome, b: &ConnectionOutcome) -> bool {
+    use ConnectionOutcome::Transport;
+    match (a, b) {
+        (
+            Transport(TransportError::ProxyRefused { status: a, .. }),
+            Transport(TransportError::ProxyRefused { status: b, .. }),
+        ) => a == b,
+        (
+            Transport(TransportError::ConnectRefused { reason: a, .. }),
+            Transport(TransportError::ConnectRefused { reason: b, .. }),
+        ) => a == b,
+        (
+            Transport(TransportError::BrokerDisconnect { reason: a, .. }),
+            Transport(TransportError::BrokerDisconnect { reason: b, .. }),
+        ) => a == b,
+        _ => a == b,
+    }
+}
+
 /// Broker-supplied diagnostics for error messages: Reason String and Server Reference.
 pub(crate) fn broker_detail(reason_string: Option<&str>, server_reference: Option<&str>) -> String {
     let mut detail = String::new();
@@ -1239,7 +1271,11 @@ pub(crate) fn map_broker_disconnect_outcome(disconnect: &crate::codec::Disconnec
             if !detail.is_empty() {
                 tracing::warn!(?reason, detail = %detail, "broker DISCONNECT");
             }
-            ConnectionOutcome::Auth(AuthError::NotAuthorized)
+            ConnectionOutcome::Auth(if reason == DisconnectReasonCode::NotAuthorized {
+                AuthError::NotAuthorized
+            } else {
+                AuthError::BadAuthenticationMethod
+            })
         }
         DisconnectReasonCode::ProtocolError
         | DisconnectReasonCode::MalformedPacket

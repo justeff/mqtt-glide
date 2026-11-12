@@ -48,10 +48,10 @@ where
     if (200..300).contains(&status) {
         Ok(())
     } else {
-        Err(TransportError::Connection(format!(
-            "HTTP proxy refused the tunnel: {}",
-            printable(status_line)
-        )))
+        Err(TransportError::ProxyRefused {
+            status,
+            status_line: printable(status_line),
+        })
     }
 }
 
@@ -188,9 +188,38 @@ mod tests {
             HttpProxy::new("proxy", 3128),
         )
         .await;
-        let error = result.expect_err("refused").to_string();
-        assert!(error.contains("407"), "{error}");
+        let error = result.expect_err("refused");
+        assert_eq!(
+            error,
+            TransportError::ProxyRefused {
+                status: 407,
+                status_line: "HTTP/1.1 407 Proxy Authentication Required".into(),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "HTTP proxy refused the tunnel: HTTP/1.1 407 Proxy Authentication Required"
+        );
         assert!(!request.contains("Proxy-Authorization"), "no credentials configured");
+    }
+
+    /// Every answer outside 2xx refuses the tunnel with its status; one without a status is a
+    /// plain connection failure.
+    #[rstest::rstest]
+    #[case(b"HTTP/1.1 403 Forbidden\r\n\r\n", Some(403))]
+    #[case(b"HTTP/1.1 407\r\n\r\n", Some(407))]
+    #[case(b"HTTP/1.0 502 Bad Gateway\r\n\r\n", Some(502))]
+    #[case(b"HTTP/1.1 300 Multiple Choices\r\n\r\n", Some(300))]
+    #[case(b"SSH-2.0-OpenSSH\r\n\r\n", None)]
+    #[case(b"HTTP/1.1 abc\r\n\r\n", None)]
+    #[tokio::test]
+    async fn a_refusal_carries_the_proxy_status(#[case] response: &'static [u8], #[case] status: Option<u16>) {
+        let (result, _, _) = run_proxy(response, HttpProxy::new("proxy", 3128)).await;
+        match (result.expect_err("refused"), status) {
+            (TransportError::ProxyRefused { status: got, .. }, Some(status)) => assert_eq!(got, status),
+            (TransportError::Connection(_), None) => {}
+            (error, _) => panic!("{error:?}"),
+        }
     }
 
     /// A proxy's status line reaches the error shortened and with control characters escaped.

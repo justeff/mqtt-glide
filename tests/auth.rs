@@ -8,8 +8,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use mqtt_glide::testing::{AuthRequest, AuthStep, TestBroker};
 use mqtt_glide::{
-    AppError, AuthError, AuthExchange, Authenticator, ClientBuilder, ConnectAckReason, ConnectError, InboundMessage,
-    MqttClient, QoS, StandardReconnectPolicy, TransportError,
+    AppError, AuthError, AuthExchange, Authenticator, ClientBuilder, ConnectError, InboundMessage, MqttClient, QoS,
+    StandardReconnectPolicy,
 };
 use tokio::sync::mpsc;
 
@@ -170,14 +170,13 @@ async fn refused_or_distrusted_authentication_fails_the_first_connect() {
     broker.enhanced_auth("another-method", |_| AuthStep::Accept(None));
     let error = client(&broker, &authenticator).await.expect_err("refused");
     assert!(
-        matches!(
-            error,
-            ConnectError::Transport(TransportError::ConnectRefused {
-                reason: ConnectAckReason::BadAuthenticationMethod,
-                ..
-            })
-        ),
+        matches!(error, ConnectError::Auth(AuthError::BadAuthenticationMethod)),
         "{error:?}"
+    );
+    assert_eq!(
+        authenticator.invalidations.load(Ordering::SeqCst),
+        1,
+        "other material would not help a method the broker does not take"
     );
 
     script(&broker, b"impostor", AuthStep::Refuse);
@@ -258,6 +257,23 @@ async fn refused_reauthentication_reconnects() {
     assert!(broker.wait_for_connects(2, WAIT).await, "reconnected");
     assert_eq!(authenticator.invalidations.load(Ordering::SeqCst), 1);
     round_trip(&client, &mut rx, "back").await;
+}
+
+/// A broker that no longer takes the method ends the re-authentication with DISCONNECT 0x8C:
+/// the client reports that method error and keeps its material, which would not help.
+#[tokio::test]
+async fn a_method_the_broker_dropped_fails_the_reauthentication() {
+    let broker = TestBroker::start().await.expect("broker");
+    script(&broker, b"server-ok", AuthStep::Accept(None));
+    let authenticator = Arc::new(NonceToken::default());
+    let (client, _rx) = client(&broker, &authenticator).await.expect("connect");
+
+    broker.enhanced_auth("another-method", |_| AuthStep::Accept(None));
+    assert_eq!(
+        client.reauthenticate().await,
+        Err(AppError::Auth(AuthError::BadAuthenticationMethod))
+    );
+    assert_eq!(authenticator.invalidations.load(Ordering::SeqCst), 0);
 }
 
 /// A re-authentication that cannot start sends nothing and leaves the connection alone.

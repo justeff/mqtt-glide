@@ -47,6 +47,34 @@ fn map_broker_disconnect_classifies_error_reason_codes() {
     );
 }
 
+/// Every DISCONNECT Reason Code maps to the outcome of its kind; the authentication failures
+/// (0x87, 0x8C) as in a CONNACK.
+#[test]
+fn every_disconnect_reason_maps_by_kind() {
+    use crate::codec::{Disconnect, DisconnectReasonCode};
+
+    for code in 0x80..=u8::MAX {
+        let Ok(reason) = DisconnectReasonCode::try_from(code) else {
+            continue;
+        };
+        let outcome = map_broker_disconnect_outcome(&Disconnect::new(reason));
+        match code {
+            0x87 => assert_eq!(outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized)),
+            0x8C => assert_eq!(outcome, ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod)),
+            0x81 | 0x82 | 0x94 | 0x95 => assert!(matches!(outcome, ConnectionOutcome::Protocol(_)), "{code:#x}"),
+            _ => assert_eq!(
+                outcome,
+                ConnectionOutcome::Transport(TransportError::BrokerDisconnect {
+                    reason,
+                    reason_string: None,
+                    server_reference: None,
+                }),
+                "{code:#x}"
+            ),
+        }
+    }
+}
+
 #[tokio::test]
 async fn run_returns_observable_result_on_shutdown() {
     let (client, connection, mut phase) = test_connect().await;

@@ -4,13 +4,17 @@ use std::time::Duration;
 
 use crate::client::{ReconnectContext, ReconnectPolicy};
 use crate::codec::{ConnectAckReason, DisconnectReasonCode};
-use crate::error::{ConnectionOutcome, TransportError};
+use crate::error::{AuthError, ConnectionOutcome, TransportError};
 
 /// First reconnect delay of [`StandardReconnectPolicy::default`].
 pub const DEFAULT_FIRST_DELAY: Duration = Duration::from_secs(1);
 
 /// Longest reconnect delay of [`StandardReconnectPolicy::default`].
 pub const DEFAULT_MAX_DELAY: Duration = Duration::from_secs(30);
+
+/// 407s in a row after which a proxy stops the driver: the proxy credentials are fixed, and
+/// every attempt is one more failed login on an account that may lock.
+const PROXY_AUTH_ATTEMPTS: u32 = 3;
 
 /// Shortest first delay [`StandardReconnectPolicy::backoff`] accepts: a zero would never grow.
 const MIN_FIRST_DELAY: Duration = Duration::from_millis(1);
@@ -25,9 +29,9 @@ const MIN_FIRST_DELAY: Duration = Duration::from_millis(1);
 ///
 /// | Outcome | Delay |
 /// |---|---|
-/// | shutdown, application error | none: the driver stops |
+/// | shutdown, a fatal error ([`ConnectionOutcome::Fatal`]); an HTTP proxy's third 407 in a row | none: the driver stops |
 /// | the end of a session that stayed up for the maximum delay, at most 30 s (transport) | a random part of the first delay |
-/// | DISCONNECT 0x8E Session taken over or 0x9F Connection rate exceeded; CONNACK 0x8A Banned, 0x97 Quota exceeded or 0x9F | half to all of the maximum |
+/// | DISCONNECT 0x8E Session taken over or 0x9F Connection rate exceeded; CONNACK 0x8A Banned, 0x8C Bad authentication method, 0x97 Quota exceeded or 0x9F; an HTTP proxy's 407 before that | half to all of the maximum |
 /// | anything else: transport, protocol, auth, other refusals | half to all of first × 2^(attempt − 1), at most the maximum |
 ///
 /// With the defaults (1 s, 30 s) a broker that stays down is dialled after about 1, 2, 4, 8
@@ -83,7 +87,12 @@ impl StandardReconnectPolicy {
     fn delay_with(&self, outcome: &ConnectionOutcome, ctx: &ReconnectContext, random: f64) -> Option<Duration> {
         match outcome {
             ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
-            _ if asks_to_wait_long(outcome) => Some(self.max_delay.mul_f64(0.5 + random / 2.0)),
+            ConnectionOutcome::Transport(TransportError::ProxyRefused { status: 407, .. })
+                if ctx.same_in_row >= PROXY_AUTH_ATTEMPTS =>
+            {
+                None
+            }
+            _ if asks_to_wait_long(outcome, ctx) => Some(self.max_delay.mul_f64(0.5 + random / 2.0)),
             ConnectionOutcome::Transport(error)
                 if !ends_busy(error) && ctx.session_lasted.is_some_and(|lasted| lasted >= self.stable_after()) =>
             {
@@ -98,9 +107,13 @@ impl StandardReconnectPolicy {
     }
 }
 
-/// The broker refused or ended the connection for a reason more attempts make worse.
-fn asks_to_wait_long(outcome: &ConnectionOutcome) -> bool {
+/// The broker refused or ended the connection for a reason more attempts make worse, or that
+/// only the other side can fix.
+fn asks_to_wait_long(outcome: &ConnectionOutcome, ctx: &ReconnectContext) -> bool {
     match outcome {
+        // A CONNECT refused for its method; after a DISCONNECT (a refused re-authentication) a
+        // fresh CONNECT may still pass.
+        ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod) => ctx.session_lasted.is_none(),
         ConnectionOutcome::Transport(TransportError::BrokerDisconnect { reason, .. }) => matches!(
             reason,
             DisconnectReasonCode::SessionTakenOver | DisconnectReasonCode::ConnectionRateExceeded
@@ -109,6 +122,7 @@ fn asks_to_wait_long(outcome: &ConnectionOutcome) -> bool {
             reason,
             ConnectAckReason::Banned | ConnectAckReason::QuotaExceeded | ConnectAckReason::ConnectionRateExceeded
         ),
+        ConnectionOutcome::Transport(TransportError::ProxyRefused { status, .. }) => *status == 407,
         _ => false,
     }
 }
@@ -179,6 +193,13 @@ mod tests {
         })
     }
 
+    fn proxy_refused(status: u16) -> ConnectionOutcome {
+        ConnectionOutcome::Transport(TransportError::ProxyRefused {
+            status,
+            status_line: format!("HTTP/1.1 {status} Refused"),
+        })
+    }
+
     /// The delay window `[low, high]` of `outcome` at `attempt`, after a session of `lasted`.
     fn window(outcome: &ConnectionOutcome, attempt: u32, lasted: Option<Duration>) -> (Duration, Duration) {
         let ctx = ReconnectContext::new(attempt, lasted);
@@ -189,6 +210,18 @@ mod tests {
 
     fn secs(low: f64, high: f64) -> (Duration, Duration) {
         (Duration::from_secs_f64(low), Duration::from_secs_f64(high))
+    }
+
+    /// A proxy that refuses the credentials is asked twice more, slowly, then left alone; the
+    /// refusals count from the first, not the failures before it (a proxy restart, say).
+    #[test]
+    fn a_proxy_refusing_the_credentials_stops_the_driver_on_its_third_refusal() {
+        assert_eq!(window(&proxy_refused(407), 2, None), secs(15.0, 30.0));
+        for (attempt, refusals, stops) in [(3, 3, true), (40, 3, true), (5, 1, false), (5, 2, false)] {
+            let ctx = ReconnectContext::new(attempt, None).same_in_row(refusals);
+            let delay = policy().delay_after(&proxy_refused(407), &ctx);
+            assert_eq!(delay.is_none(), stops, "{attempt}/{refusals}");
+        }
     }
 
     #[test]
@@ -213,7 +246,14 @@ mod tests {
     #[case::saturated(u32::MAX, (15.0, 30.0))]
     #[case::hand_built_zero(0, (0.5, 1.0))]
     fn failures_back_off_exponentially(#[case] attempt: u32, #[case] expected: (f64, f64)) {
-        for outcome in [transport(), protocol(), auth(), refused(ConnectAckReason::ServerBusy)] {
+        for outcome in [
+            transport(),
+            protocol(),
+            auth(),
+            refused(ConnectAckReason::ServerBusy),
+            proxy_refused(403),
+            proxy_refused(502),
+        ] {
             assert_eq!(
                 window(&outcome, attempt, None),
                 secs(expected.0, expected.1),
@@ -284,9 +324,19 @@ mod tests {
     #[case::banned(refused(ConnectAckReason::Banned))]
     #[case::quota(refused(ConnectAckReason::QuotaExceeded))]
     #[case::rate_refused(refused(ConnectAckReason::ConnectionRateExceeded))]
+    #[case::proxy_credentials(proxy_refused(407))]
     fn the_broker_asks_for_a_long_wait(#[case] outcome: ConnectionOutcome) {
         assert_eq!(window(&outcome, 1, None), secs(15.0, 30.0));
         assert_eq!(window(&outcome, 1, Some(Duration::from_secs(3600))), secs(15.0, 30.0));
+    }
+
+    /// A CONNECT refused for its authentication method waits long; a session the broker ended
+    /// with 0x8C (a refused re-authentication) is redialled as usual.
+    #[test]
+    fn a_refused_authentication_method_waits_long_only_when_connecting() {
+        let outcome = ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod);
+        assert_eq!(window(&outcome, 1, None), secs(15.0, 30.0));
+        assert_eq!(window(&outcome, 1, Some(MAX)), secs(0.5, 1.0));
     }
 
     #[test]

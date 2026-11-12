@@ -87,7 +87,9 @@ pub struct TcpKeepalive {
 
 impl TcpKeepalive {
     /// The first probe after `idle` without traffic, then one every `interval`; the
-    /// connection ends after `retries` unanswered probes.
+    /// connection ends after `retries` unanswered probes. The operating system takes whole
+    /// seconds from 1 to 32 767 for `idle` and `interval`, and 1 to 127 `retries`;
+    /// [`crate::connect`] refuses other values.
     pub const fn new(idle: Duration, interval: Duration, retries: u32) -> Self {
         Self {
             idle,
@@ -127,6 +129,18 @@ impl TcpKeepalive {
     ))]
     pub(crate) const fn retries(&self) -> u32 {
         self.retries
+    }
+
+    /// What the operating system would refuse on every connect, if anything.
+    pub(crate) fn invalid_reason(&self) -> Option<&'static str> {
+        let seconds = 1..=32_767;
+        if !seconds.contains(&self.idle.as_secs()) || !seconds.contains(&self.interval.as_secs()) {
+            Some("TCP keepalive idle and interval must be 1 to 32 767 seconds")
+        } else if !(1..=127).contains(&self.retries) {
+            Some("TCP keepalive retries must be 1 to 127")
+        } else {
+            None
+        }
     }
 
     /// How long until a dead path ends the connection: `idle + interval × retries`.
@@ -257,7 +271,11 @@ pub struct ConnectOptions {
     pub request_response_information: bool,
     /// Reach the broker through an HTTP proxy (`CONNECT` tunnel); see [`HttpProxy`].
     ///
-    /// Default `None`: connect directly. Not read from `HTTP(S)_PROXY`; set it explicitly.
+    /// Default `None`: connect directly. Not read from `HTTP(S)_PROXY`; set it explicitly. A
+    /// proxy that refuses the tunnel ends the attempt with
+    /// [`TransportError::ProxyRefused`](crate::TransportError::ProxyRefused);
+    /// [`StandardReconnectPolicy`](crate::StandardReconnectPolicy) stops after three 407s in
+    /// a row, as the proxy credentials cannot change.
     pub http_proxy: Option<HttpProxy>,
     /// Enhanced authentication (§4.12); see [`Self::authenticator`]. Default `None`: CONNECT
     /// carries no Authentication Method.
