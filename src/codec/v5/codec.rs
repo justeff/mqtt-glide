@@ -9,6 +9,9 @@ use crate::codec::properties::var_int_len_u32;
 use crate::codec::types::{MAX_PACKET_SIZE, packet_type};
 use crate::codec::utils::{MAX_VARIABLE_LENGTH, MINIMAL_PACKET_ID_ACK_WIRE_LEN, decode_variable_length};
 
+/// How far the decoder reserves ahead of the bytes buffered for an incomplete frame.
+const READ_AHEAD_MAX: usize = 1024 * 1024;
+
 /// Worst-case fixed-header overhead: 1 type byte + 4-byte Remaining Length varint (§2.1.4).
 const WIRE_HEADER_BUDGET: u32 = 5;
 
@@ -160,7 +163,11 @@ impl Decoder for V5Codec {
             });
         }
         if src.len() < wire_size {
-            src.reserve(wire_size - src.len());
+            // Grow with what arrives, not with what a five-byte header claims (up to 256 MiB
+            // without a Maximum Packet Size): at most READ_AHEAD_MAX, or as much as is
+            // buffered already, ahead.
+            let missing = wire_size - src.len();
+            src.reserve(missing.min(READ_AHEAD_MAX.max(src.len())));
             return Ok(None);
         }
 
@@ -258,6 +265,17 @@ mod tests {
 
     use super::*;
     use crate::codec::v5::packet::Connect;
+
+    /// A header that announces a huge packet reserves room only as the bytes arrive, not the
+    /// whole announced size at once.
+    #[test]
+    fn an_announced_size_does_not_reserve_it_up_front() {
+        let mut codec = V5Codec::default();
+        // PUBLISH QoS 0 announcing 200 MiB, then three body bytes.
+        let mut buf = BytesMut::from(&[0x30, 0x80, 0x80, 0x80, 0x64, 0, 1, b't'][..]);
+        assert!(codec.decode(&mut buf).expect("incomplete").is_none());
+        assert!(buf.capacity() <= 2 * READ_AHEAD_MAX, "reserved {}", buf.capacity());
+    }
 
     fn assert_sync<T: Sync>() {}
 

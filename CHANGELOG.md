@@ -45,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A slow uplink with a backlog longer than Keep Alive no longer ends the connection as a missing PINGRESP while the broker keeps reading
 - `shutdown()`: a PUBACK, SUBACK or UNSUBACK that arrives while it drains completes its request instead of failing as `ConnectionLost`, and a SUBSCRIBE or UNSUBSCRIBE already sent waits for its acknowledgement before the DISCONNECT
 - `Requester::close` reports an unsubscribe the broker refused (`AppError::UnsubscribeRefused`) instead of `Ok(())`; the subscription remains and its messages reach the inbound sink
+- A decoder without a Maximum Packet Size (`testing::TestBroker`) reserves memory as a packet's bytes arrive, not the up to 256 MiB its header announces
 - Broker text in error messages (Reason String, Server Reference) has its control characters escaped
 - `connect` refuses a host given to `HttpProxy::new` that is no host name or address, such as `proxy:3128` (`InvalidRequest`), instead of failing the name lookup on every attempt
 - `testing::TestBroker` honours Retain Handling (no retained messages with 2, or with 1 for a subscription that exists) and Retain As Published (forwarded messages keep RETAIN)
