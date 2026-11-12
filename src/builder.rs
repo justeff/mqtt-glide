@@ -7,8 +7,8 @@
 //! example `tokio::sync::mpsc::Sender`, or `flume::Sender` / `async_channel::Sender` with the
 //! `flume` / `async-channel` feature),
 //! [`.on_inbound`](ClientBuilder::on_inbound) for an inline handler on the read task,
-//! or [`.discard_inbound`](ClientBuilder::discard_inbound) to drain/drop messages in a
-//! background task. These paths are mutually exclusive (compile-time). The unset state
+//! or [`.discard_inbound`](ClientBuilder::discard_inbound) to drop them on the read task.
+//! These paths are mutually exclusive (compile-time). The unset state
 //! does not expose `connect`.
 //!
 //! The state is part of the type: [`InboundSinkUnset`], [`InboundSinkReady`] or
@@ -49,11 +49,9 @@
 //! # }
 //! ```
 
-use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::client::{
@@ -165,12 +163,8 @@ impl ClientBuilder<InboundSinkUnset> {
         self.inbound_sink(OnInboundSink::new(handler))
     }
 
-    /// Discards inbound PUBLISH messages (spawns a drain task on [`Self::connect`]).
-    ///
-    /// The discard channel is sized at [`Self::connect`] from the **final**
-    /// [`ConnectOptions::receive_maximum`] (after any [`.options`](Self::options)
-    /// overrides), so discard does not inflate the inbound stall ceiling beyond the
-    /// CONNECT receive window.
+    /// Discards inbound PUBLISH messages: the read task drops (and acknowledges) each one as it
+    /// arrives.
     pub fn discard_inbound(self) -> ClientBuilder<InboundSinkDiscard> {
         ClientBuilder {
             config: self.config,
@@ -272,7 +266,7 @@ impl<S: InboundSink> ClientBuilder<InboundSinkReady<S>> {
     /// handle, stops it. On wait failure this method best-effort shuts the client down and
     /// joins the driver so reconnect cannot continue after `Err`.
     pub async fn connect(self) -> Result<MqttClient, ConnectError> {
-        finish_connect(self.config, self.handoff.sink, None).await
+        finish_connect(self.config, self.handoff.sink).await
     }
 }
 
@@ -285,9 +279,8 @@ impl ClientBuilder<InboundSinkDiscard> {
     /// handle, stops it. On wait failure this method best-effort shuts the client down and
     /// joins the driver so reconnect cannot continue after `Err`.
     pub async fn connect(self) -> Result<MqttClient, ConnectError> {
-        let receive_maximum = self.config.options.receive_maximum;
-        let (tx, rx) = make_discard_channel(receive_maximum);
-        finish_connect(self.config, tx, Some(rx)).await
+        // Dropped on the read task as they arrive (and acknowledged), no channel or task.
+        finish_connect(self.config, OnInboundSink::new(drop::<InboundMessage>)).await
     }
 }
 
@@ -296,11 +289,7 @@ impl ClientBuilder<InboundSinkDiscard> {
 /// ran out; waiting exactly as long would race it and usually win with a generic error.
 const CONNECT_RESULT_GRACE: Duration = Duration::from_millis(500);
 
-async fn finish_connect<S: InboundSink>(
-    config: BuilderConfig,
-    sink: S,
-    discard_rx: Option<mpsc::Receiver<InboundMessage>>,
-) -> Result<MqttClient, ConnectError> {
+async fn finish_connect<S: InboundSink>(config: BuilderConfig, sink: S) -> Result<MqttClient, ConnectError> {
     let BuilderConfig {
         mut options,
         credentials,
@@ -314,10 +303,6 @@ async fn finish_connect<S: InboundSink>(
     }
 
     let connect_timeout = options.connect_timeout;
-
-    if let Some(mut rx) = discard_rx {
-        tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    }
 
     let (client, connection, mut phase) = connect_with_shared(options, credentials, reconnect, sink, lifecycle)?;
 
@@ -351,11 +336,6 @@ impl Drop for ShutdownUnlessReturned {
             let _ = futures_util::FutureExt::now_or_never(client.shutdown());
         }
     }
-}
-
-/// Bounded discard handoff capacity = CONNECT `Receive Maximum`.
-fn make_discard_channel(receive_maximum: NonZeroU16) -> (mpsc::Sender<InboundMessage>, mpsc::Receiver<InboundMessage>) {
-    mpsc::channel(usize::from(receive_maximum.get()))
 }
 
 /// Awaits the detached driver and logs join panics.
@@ -413,8 +393,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use bytes::Bytes;
-    use bytestring::ByteString;
     use futures_util::{SinkExt, StreamExt};
     use tokio::sync::Mutex;
 
@@ -651,27 +629,6 @@ mod tests {
         assert_eq!(seen.load(Ordering::SeqCst), 1);
 
         client.shutdown().await.expect("shutdown");
-    }
-
-    /// Discard channel capacity follows final `receive_maximum` (not a hardcoded default).
-    #[test]
-    fn discard_channel_capacity_matches_receive_maximum() {
-        let receive_maximum = NonZeroU16::new(7).expect("nz");
-        let (tx, rx) = make_discard_channel(receive_maximum);
-        let stub = || InboundMessage {
-            topic: ByteString::from_static("t"),
-            payload: Bytes::new(),
-            properties: Default::default(),
-            qos: QoS::AtMostOnce,
-            retain: false,
-            dup: false,
-            subscription_ids: Vec::new(),
-        };
-        for _ in 0..7 {
-            assert!(tx.try_send(stub()).is_ok());
-        }
-        assert!(tx.try_send(stub()).is_err(), "8th send must fail on capacity 7");
-        drop(rx);
     }
 
     /// A broker that takes the CONNECT and never answers fails `connect()` with the driver's
