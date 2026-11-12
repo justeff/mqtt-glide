@@ -226,7 +226,7 @@ Client versions: each detail page (`meta.json` of the run).
 
 ## x86 cross-check
 
-The core cells on native Linux x86: Intel Core Ultra 7 258V, Fedora 44 (kernel 7.2), client on P-cores 0-3, mock on 4-5, publisher on 6-7, 256 B, median of 3, clients taking turns. Same versions as above. glide is ahead in every cell it runs except receiving QoS 0, a tie at about half rumqttc's CPU per message (279 vs 490 ns).
+The core cells on native Linux x86: Intel Core Ultra 7 258V, Fedora 44 (kernel 7.2), client on P-cores 0-3, mock on 4-5, publisher on 6-7, 256 B, median of 3, clients taking turns. Same versions as above. glide is ahead in every cell it runs except receiving QoS 0, a tie at about half rumqttc's CPU per message (279 vs 490 ns). That tie is the load generator's limit on this host (glide receives QoS 1 faster than QoS 0 there), so read that row by CPU per message.
 
 | Cell (msg/s) | glide | rumqttc | mqtt5 |
 |---|---:|---:|---:|
