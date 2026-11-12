@@ -37,6 +37,7 @@ exclude = [
 
 [lints.rust]
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(glide_unwind_check)"] }
 
 [package.metadata.docs.rs]
 features = ["websocket", "testing", "stats", "flume", "async-channel"]

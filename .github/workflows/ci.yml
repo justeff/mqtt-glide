@@ -56,6 +56,11 @@ jobs:
       # shipped keeps the codec private, so check it on its own for dead code.
       - name: clippy library as shipped (${{ matrix.name }})
         run: cargo clippy --lib --features testing,stats,flume,async-channel ${{ matrix.args }} -- -D warnings
+      # Without the dev-dependencies, which take it away through tokio's `parking_lot`.
+      - name: public handles unwind-safe (${{ matrix.name }})
+        run: cargo check --lib --features testing,stats,flume,async-channel ${{ matrix.args }}
+        env:
+          RUSTFLAGS: --cfg glide_unwind_check
 
   test:
     name: test

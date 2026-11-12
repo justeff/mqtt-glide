@@ -117,3 +117,15 @@ pub use util::{
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 mod readme_doctests {}
+
+// The public handles stay unwind-safe (0.5.1 shipped them so). Checked by CI only: a dependency
+// graph that enables tokio's `parking_lot` (ours with dev-dependencies, or a user's) takes it
+// away, which must not fail anyone's build.
+#[cfg(glide_unwind_check)]
+const _: () = {
+    fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    let _ = unwind_safe::<MqttClient>;
+    let _ = unwind_safe::<Requester>;
+    let _ = unwind_safe::<PublishBuilder<'static>>;
+    let _ = unwind_safe::<RequestBuilder<'static>>;
+};
