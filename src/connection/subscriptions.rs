@@ -288,12 +288,7 @@ pub(crate) fn apply_unsubscribe_ack_to_registry(
     let to_remove: Vec<_> = filters
         .iter()
         .zip(reasons.iter())
-        .filter(|(_, reason)| {
-            matches!(
-                reason,
-                UnsubscribeAckReason::Success | UnsubscribeAckReason::NoSubscriptionExisted
-            )
-        })
+        .filter(|(_, reason)| reason.is_success())
         .map(|(filter, _)| filter.clone())
         .collect();
     registry.remove(to_remove);

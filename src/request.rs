@@ -187,9 +187,7 @@ impl Requester {
         drop(route);
         subscribed?;
         if let Some(reason) = refused {
-            return Err(AppError::InvalidRequest(format!(
-                "broker refused the response topic subscription: {reason:?}"
-            )));
+            return Err(AppError::SubscribeRefused(reason));
         }
         Ok(Self {
             client: client.clone(),
@@ -218,8 +216,14 @@ impl Requester {
 
     /// Stops routing the response topic and unsubscribes from it. Requests still in flight
     /// on other clones of this requester will time out, and closing one of them does nothing.
-    /// Another requester the client made for the same topic keeps working: the topic stays routed and subscribed until the last one
-    /// closes.
+    /// Another requester the client made for the same topic keeps working: the topic stays
+    /// routed and subscribed until the last one closes.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`MqttClient::unsubscribe`], and [`AppError::UnsubscribeRefused`] when the
+    /// broker refuses: the subscription remains, and later messages on the topic reach the
+    /// inbound sink; [`MqttClient::unsubscribe`] can try again.
     pub async fn close(self) -> Result<(), AppError> {
         // Another clone closed it already: the topic may be another requester's now.
         if self.closed.swap(true, Ordering::AcqRel) {
@@ -228,7 +232,11 @@ impl Requester {
         if !self.client.response_router().remove_topic(&self.response_topic) {
             return Ok(());
         }
-        self.client.unsubscribe([self.response_topic]).await.map(|_| ())
+        let response = self.client.unsubscribe([self.response_topic]).await?;
+        match response.iter().find(|reason| !reason.is_success()) {
+            Some(&reason) => Err(AppError::UnsubscribeRefused(reason)),
+            None => Ok(()),
+        }
     }
 }
 

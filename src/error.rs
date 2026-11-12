@@ -224,6 +224,14 @@ pub enum AppError {
     /// ([`Delivery::Unknown`](crate::Delivery::Unknown)).
     #[error("publish given up: the broker did not acknowledge it on three connections")]
     PublishUnanswered,
+    /// [`MqttClient::requester`](crate::MqttClient::requester): the broker refused the
+    /// subscription to the response topic.
+    #[error("subscription refused by broker: {0:?}")]
+    SubscribeRefused(crate::codec::SubscribeAckReason),
+    /// [`Requester::close`](crate::Requester::close): the broker refused to unsubscribe the
+    /// response topic, so it keeps sending there; those messages now reach the inbound sink.
+    #[error("unsubscribe refused by broker: {0:?}")]
+    UnsubscribeRefused(crate::codec::UnsubscribeAckReason),
 }
 
 /// Graceful or requested shutdown.

@@ -148,6 +148,8 @@ struct State {
     ack_with: Option<AckFn>,
     /// Topic filters every SUBSCRIBE gets refused, with the reason code to answer.
     refused_filters: HashMap<String, SubscribeAckReason>,
+    /// Topic filters every UNSUBSCRIBE gets refused, with the reason code to answer.
+    refused_unsubscribes: HashMap<String, UnsubscribeAckReason>,
     shared_cursor: usize,
     /// Sessions of disconnected clients, by Client Identifier.
     sessions: HashMap<String, Session>,
@@ -473,6 +475,17 @@ impl TestBroker {
         match reason {
             Some(reason) => state.refused_filters.insert(filter.to_owned(), reason),
             None => state.refused_filters.remove(filter),
+        };
+    }
+
+    /// Answers every following UNSUBSCRIBE of exactly `filter` (as the client sends it) with
+    /// `reason` and keeps the subscription, like a broker whose ACL denies it (`None`: remove it
+    /// again). Use a code of 0x80 or above, such as [`UnsubscribeAckReason::NotAuthorized`].
+    pub fn refuse_unsubscribe(&self, filter: &str, reason: Option<UnsubscribeAckReason>) {
+        let mut state = lock(&self.shared);
+        match reason {
+            Some(reason) => state.refused_unsubscribes.insert(filter.to_owned(), reason),
+            None => state.refused_unsubscribes.remove(filter),
         };
     }
 
@@ -832,10 +845,15 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
             DecodedFrame::Control(Packet::Unsubscribe(unsubscribe)) => {
                 let status = {
                     let mut state = lock(&shared);
+                    let state = &mut *state;
                     let conn = state.connections.get_mut(&id);
                     let mut status = Vec::new();
                     if let Some(conn) = conn {
                         for filter in &unsubscribe.topic_filters {
+                            if let Some(&reason) = state.refused_unsubscribes.get(&**filter) {
+                                status.push(reason);
+                                continue;
+                            }
                             let (group, filter) = split_shared(filter);
                             let before = conn.subscriptions.len();
                             conn.subscriptions

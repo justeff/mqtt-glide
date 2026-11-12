@@ -178,6 +178,15 @@ pub enum UnsubscribeAckReason {
     PacketIdentifierInUse = 145,
 }
 
+impl UnsubscribeAckReason {
+    /// Whether the broker holds no such subscription any more: removed, or there was none
+    /// (0x11 No subscription existed). A code of 0x80 or above refuses the unsubscribe.
+    #[inline]
+    pub fn is_success(self) -> bool {
+        (self as u8) < 0x80
+    }
+}
+
 impl TryFrom<u8> for UnsubscribeAckReason {
     type Error = UnknownCode;
 
@@ -495,6 +504,17 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    /// Only codes of 0x80 or above refuse an unsubscribe; 0x11 says the subscription is gone.
+    #[test]
+    fn unsubscribe_success_is_below_0x80() {
+        let successes: Vec<u8> = (0..=u8::MAX)
+            .filter_map(|code| UnsubscribeAckReason::try_from(code).ok())
+            .filter(|reason| reason.is_success())
+            .map(u8::from)
+            .collect();
+        assert_eq!(successes, [0x00, 0x11]);
+    }
 
     /// Dispatch target for [`subscribe_family_decode_rejects_malformed_packet`]: SUBSCRIBE,
     /// UNSUBSCRIBE, and their acks share identical malformed-payload rules but decode to

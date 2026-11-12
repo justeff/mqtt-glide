@@ -715,6 +715,36 @@ async fn requester_refuses_shared_topics_and_requests_after_close() {
     assert!(matches!(failed, AppError::InvalidRequest(_)), "{failed:?}");
 }
 
+/// A broker that refuses the response topic's SUBSCRIBE or UNSUBSCRIBE says so with its reason
+/// code. After a refused close the subscription remains: the responses that keep coming reach
+/// the inbound sink, and the client can unsubscribe once the broker lets it.
+#[tokio::test]
+async fn a_refused_response_topic_subscribe_or_unsubscribe_is_reported() {
+    use mqtt_glide::UnsubscribeAckReason;
+
+    let broker = TestBroker::start().await.expect("broker");
+    let (asking, mut asking_rx) = client(&broker.url(), "asking").await;
+    broker.refuse_subscription("replies/denied", Some(SubscribeAckReason::NotAuthorized));
+    let refused = asking.requester("replies/denied").await.expect_err("refused");
+    assert_eq!(refused, AppError::SubscribeRefused(SubscribeAckReason::NotAuthorized));
+
+    let requester = asking.requester("replies/kept").await.expect("requester");
+    broker.refuse_unsubscribe("replies/kept", Some(UnsubscribeAckReason::NotAuthorized));
+    let refused = requester.close().await.expect_err("refused");
+    assert_eq!(
+        refused,
+        AppError::UnsubscribeRefused(UnsubscribeAckReason::NotAuthorized)
+    );
+    assert_eq!(broker.subscriptions("asking"), ["replies/kept"]);
+    broker.publish(Publish::new("replies/kept", "late").correlation_data("c-1"));
+    assert_eq!(&next(&mut asking_rx).await.payload[..], b"late");
+
+    broker.refuse_unsubscribe("replies/kept", None);
+    let response = asking.unsubscribe(["replies/kept"]).await.expect("unsubscribe");
+    assert!(response.iter().all(|reason| reason.is_success()), "{response:?}");
+    assert!(broker.subscriptions("asking").is_empty());
+}
+
 /// Closing every clone of one requester gives the response topic back once: another requester
 /// the client made for the same topic keeps its route and subscription.
 #[tokio::test]
