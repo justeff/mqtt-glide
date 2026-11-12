@@ -19,7 +19,9 @@ use zeroize::Zeroizing;
 ///
 /// Certificates and keys are PEM. The `*_file` variants read the files again on every connect,
 /// so certificates rotated on disk (a Kubernetes Secret renewed by cert-manager, say) are used
-/// from the next reconnect on without restarting the client.
+/// from the next reconnect on without restarting the client. A configuration without files is
+/// built once (the OS trust store loaded once, and again after a failed handshake) and kept for
+/// the client's reconnects, which then resume the TLS session.
 ///
 /// ```no_run
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -118,9 +120,10 @@ impl TlsConfig {
 
     /// Trusts the CA certificates in the PEM file at `path` instead of the system roots.
     ///
-    /// The file is read on every connect, not here: a missing or broken file fails that
-    /// connection attempt with [`crate::TransportError::Tls`], and the reconnect policy decides
-    /// whether to try again.
+    /// The file is read on every connect, not here, and once more after a short pause when that
+    /// fails (a rotation that re-creates it): a missing or broken file fails that connection
+    /// attempt with [`crate::TransportError::Tls`], and the reconnect policy decides whether to
+    /// try again.
     pub fn ca_pem_file(path: impl Into<PathBuf>) -> Self {
         Self {
             roots: Roots::Custom {
@@ -220,10 +223,35 @@ impl TlsConfig {
         self.server_name.as_ref().map(|name| name.to_str().into_owned())
     }
 
+    /// Whether the configuration names files, read anew for every connection (rotation).
+    pub(crate) fn reads_files(&self) -> bool {
+        matches!(
+            self.roots,
+            Roots::Custom {
+                anchors: Anchors::File(_),
+                ..
+            }
+        ) || matches!(self.client_auth, Some(ClientAuth::Files { .. }))
+    }
+
     /// A fresh rustls configuration for one connection attempt, reading the files it names.
+    /// One that names files is read a second time after a pause when the first read fails:
+    /// rotation replaces the files one after the other (the chain before the key, or by
+    /// removing and re-creating them), and a read in between gets a mismatched pair, a half
+    /// written file or none.
     ///
     /// Blocks: it reads files and the OS trust store. The connect runs it on the blocking pool.
     pub(crate) fn client_config(&self) -> Result<rustls::ClientConfig, String> {
+        match self.build_client_config() {
+            Err(_) if self.reads_files() => {
+                std::thread::sleep(ROTATION_RETRY_DELAY);
+                self.build_client_config()
+            }
+            built => built,
+        }
+    }
+
+    fn build_client_config(&self) -> Result<rustls::ClientConfig, String> {
         let roots = match &self.roots {
             Roots::System => system_root_store(RootCertStore::empty(), true)?,
             Roots::Custom { anchors, system } => {
@@ -256,17 +284,7 @@ impl TlsConfig {
                 .map_err(|error| format!("client certificate: {error}"))?,
             Some(ClientAuth::Files { chain, key }) => {
                 let (chain_pem, key_pem) = (read_file(chain)?, Zeroizing::new(read_file(key)?));
-                match client_auth_from_pem(builder()?, chain, &chain_pem, key, &key_pem) {
-                    Ok(config) => config,
-                    // Rotation replaces the chain and the key one file after the other: a read in
-                    // between pairs the new chain with the old key, or meets a file half
-                    // written. One more read after a pause gets the finished pair.
-                    Err(_) => {
-                        std::thread::sleep(ROTATION_RETRY_DELAY);
-                        let (chain_pem, key_pem) = (read_file(chain)?, Zeroizing::new(read_file(key)?));
-                        client_auth_from_pem(builder()?, chain, &chain_pem, key, &key_pem)?
-                    }
-                }
+                client_auth_from_pem(builder()?, chain, &chain_pem, key, &key_pem)?
             }
         };
         config.alpn_protocols = self.alpn.clone();
@@ -274,7 +292,7 @@ impl TlsConfig {
     }
 }
 
-/// Pause before reading the client certificate and key files a second time.
+/// Pause before reading the certificate and key files a second time.
 const ROTATION_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn client_auth_from_pem(

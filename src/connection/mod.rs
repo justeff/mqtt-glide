@@ -244,7 +244,7 @@ impl<H: InboundSink> Connection<H> {
             redirect_once: None,
             assigned_client_id: None,
             attempt_server: None,
-            tls_load: None,
+            tls_load: transport::TlsConfigLoad::default(),
             redirects_in_row: 0,
             session_up_since: None,
             reconnect_attempt: 0,

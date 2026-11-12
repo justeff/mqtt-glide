@@ -243,3 +243,40 @@ fn mangled_key_error_does_not_contain_the_key() {
         assert!(!text.contains("[45, 45"), "raw bytes in {text}");
     }
 }
+
+/// A CA file that is missing at the first read (removed and re-created by a rotation) is read
+/// again after a pause.
+#[test]
+fn a_file_missing_at_the_first_read_is_read_again() {
+    let dir = std::env::temp_dir().join(format!("mqtt-glide-late-ca-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let ca = dir.join("ca.pem");
+    let _ = std::fs::remove_file(&ca);
+    let rotation = {
+        let ca = ca.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(&ca, CA).expect("ca");
+        })
+    };
+    let config = TlsConfig::ca_pem_file(&ca).client_config();
+    rotation.join().expect("rotation");
+    let _ = std::fs::remove_dir_all(&dir);
+    config.expect("read the second time");
+}
+
+/// Only a configuration that names files is built anew for every connection; one without is
+/// kept across reconnects (and resumes TLS sessions).
+#[test]
+fn only_configurations_with_files_are_built_per_connection() {
+    let dir = certs_dir();
+    assert!(!TlsConfig::default().reads_files());
+    assert!(!TlsConfig::ca_pem(CA).expect("ca").reads_files());
+    assert!(TlsConfig::ca_pem_file(dir.join("ca.pem")).reads_files());
+    assert!(
+        TlsConfig::ca_pem(CA)
+            .expect("ca")
+            .client_auth_pem_files(dir.join("client.pem"), dir.join("client.key"))
+            .reads_files()
+    );
+}

@@ -27,8 +27,16 @@ use crate::options::ConnectOptions;
 
 type TlsIo = TlsStream<MarkWritten<TcpStream>>;
 
-/// A TLS configuration being read on the blocking pool, kept across connect attempts.
-pub(crate) type TlsConfigLoad = Option<tokio::task::JoinHandle<Result<rustls::ClientConfig, String>>>;
+/// The rustls configuration across connection attempts.
+#[derive(Default)]
+pub(crate) struct TlsConfigLoad {
+    /// A read that outlived its attempt; the next one waits for it.
+    loading: Option<tokio::task::JoinHandle<Result<rustls::ClientConfig, String>>>,
+    /// The configuration of a [`crate::TlsConfig`] that names no files, kept: the OS trust
+    /// store is not read again for every connection, and reconnects can resume the TLS session
+    /// from its cache. Dropped after a failed handshake, so a changed trust store counts then.
+    built: Option<Arc<rustls::ClientConfig>>,
+}
 #[cfg(feature = "websocket")]
 type WsIo<S> = super::websocket::WsByteStream<super::read::MarkActivity<S>>;
 
@@ -588,27 +596,39 @@ async fn tls_connect(
     let tls = options.tls.clone().unwrap_or_default();
     let tls_error = |message| ConnectionOutcome::Transport(TransportError::Tls(message));
     let server_name = tls.server_name_for(options.broker_url.host()).map_err(tls_error)?;
-    // Reading certificate files and the OS trust store blocks (a hung network mount for good),
-    // so it runs on the blocking pool under the connect deadline, and shutdown can end the wait.
-    // A read that outlives the attempt is kept, and the next attempt waits for it instead of
-    // tying up another blocking thread.
-    let loading = load.get_or_insert_with(|| tokio::task::spawn_blocking(move || tls.client_config()));
-    let config = match timeout_at(tokio::time::Instant::from_std(deadline), loading).await {
-        Ok(loaded) => {
-            *load = None;
-            match loaded {
-                Ok(config) => config.map_err(tls_error)?,
-                Err(error) => return Err(tls_error(format!("TLS configuration failed: {error}"))),
+    let config = match load.built.clone() {
+        Some(config) => config,
+        None => {
+            let keep = !tls.reads_files();
+            // Reading certificate files and the OS trust store blocks (a hung network mount for
+            // good), so it runs on the blocking pool under the connect deadline, and shutdown can
+            // end the wait. A read that outlives the attempt is kept, and the next attempt waits
+            // for it instead of tying up another blocking thread.
+            let loading = load
+                .loading
+                .get_or_insert_with(|| tokio::task::spawn_blocking(move || tls.client_config()));
+            let config = match timeout_at(tokio::time::Instant::from_std(deadline), loading).await {
+                Ok(loaded) => {
+                    load.loading = None;
+                    match loaded {
+                        Ok(config) => Arc::new(config.map_err(tls_error)?),
+                        Err(error) => return Err(tls_error(format!("TLS configuration failed: {error}"))),
+                    }
+                }
+                Err(_) => {
+                    return Err(tls_error(format!(
+                        "reading the TLS configuration timed out after {:?}",
+                        options.connect_timeout
+                    )));
+                }
+            };
+            if keep {
+                load.built = Some(Arc::clone(&config));
             }
-        }
-        Err(_) => {
-            return Err(tls_error(format!(
-                "reading the TLS configuration timed out after {:?}",
-                options.connect_timeout
-            )));
+            config
         }
     };
-    let connector = TlsConnector::from(Arc::new(config));
+    let connector = TlsConnector::from(config);
     match timeout_at(
         tokio::time::Instant::from_std(deadline),
         connector.connect(server_name, tcp_stream),
@@ -616,7 +636,10 @@ async fn tls_connect(
     .await
     {
         Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(error)) => Err(ConnectionOutcome::Transport(TransportError::Tls(error.to_string()))),
+        Ok(Err(error)) => {
+            load.built = None;
+            Err(ConnectionOutcome::Transport(TransportError::Tls(error.to_string())))
+        }
         Err(_) => Err(ConnectionOutcome::Transport(TransportError::Tls(format!(
             "TLS handshake timed out after {:?}",
             options.connect_timeout
