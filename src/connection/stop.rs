@@ -26,6 +26,11 @@ struct Inner {
     waker: AtomicWaker,
 }
 
+// `AtomicWaker` holds its waker in an `UnsafeCell`, which would take `RefUnwindSafe` from
+// `MqttClient`, which holds the shutdown signal. A panic cannot leave the signal half-changed: the
+// flag is one atomic, and the waker slot only ever holds a whole waker.
+impl std::panic::RefUnwindSafe for Inner {}
+
 impl StopSignal {
     pub(crate) fn new() -> Self {
         Self::default()

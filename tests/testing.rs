@@ -1218,3 +1218,37 @@ async fn the_session_expiry_from_the_connack_decides_the_resend(
         assert_eq!(broker.received().len(), 1, "nothing resent into a fresh session");
     }
 }
+
+/// `shutdown()` reaches the write task of a later connection, not only the first one's: the
+/// signal holds the waker of whichever task waits on it now.
+#[tokio::test]
+async fn shutdown_after_a_reconnect_ends_the_new_connection() {
+    use mqtt_glide::{ConnectionOutcome, SessionPhase, ShutdownError};
+
+    let broker = TestBroker::start().await.expect("broker");
+    let (client, _rx) = client(&broker.url(), "twice").await;
+    assert!(broker.drop_client("twice"));
+    assert!(broker.wait_for_connects(2, WAIT).await, "reconnected");
+    let mut phase = client.session_phase();
+    tokio::time::timeout(
+        WAIT,
+        phase.wait_for(|phase| matches!(phase, SessionPhase::Connected { .. })),
+    )
+    .await
+    .expect("connected again")
+    .expect("phase");
+
+    client.shutdown().await.expect("shutdown");
+    let ended = tokio::time::timeout(
+        WAIT,
+        phase.wait_for(|phase| matches!(phase, SessionPhase::Disconnected(_))),
+    )
+    .await
+    .expect("the new connection ends at once")
+    .expect("phase")
+    .clone();
+    assert_eq!(
+        ended,
+        SessionPhase::Disconnected(ConnectionOutcome::Shutdown(ShutdownError::Requested))
+    );
+}

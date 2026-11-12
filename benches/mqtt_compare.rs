@@ -9,7 +9,7 @@ mod compare;
 mod support;
 
 use compare::fixtures::{
-    GLIDE_VERSION, LOAD_WINDOW, bench_runs, child_cpus, client_receive_maximum, ingress_window, load_messages,
+    GLIDE_VERSION, bench_runs, child_cpus, client_receive_maximum, ingress_window, load_messages, load_window,
     mock_receive_maximum, parse_clients, parse_concurrency, parse_ingress_rates, parse_rates, peer_mqtt5_version,
     peer_rumqttc_version, rate_secs,
 };
@@ -64,7 +64,7 @@ fn main() {
         broker: broker.label(),
         runs: bench_runs(),
         load_messages: load_messages(),
-        load_window: LOAD_WINDOW,
+        load_window: load_window(),
         ingress_window: ingress_window(),
         client_receive_max: client_receive_maximum().get(),
         mock_receive_max: (bench_broker_backend() == BenchBrokerBackend::Mock).then(|| mock_receive_maximum().get()),

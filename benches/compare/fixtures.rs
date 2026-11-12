@@ -54,8 +54,18 @@ pub const REQUEST_CAPACITY: usize = 1024;
 /// jitter and warmup do not dominate the measurement.
 pub const DEFAULT_LOAD_MESSAGES: usize = 50_000;
 
-/// Max in-flight for outbound pipelined load.
+/// Default in-flight for outbound pipelined load (`MQTT_COMPARE_LOAD_WINDOW`).
 pub const LOAD_WINDOW: usize = 64;
+
+/// `MQTT_COMPARE_LOAD_WINDOW` (default [`LOAD_WINDOW`], min 1): in-flight publishes of the
+/// outbound pipelined scenario.
+pub fn load_window() -> usize {
+    std::env::var("MQTT_COMPARE_LOAD_WINDOW")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|n: &usize| *n >= 1)
+        .unwrap_or(LOAD_WINDOW)
+}
 
 /// Default ingress publisher window (`MQTT_COMPARE_INGRESS_WINDOW`): QoS 1 publishes in flight
 /// toward the broker, and QoS 0 publishes per write. As large as the mock's and the clients'

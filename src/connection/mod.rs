@@ -167,7 +167,7 @@ pub struct Connection<H: InboundSink = tokio::sync::mpsc::Sender<crate::codec::I
     channels: ConnectionChannels<H>,
     cancel: CancellationToken,
     /// Priority graceful-shutdown notify shared with [`crate::MqttClient`].
-    shutdown_notify: CancellationToken,
+    shutdown_notify: StopSignal,
     /// Acknowledgement timeouts of the client's publishes, swept while [`Self::run`] runs.
     ack_deadlines: AckDeadlines,
     generation: Generation,
@@ -220,7 +220,7 @@ impl<H: InboundSink> Connection<H> {
         reconnect: Arc<dyn ReconnectPolicy>,
         channels: ConnectionChannels<H>,
         cancel: CancellationToken,
-        shutdown_notify: CancellationToken,
+        shutdown_notify: StopSignal,
         ack_deadlines: AckDeadlines,
     ) -> Self {
         let inflight = packet_id::InflightPots::new(options.receive_maximum);

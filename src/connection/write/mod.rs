@@ -24,7 +24,6 @@ use futures_util::SinkExt;
 use tokio::io::AsyncWrite;
 use tokio::sync::oneshot;
 use tokio_util::codec::FramedWrite;
-use tokio_util::sync::CancellationToken;
 
 use bytestring::ByteString;
 
@@ -630,7 +629,9 @@ pub(crate) struct WriteSession {
     /// Session cancel (peer close / supervisor).
     pub cancel: StopSignal,
     /// App graceful-shutdown notify — selected before [`Self::cancel`].
-    pub shutdown_notify: CancellationToken,
+    /// The client's graceful shutdown. Only this task may await it ([`StopSignal`] holds one
+    /// waker); write tasks of successive sessions never overlap.
+    pub shutdown_notify: StopSignal,
     /// Budget for pending inbound PUBACK + DISCONNECT flush ([`crate::DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT`]).
     pub graceful_disconnect_timeout: Duration,
     /// Broker Maximum QoS from CONNACK ([MQTT-3.2.2-11]).
@@ -778,15 +779,18 @@ where
 
     drop(framed);
 
-    // Created once, not per iteration: each fresh `cancelled()` future registers with (and on
-    // drop deregisters from) the token under its mutex.
+    // Created once, not per iteration.
     let shutdown_wait = shutdown_notify.cancelled();
     let cancel_wait = cancel.cancelled();
     // The ack watchdog's timer, created once and reset only when it is armed or looks, so a
     // publish costs it nothing (see `ack_watch`).
     let ack_look = tokio::time::sleep(Duration::ZERO);
-    tokio::pin!(shutdown_wait, cancel_wait, ack_look);
+    // The closed gate's recheck timer, likewise created once: a `sleep` in the select would
+    // build one on every turn.
+    let gate_recheck = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(shutdown_wait, cancel_wait, ack_look, gate_recheck);
     let mut ack_look_armed = false;
+    let mut gate_recheck_armed = false;
 
     loop {
         // A PUBACK handled in the previous iteration may have freed window slots.
@@ -834,6 +838,12 @@ where
         // may wake this loop (a broker withholding PUBACKs, Keep Alive off): look again now and
         // then, so the gate opens once the parked queue holds only publishes nobody waits for.
         let gate_closed = publish_waiters.parked_full();
+        if !gate_closed {
+            gate_recheck_armed = false;
+        } else if !gate_recheck_armed {
+            gate_recheck.as_mut().reset(crate::util::deadline_after(GATE_RECHECK));
+            gate_recheck_armed = true;
+        }
         if !ack_look_armed
             && let Some(watch) = &ack_watch
             && !(publish_waiters.by_id.is_empty() && waiters.is_empty())
@@ -1419,7 +1429,7 @@ where
                     unreachable!("stub_exit is pending in release builds");
                 }
             }
-            () = tokio::time::sleep(GATE_RECHECK), if gate_closed => {}
+            () = &mut gate_recheck, if gate_closed => gate_recheck_armed = false,
             // Full parked queue: leave commands in the bounded channel (backpressure).
             command = command_rx.recv(), if !gate_closed => {
                 let mut framed = lock_writer(&shared).await;

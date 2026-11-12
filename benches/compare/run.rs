@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::clients::client_for;
-use super::fixtures::{LOAD_WINDOW, bench_runs, load_messages, next_id, payload_bytes, rate_secs};
+use super::fixtures::{bench_runs, load_messages, load_window, next_id, payload_bytes, rate_secs};
 use super::harness::{BenchClient, BenchQos, ClientId, IngressSession, OutboundSession, SessionCfg};
 use super::pubchild::{spawn_publisher_child, wait_child};
 use super::report::{CellKey, Metrics, ResultRow, ResultWriter, print_row_summary};
@@ -186,7 +186,7 @@ async fn load_outbound_pipelined(ctx: MatrixCtx, client: &dyn BenchClient, cell:
     let (session, payload) = outbound_session(ctx, client, cell, "pipe").await;
     let cpu_before = process_cpu_time();
     let wall_start = Instant::now();
-    session.publish_pipelined(&payload, LOAD_WINDOW, messages).await;
+    session.publish_pipelined(&payload, load_window(), messages).await;
     wait_wire(ctx, messages, "outbound pipelined").await;
     let wall = wall_start.elapsed();
     let cpu = process_cpu_time().saturating_sub(cpu_before);

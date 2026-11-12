@@ -248,8 +248,9 @@ impl CredentialsProvider for AnonymousCredentials {
 pub trait ReconnectPolicy: Send + Sync {
     /// Delay before the next connect attempt after `outcome`; `None` stops the driver.
     ///
-    /// Not called for a shutdown the application asked for, nor for a broker redirect the
-    /// client follows (it connects to the other server at once).
+    /// Not called for a shutdown (asked for, or the last handle dropped), an application error
+    /// (the driver stops), nor a broker redirect the client follows (it connects to the other
+    /// server at once).
     fn delay_after(&self, outcome: &ConnectionOutcome, ctx: &ReconnectContext) -> Option<Duration>;
 
     /// How long a session must stay up to end a streak of failures: the next
@@ -537,8 +538,9 @@ struct Handles {
     shutting_down: AtomicBool,
     /// Cancels the driver during connect/backoff when no write task is listening.
     cancel: CancellationToken,
-    /// Priority graceful-shutdown signal — not starved by a full command channel.
-    shutdown_notify: CancellationToken,
+    /// Priority graceful-shutdown signal — not starved by a full command channel. Only the
+    /// write task may await it (it holds one waker); handles only signal it.
+    shutdown_notify: crate::connection::StopSignal,
     /// Tells the driver the shutdown came from the last handle being dropped.
     dropped: Arc<AtomicBool>,
 }
@@ -812,8 +814,8 @@ impl MqttClient {
         let deadline = crate::util::deadline_after(self.ack_timeout);
         loop {
             let sender = self.command_tx.load_full();
-            // No select on the shutdown token: registering on it takes its mutex for every
-            // waiter. Shutdown closes the channel instead, which ends `reserve` here.
+            // No select on the shutdown signal: it holds one waker, the write task's. Shutdown
+            // closes the channel instead, which ends `reserve` here.
             match tokio::time::timeout_at(deadline, sender.reserve()).await {
                 Ok(Ok(permit)) => {
                     permit.send(command);
@@ -1324,7 +1326,7 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     #[cfg(test)]
     let (write_stub_exit_tx, write_stub_exit_rx) = mpsc::channel(1);
     let cancel = CancellationToken::new();
-    let shutdown_notify = CancellationToken::new();
+    let shutdown_notify = crate::connection::StopSignal::new();
     let handles_dropped = Arc::new(AtomicBool::new(false));
     let connected = Arc::new(AtomicBool::new(false));
     let router = Arc::new(crate::request::ResponseRouter::default());

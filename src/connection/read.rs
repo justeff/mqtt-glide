@@ -171,8 +171,7 @@ where
     let mut topic_aliases = session.topic_aliases;
     let response_router = session.response_router;
     let stats = session.stats;
-    // Created once, not per iteration (see the write task): fresh `cancelled()` futures
-    // register with the token under its mutex.
+    // Created once, not per iteration.
     let cancel_wait = cancel.cancelled();
     let stop_wait = stop.cancelled();
     tokio::pin!(cancel_wait, stop_wait);
@@ -522,7 +521,7 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
     control_tx: &mpsc::Sender<ControlMessage>,
     acks: &mut AcksOut<W>,
     cancel: &StopSignal,
-    shutdown_notify: &StopSignal,
+    stop: &StopSignal,
     handoff_stalled: &HandoffStall,
     inbound_activity: &AtomicBool,
 ) -> Option<ReadOutcome> {
@@ -556,7 +555,7 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
             acks,
             stats,
             cancel,
-            shutdown_notify,
+            stop,
             handoff_stalled,
             inbound_activity,
         )
@@ -683,7 +682,7 @@ async fn accept_publish_preferring_completed_push<H: InboundSink, W: AsyncWrite 
     acks: &mut AcksOut<W>,
     stats: &crate::stats::Stats,
     cancel: &StopSignal,
-    shutdown_notify: &StopSignal,
+    stop: &StopSignal,
     handoff_stalled: &HandoffStall,
     inbound_activity: &AtomicBool,
 ) -> PublishAccept {
@@ -704,7 +703,7 @@ async fn accept_publish_preferring_completed_push<H: InboundSink, W: AsyncWrite 
                     Err(_) => PublishAccept::Closed,
                 },
                 _ = cancel.cancelled() => PublishAccept::CutOff,
-                _ = shutdown_notify.cancelled() => PublishAccept::CutOff,
+                _ = stop.cancelled() => PublishAccept::CutOff,
             };
             if matches!(outcome, PublishAccept::Accepted) {
                 inbound_activity.store(true, Ordering::Release);

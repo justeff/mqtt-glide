@@ -77,6 +77,7 @@ Default: `glide,rumqttc,mqtt5`. Versions are written to each run's `meta.json` (
 | `MQTT_COMPARE_CLIENT_RM` | 1024 | Receive Maximum every client announces (caps the broker's QoS 1 deliveries in flight). The libraries' defaults are glide 32, rumqttc and mqtt5 65 535 |
 | `MQTT_COMPARE_MOCK_RM` | 1024 | Receive Maximum the mock broker announces in CONNACK (caps the client's outbound QoS 1 in flight) |
 | `MQTT_COMPARE_MOCK_DELIVERY_INFLIGHT` | unset | QoS 1 deliveries the mock keeps unacknowledged per subscriber at most, below the subscriber's Receive Maximum; models a broker with its own cap (EMQX `max_inflight`, default 32) |
+| `MQTT_COMPARE_LOAD_WINDOW` | 64 | Publishes in flight in the outbound pipelined scenario |
 | `MQTT_COMPARE_INGRESS_WINDOW` | 1024 | QoS 1 PUBLISHes the ingress publisher keeps unacknowledged (further capped by the broker's Receive Maximum) |
 | `MQTT_COMPARE_INGRESS_RATES` | `10000,50000,200000` | Offered msg/s levels for `ingress_rate` |
 | `MQTT_COMPARE_CONCURRENCY` | `8,64,512` | Caller-task levels for `outbound_concurrent` |

@@ -94,24 +94,25 @@ impl PublishPacket {
 
 /// [MQTT-2.2.1-2] QoS 0 PUBLISH must not include a Packet Identifier before Property Length.
 fn reject_qos0_packet_identifier(src: &Bytes) -> Result<(), DecodeError> {
-    // Lean / common case: empty remainder or Property Length = 0 — no clone.
-    if src.is_empty() || src[0] == 0 {
-        return Ok(());
-    }
-    let mut at_property_length = src.clone();
-    if utils::take_properties(&mut at_property_length).is_ok() {
+    // Lean / common case: empty remainder or Property Length = 0.
+    if src.is_empty() || src[0] == 0 || properties_fit(src) {
         return Ok(());
     }
     // Two-byte Packet Identifier before the mandatory Property Length field.
-    if src.remaining() >= 3 {
-        let mut after_packet_id = src.slice(2..);
-        if utils::take_properties(&mut after_packet_id).is_ok() {
-            return Err(DecodeError::MalformedPacket(
-                "QoS 0 PUBLISH must not include packet identifier",
-            ));
-        }
+    if src.len() >= 3 && properties_fit(&src[2..]) {
+        return Err(DecodeError::MalformedPacket(
+            "QoS 0 PUBLISH must not include packet identifier",
+        ));
     }
     Ok(())
+}
+
+/// Whether `bytes` starts with a Property Length whose property block fits in them.
+fn properties_fit(bytes: &[u8]) -> bool {
+    matches!(
+        utils::decode_variable_length(bytes),
+        Ok(Some((len, header))) if bytes.len() - header >= len as usize
+    )
 }
 
 /// Parses the PUBLISH property block. Property Length `0` (common ingress case) returns

@@ -17,7 +17,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_util::codec::{FramedRead, FramedWrite};
-use tokio_util::sync::CancellationToken;
 
 /// Channels, cancel token, and shared registry for a write task spawned under test.
 ///
@@ -38,7 +37,7 @@ struct WriteTaskHandle {
     /// DISCONNECT).
     acks_closed: Box<dyn Fn() -> bool + Send + Sync>,
     /// The application's `shutdown()`.
-    shutdown_notify: CancellationToken,
+    shutdown_notify: StopSignal,
 }
 
 type QueueAcks = Box<dyn Fn(&[u16]) -> bool + Send + Sync>;
@@ -97,7 +96,7 @@ where
     let (control_tx, control_rx) = mpsc::channel(8);
     let (command_tx, command_rx) = mpsc::channel(8);
     let (stub_tx, stub_rx) = mpsc::channel(1);
-    let shutdown_notify = CancellationToken::new();
+    let shutdown_notify = StopSignal::new();
     let cancel = StopSignal::new();
     let (read_done_tx, read_done_rx) = oneshot::channel();
     let _ = read_done_tx.send(());
@@ -1800,7 +1799,7 @@ async fn control_packet_behind_a_full_buffer_still_obeys_the_cancel() {
     let mut framed = FramedWrite::new(task_end, V5Codec::with_max_packet_size(0));
     framed.write_buffer_mut().extend_from_slice(&[0u8; 16 * 1024]);
     let cancel = StopSignal::new();
-    let shutdown_notify = CancellationToken::new();
+    let shutdown_notify = StopSignal::new();
     let abort = io::FlushAbort::Hot {
         cancel: &cancel,
         shutdown_notify: &shutdown_notify,
@@ -2171,7 +2170,7 @@ async fn a_spent_budget_is_no_blocked_flush() {
     tokio::spawn(async move {
         let mut framed = FramedWrite::new(socket, V5Codec::with_max_packet_size(0));
         framed.write_buffer_mut().extend_from_slice(&[0xC0, 0x00]);
-        let (cancel, shutdown_notify) = (StopSignal::new(), tokio_util::sync::CancellationToken::new());
+        let (cancel, shutdown_notify) = (StopSignal::new(), StopSignal::new());
         let blocked_progress = AtomicU32::new(0);
         let flush_abort = FlushAbort::Hot {
             cancel: &cancel,

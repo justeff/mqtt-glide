@@ -9,7 +9,6 @@ use futures_util::{FutureExt, Sink, SinkExt};
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::FramedWrite;
-use tokio_util::sync::CancellationToken;
 
 use crate::codec::{
     Disconnect, DisconnectReasonCode, EncodeError, Packet, PublishDelivery, PublishMessage, V5Codec, encode_publish,
@@ -34,7 +33,7 @@ pub(super) enum FlushAbort<'a> {
     /// Hot path: race flush with session cancel and app `shutdown_notify`.
     Hot {
         cancel: &'a StopSignal,
-        shutdown_notify: &'a CancellationToken,
+        shutdown_notify: &'a StopSignal,
         /// A flush that has not finished after this long means the broker stopped reading:
         /// the connection is dead even though it is open (`None`: Keep Alive off).
         stall_limit: Option<Duration>,
@@ -698,8 +697,8 @@ where
                 polled
             });
             tokio::pin!(flush);
-            // Flush first: it is almost always ready at once, and then neither the token
-            // futures (polling one locks the token's mutex) nor a stall timer are touched.
+            // Flush first: it is almost always ready at once, and then neither the stop signals
+            // nor a stall timer are touched.
             if let Some(result) = flush.as_mut().now_or_never() {
                 return result.map_err(map_encode_error);
             }

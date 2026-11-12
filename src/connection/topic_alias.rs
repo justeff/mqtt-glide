@@ -71,21 +71,48 @@ pub(crate) fn disconnect_reason(error: &ProtocolError) -> crate::codec::Disconne
 /// [`Self::choose`] only proposes; [`Self::commit`] records the binding once the PUBLISH is
 /// actually encoded, so a rejected publish can never leave an alias the broker has not
 /// seen bound locally.
-#[derive(Debug, Default)]
+///
+/// The bindings form a list from the most to the least recently used, linked through their
+/// slots, so finding the one to rebind takes constant time at any capacity (up to 65 535).
+#[derive(Debug)]
 pub(crate) struct OutboundTopicAliases {
     by_topic: HashMap<ByteString, NonZeroU16>,
-    /// Index = alias - 1: bound topic and last use.
-    by_alias: Vec<Option<(ByteString, u64)>>,
+    /// Index = alias - 1.
+    slots: Vec<AliasSlot>,
     capacity: u16,
-    clock: u64,
+    /// Slot of the most recently used binding ([`NONE`] while empty).
+    newest: usize,
+    /// Slot of the least recently used binding, the next to rebind once all are taken.
+    oldest: usize,
+}
+
+#[derive(Debug)]
+struct AliasSlot {
+    topic: ByteString,
+    /// The slot used next after this one ([`NONE`] for the newest).
+    newer: usize,
+    /// The slot used last before this one ([`NONE`] for the oldest).
+    older: usize,
+}
+
+/// No slot.
+const NONE: usize = usize::MAX;
+
+impl Default for OutboundTopicAliases {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl OutboundTopicAliases {
     /// `capacity` = min(our configured limit, broker's CONNACK Topic Alias Maximum); 0 disables.
     pub(crate) fn new(capacity: u16) -> Self {
         Self {
+            by_topic: HashMap::new(),
+            slots: Vec::new(),
             capacity,
-            ..Self::default()
+            newest: NONE,
+            oldest: NONE,
         }
     }
 
@@ -104,18 +131,13 @@ impl OutboundTopicAliases {
         if let Some(alias) = self.by_topic.get(topic) {
             return Some(OutboundTopicAlias::Reuse(*alias));
         }
-        let alias = if self.by_alias.len() < usize::from(self.capacity) {
-            self.by_alias.len() + 1
+        let index = if self.slots.len() < usize::from(self.capacity) {
+            self.slots.len()
         } else {
             // Least recently used binding gets rebound.
-            self.by_alias
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, slot)| slot.as_ref().map_or(0, |(_, used)| *used))
-                .map(|(index, _)| index + 1)
-                .expect("capacity > 0")
+            self.oldest
         };
-        let alias = u16::try_from(alias)
+        let alias = u16::try_from(index + 1)
             .ok()
             .and_then(NonZeroU16::new)
             .expect("alias within u16");
@@ -124,22 +146,55 @@ impl OutboundTopicAliases {
 
     /// Records the outcome of [`Self::choose`] after a successful encode.
     pub(crate) fn commit(&mut self, topic: &ByteString, alias: OutboundTopicAlias) {
-        self.clock += 1;
         let index = match alias {
             OutboundTopicAlias::Reuse(alias) | OutboundTopicAlias::Assign(alias) => usize::from(alias.get()) - 1,
         };
         if let OutboundTopicAlias::Assign(alias) = alias {
-            if index == self.by_alias.len() {
-                self.by_alias.push(None);
-            }
-            if let Some((previous, _)) = self.by_alias[index].take() {
+            if index == self.slots.len() {
+                self.slots.push(AliasSlot {
+                    topic: topic.clone(),
+                    newer: NONE,
+                    older: NONE,
+                });
+                self.link_newest(index);
+            } else {
+                let previous = std::mem::replace(&mut self.slots[index].topic, topic.clone());
                 self.by_topic.remove(&previous);
+                self.make_newest(index);
             }
             self.by_topic.insert(topic.clone(), alias);
-            self.by_alias[index] = Some((topic.clone(), self.clock));
-        } else if let Some((_, used)) = self.by_alias[index].as_mut() {
-            *used = self.clock;
+        } else if index < self.slots.len() {
+            self.make_newest(index);
         }
+    }
+
+    fn make_newest(&mut self, index: usize) {
+        if self.newest == index {
+            return;
+        }
+        let AliasSlot { newer, older, .. } = self.slots[index];
+        if newer == NONE {
+            self.newest = older;
+        } else {
+            self.slots[newer].older = older;
+        }
+        if older == NONE {
+            self.oldest = newer;
+        } else {
+            self.slots[older].newer = newer;
+        }
+        self.link_newest(index);
+    }
+
+    fn link_newest(&mut self, index: usize) {
+        self.slots[index].newer = NONE;
+        self.slots[index].older = self.newest;
+        if self.newest == NONE {
+            self.oldest = index;
+        } else {
+            self.slots[self.newest].newer = index;
+        }
+        self.newest = index;
     }
 }
 
@@ -244,5 +299,73 @@ mod tests {
             "still unbound"
         );
         assert_eq!(OutboundTopicAliases::new(0).choose(&topic), None);
+    }
+
+    /// The linked list picks the same alias as a scan for the least recently used binding,
+    /// also when a chosen alias is not committed (a publish the encoder refused).
+    mod lru {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// The plain O(capacity) implementation the list replaced.
+        struct Scan {
+            by_topic: HashMap<ByteString, NonZeroU16>,
+            by_alias: Vec<(ByteString, u64)>,
+            capacity: usize,
+            clock: u64,
+        }
+
+        impl Scan {
+            fn choose(&self, topic: &ByteString) -> OutboundTopicAlias {
+                if let Some(alias) = self.by_topic.get(topic) {
+                    return OutboundTopicAlias::Reuse(*alias);
+                }
+                let index = if self.by_alias.len() < self.capacity {
+                    self.by_alias.len()
+                } else {
+                    (0..self.by_alias.len())
+                        .min_by_key(|&index| self.by_alias[index].1)
+                        .unwrap()
+                };
+                OutboundTopicAlias::Assign(NonZeroU16::new(index as u16 + 1).unwrap())
+            }
+
+            fn commit(&mut self, topic: &ByteString, alias: OutboundTopicAlias) {
+                self.clock += 1;
+                match alias {
+                    OutboundTopicAlias::Reuse(alias) => self.by_alias[usize::from(alias.get()) - 1].1 = self.clock,
+                    OutboundTopicAlias::Assign(alias) => {
+                        let index = usize::from(alias.get()) - 1;
+                        if index == self.by_alias.len() {
+                            self.by_alias.push((topic.clone(), self.clock));
+                        } else {
+                            let previous = std::mem::replace(&mut self.by_alias[index], (topic.clone(), self.clock));
+                            self.by_topic.remove(&previous.0);
+                        }
+                        self.by_topic.insert(topic.clone(), alias);
+                    }
+                }
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn picks_what_a_scan_picks(
+                capacity in 1usize..6,
+                steps in prop::collection::vec((0u8..10, any::<bool>()), 1..200),
+            ) {
+                let mut list = OutboundTopicAliases::new(capacity as u16);
+                let mut scan = Scan { by_topic: HashMap::new(), by_alias: Vec::new(), capacity, clock: 0 };
+                for (topic, encoded) in steps {
+                    let topic = ByteString::from(format!("t/{topic}"));
+                    let chosen = list.choose(&topic).expect("enabled");
+                    prop_assert_eq!(chosen, scan.choose(&topic));
+                    if encoded {
+                        list.commit(&topic, chosen);
+                        scan.commit(&topic, chosen);
+                    }
+                }
+            }
+        }
     }
 }

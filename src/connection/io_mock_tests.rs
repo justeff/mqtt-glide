@@ -20,7 +20,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_util::codec::{FramedRead, FramedWrite};
-use tokio_util::sync::CancellationToken;
 
 use crate::codec::{
     DecodedFrame, DisconnectReasonCode, InboundMessage, Packet, PublishDelivery, PublishMessage, QoS, V5Codec,
@@ -133,7 +132,7 @@ where
 struct WriteTaskHandle {
     control_tx: mpsc::Sender<ControlMessage>,
     cancel: StopSignal,
-    shutdown_notify: CancellationToken,
+    shutdown_notify: StopSignal,
     join: JoinHandle<WriteOutcome>,
     _stub_tx: mpsc::Sender<()>,
     _command_tx: mpsc::Sender<crate::connection::ClientCommand>,
@@ -147,7 +146,7 @@ where
     let (command_tx, command_rx) = mpsc::channel(8);
     let (stub_tx, stub_rx) = mpsc::channel(1);
     let cancel = StopSignal::new();
-    let shutdown_notify = CancellationToken::new();
+    let shutdown_notify = StopSignal::new();
     let (read_done_tx, read_done_rx) = oneshot::channel();
     let _ = read_done_tx.send(());
 
