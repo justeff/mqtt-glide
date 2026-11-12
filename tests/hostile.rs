@@ -1198,12 +1198,12 @@ async fn stale_topic_alias_after_reconnect_is_not_delivered() {
     h.close().await;
 }
 
-/// A broker that sends far more unacknowledged QoS 1 PUBLISHes than the client's Receive Maximum
-/// (a broker obligation, spec 4.9) is not answered with 0x93: the client does not police
-/// its inbound window. It keeps the session, reads strictly in order, hands every message to the
-/// application and acknowledges each one after the handoff.
+/// A broker that floods far past the client's Receive Maximum breaks [MQTT-3.3.4-9]: once it
+/// is owed that many PUBACKs, the next QoS 1 PUBLISH ends the connection with DISCONNECT 0x93.
+/// Every message the application got is acknowledged first, in order, so none is redelivered;
+/// the one past the window is neither delivered nor acknowledged.
 #[tokio::test]
-async fn qos1_flood_beyond_receive_maximum_is_delivered_and_acknowledged_in_order() {
+async fn qos1_flood_beyond_receive_maximum_is_disconnected() {
     const N: u16 = 200;
     let (port, broker) = evil(|l| async move {
         let mut p = l.accept().await;
@@ -1223,9 +1223,6 @@ async fn qos1_flood_beyond_receive_maximum_is_delivered_and_acknowledged_in_orde
                 }
                 _ => {}
             }
-            if acked.len() == usize::from(N) {
-                break;
-            }
         }
         (acked, disconnect, p)
     })
@@ -1235,18 +1232,27 @@ async fn qos1_flood_beyond_receive_maximum_is_delivered_and_acknowledged_in_orde
         Reconnect::never(),
         4,
     );
-    let mut payloads = Vec::new();
-    while payloads.len() < usize::from(N) {
-        let message = within(20, h.rx.recv()).await.expect("delivery");
-        payloads.push(u16::from_be_bytes([message.payload[0], message.payload[1]]));
-    }
+    let result = h.finish(20).await;
     let (acked, disconnect, _peer) = within(20, broker).await.expect("broker task");
-    let expected: Vec<u16> = (1..=N).collect();
-    assert_eq!(disconnect, None, "the client ended the session");
-    assert_eq!(payloads, expected);
-    assert_eq!(acked, expected);
-    assert!(h.client.is_connected());
-    h.close().await;
+    assert_eq!(disconnect, Some(0x93));
+    assert!(
+        matches!(
+            result,
+            Err(ConnectionOutcome::Protocol(
+                mqtt_glide::ProtocolError::ReceiveMaximumExceeded
+            ))
+        ),
+        "{result:?}"
+    );
+    let delivered: Vec<u16> = std::iter::from_fn(|| h.rx.try_recv().ok())
+        .map(|message| u16::from_be_bytes([message.payload[0], message.payload[1]]))
+        .collect();
+    assert_eq!(acked, delivered, "every delivered message acknowledged, in order");
+    assert!(
+        (2..usize::from(N)).contains(&delivered.len()),
+        "a prefix: {delivered:?}"
+    );
+    assert_eq!(delivered, (1..=delivered.len() as u16).collect::<Vec<_>>());
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1791,40 +1797,40 @@ async fn soak_client_memory_is_flat_under_resets() {
     );
 }
 
-/// A graceful `shutdown()` while a broker floods past the client's Receive Maximum: the drain
-/// holds the writer until the read task has handed on the broker's PUBACK, so the read task must
-/// not wait for the writer then. The shutdown ends at once, the outbound publish is
-/// acknowledged, and every inbound one gets its PUBACK.
+/// A graceful `shutdown()` while a broker floods past the client's Receive Maximum ends at once:
+/// the client leaves with DISCONNECT 0x93 instead of draining the flood, and every message it
+/// delivered is acknowledged.
 #[tokio::test]
 async fn shutdown_during_a_flood_past_receive_maximum_drains_at_once() {
     const N: u16 = 300;
     let (port, broker) = evil(|l| async move {
         let mut p = l.accept().await;
         p.handshake(&[]).await;
-        let raw = loop {
+        loop {
             let r = p.next_skip_ping().await.expect("publish");
             if r.kind() == 3 {
-                break r;
+                break;
             }
-        };
-        let sent = parse_publish(&raw);
-        // The client is in its graceful drain now, waiting for this PUBACK.
+        }
+        // The client is in its graceful drain now, waiting for that PUBACK.
         tokio::time::sleep(Duration::from_millis(400)).await;
         let burst: Vec<u8> = (1..=N)
             .flat_map(|pid| publish("flood", 1, pid, &[], &pid.to_be_bytes()))
             .collect();
         p.send(&burst).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        p.send(&puback(sent.pid)).await;
         let mut acked = 0;
+        let mut disconnect = None;
         while let Some(r) = p.next_skip_ping().await {
             match r.kind() {
                 4 => acked += 1,
-                14 => break,
+                14 => {
+                    disconnect = r.body.first().copied();
+                    break;
+                }
                 _ => {}
             }
         }
-        acked
+        (acked, disconnect)
     })
     .await;
     let mut h = Harness::start(
@@ -1835,7 +1841,7 @@ async fn shutdown_during_a_flood_past_receive_maximum_drains_at_once() {
         usize::from(N) + 8,
     );
     h.connected().await;
-    let completion = within(
+    let _completion = within(
         10,
         h.client
             .start_publish(Publish::new("out", vec![1u8; 16]).qos(QoS::AtLeastOnce)),
@@ -1847,9 +1853,9 @@ async fn shutdown_during_a_flood_past_receive_maximum_drains_at_once() {
     within(10, h.client.shutdown()).await.expect("shutdown");
     let _ = h.finish(10).await;
     let elapsed = started.elapsed();
-    let published = within(10, completion.wait()).await.map(drop);
-    let acked = within(10, broker).await.expect("broker");
-    assert!(published.is_ok(), "the broker acknowledged it: {published:?}");
+    let (acked, disconnect) = within(10, broker).await.expect("broker");
+    let delivered = std::iter::from_fn(|| h.rx.try_recv().ok()).count();
     assert!(elapsed < Duration::from_secs(2), "shutdown took {elapsed:?}");
-    assert_eq!(acked, usize::from(N), "every inbound publish acknowledged");
+    assert_eq!(disconnect, Some(0x93));
+    assert_eq!(acked, delivered, "every delivered message acknowledged");
 }

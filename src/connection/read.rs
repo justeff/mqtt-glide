@@ -65,8 +65,6 @@ pub(crate) struct ReadSession {
     pub inbound_publish_ack_counter: Option<Arc<AtomicUsize>>,
     /// The Receive Maximum the client announced in CONNECT.
     pub receive_maximum: NonZeroU16,
-    /// The client's graceful shutdown (`MqttClient::shutdown`): its drain holds the writer.
-    pub shutdown_notify: tokio_util::sync::CancellationToken,
 }
 
 /// Drop-guard: signals the write task that the read task has fully exited.
@@ -127,9 +125,7 @@ where
         ids: Vec::new(),
         writer,
         counter: session.inbound_publish_ack_counter.clone(),
-        queue_limit: super::control_channel_capacity(session.receive_maximum),
-        cancel: session.cancel.clone(),
-        shutdown_notify: session.shutdown_notify.clone(),
+        window: usize::from(session.receive_maximum.get()),
     };
     let mut reauth = session.reauth.as_ref().and_then(Reauth::new);
     let outcome = read_frames(
@@ -323,11 +319,8 @@ pub(crate) struct AcksOut<W> {
     ids: Vec<NonZeroU16>,
     writer: SharedWriter<W>,
     counter: Option<Arc<AtomicUsize>>,
-    /// PUBACKs past which this task waits for the writer instead of queueing more: the
-    /// client's Receive Maximum, at least the 128 the control channel held before.
-    queue_limit: usize,
-    cancel: StopSignal,
-    shutdown_notify: tokio_util::sync::CancellationToken,
+    /// The client's Receive Maximum: how many PUBACKs the broker may be owed ([MQTT-3.3.4-9]).
+    window: usize,
 }
 
 impl<W: AsyncWrite + Unpin + Send + 'static> AcksOut<W> {
@@ -335,23 +328,17 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcksOut<W> {
         self.ids.push(packet_id);
     }
 
-    /// Whether more PUBACKs wait than [`Self::queue_limit`], which only a broker sending more
-    /// than the client's Receive Maximum ([MQTT-3.3.4-9]) brings about. PUBACKs handed to the
-    /// writer count as sent: the broker can only know of fewer.
-    fn over_limit(&self) -> bool {
-        self.ids.len() + self.writer.pending_acks().len() > self.queue_limit
+    /// Whether the broker is owed as many PUBACKs as the client's Receive Maximum allows, so
+    /// that it must not send another QoS 1 PUBLISH. Those held here or queued for the write
+    /// task have not left the client; once in the write buffer one counts as sent, so this
+    /// can only undercount what the broker is owed.
+    fn window_full(&self) -> bool {
+        self.ids.len() + self.writer.pending_acks().len() >= self.window
     }
 
     /// Writes the held PUBACKs, or queues them for the write task if it holds the writer.
     async fn send(&mut self, control_tx: &mpsc::Sender<ControlMessage>) -> Result<(), ()> {
-        let written = match self.write_now() {
-            // The client does not end the session over a broker past its Receive Maximum, but
-            // the queue must not grow with it: wait for the writer, as the bounded control
-            // channel once made this task wait.
-            Written::WriterBusy if self.over_limit() => self.write_waiting().await,
-            written => written,
-        };
-        match written {
+        match self.write_now() {
             Written::All => Ok(()),
             Written::Buffered => control_tx.send(ControlMessage::FlushWrites).await.map_err(|_| ()),
             Written::WriterBusy => {
@@ -390,24 +377,6 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcksOut<W> {
         }
         let Ok(mut writer) = self.writer.try_lock() else {
             return Written::WriterBusy;
-        };
-        write_held(
-            &mut self.ids,
-            &mut writer,
-            self.writer.pending_acks(),
-            self.counter.as_ref(),
-        )
-    }
-
-    /// Like [`Self::write_now`], waiting for the write task to let go of the writer. Not
-    /// during a shutdown: the graceful drain holds the writer until this task has handed on
-    /// the broker's PUBACKs, so the held ones are queued for the drain instead.
-    async fn write_waiting(&mut self) -> Written {
-        let mut writer = tokio::select! {
-            biased;
-            () = self.shutdown_notify.cancelled() => return Written::WriterBusy,
-            () = self.cancel.cancelled() => return Written::WriterBusy,
-            writer = self.writer.lock() => writer,
         };
         write_held(
             &mut self.ids,
@@ -563,6 +532,20 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
             return Some(protocol_error_disconnect(control_tx, error, DisconnectReasonCode::ProtocolError).await);
         }
     };
+    // A QoS 1 PUBLISH while the broker is owed the Receive Maximum of PUBACKs: it broke
+    // [MQTT-3.3.4-9]. The PUBACKs of the messages taken go out before the DISCONNECT 0x93, so
+    // they are not redelivered; this one is neither delivered nor acknowledged.
+    if puback_id.is_some() && acks.window_full() {
+        let _ = acks.send(control_tx).await;
+        return Some(
+            protocol_error_disconnect(
+                control_tx,
+                ProtocolError::ReceiveMaximumExceeded,
+                DisconnectReasonCode::ReceiveMaximumExceeded,
+            )
+            .await,
+        );
+    }
     // A response to a pending request goes to that request; everything else awaits handoff
     // accept before PUBACK, while the write task stays independent.
     if let Some(message) = response_router.route(InboundMessage::from(packet)) {
@@ -880,9 +863,7 @@ mod tests {
                 crate::codec::V5Codec::with_max_packet_size(0),
             )),
             counter: None,
-            queue_limit: usize::MAX,
-            cancel: StopSignal::new(),
-            shutdown_notify: tokio_util::sync::CancellationToken::new(),
+            window: usize::MAX,
         }
     }
 
@@ -1045,9 +1026,7 @@ mod tests {
             ],
             writer: crate::connection::write::SharedWriter::new(tokio_util::codec::FramedWrite::new(socket, codec)),
             counter: None,
-            queue_limit: usize::MAX,
-            cancel: StopSignal::new(),
-            shutdown_notify: tokio_util::sync::CancellationToken::new(),
+            window: usize::MAX,
         }
     }
 
@@ -1080,34 +1059,26 @@ mod tests {
         assert!(!tx.is_disconnected(), "the application's sink is open");
     }
 
-    /// Past the client's Receive Maximum (a broker breaking [MQTT-3.3.4-9]) the read task waits
-    /// for the writer instead of queueing more PUBACKs for the write task; within it, it queues.
+    /// The broker is owed the Receive Maximum of PUBACKs once that many are held here or
+    /// queued for the write task ([MQTT-3.3.4-9]); written ones no longer count.
     #[tokio::test]
-    async fn pubacks_past_the_receive_maximum_wait_for_the_writer() {
+    async fn the_window_counts_pubacks_not_yet_written() {
         let mut acks = acks_on(tokio::io::sink(), 0);
-        acks.queue_limit = 3;
+        acks.window = 3;
+        assert!(!acks.window_full(), "two held");
+        acks.hold(std::num::NonZeroU16::new(3).unwrap());
+        assert!(acks.window_full(), "three held");
+
         let writer = acks.writer.clone();
         let (control_tx, _control_rx) = mpsc::channel(8);
         let held = writer.lock().await;
         acks.send(&control_tx).await.expect("queued while the writer is taken");
-        assert_eq!(writer.pending_acks().len(), 2, "within the window: queued");
-
-        for id in 3..=4 {
-            acks.hold(std::num::NonZeroU16::new(id).unwrap());
-        }
-        let mut send = std::pin::pin!(acks.send(&control_tx));
-        assert!(
-            futures_util::poll!(send.as_mut()).is_pending(),
-            "past the window: waits for the writer"
-        );
+        assert_eq!(writer.pending_acks().len(), 3);
+        assert!(acks.window_full(), "queued for the write task, not sent");
         drop(held);
-        send.await.expect("written");
-        assert_eq!(writer.pending_acks().len(), 0);
-        assert_eq!(
-            writer.lock().await.write_buffer().len(),
-            0,
-            "all four PUBACKs written and flushed"
-        );
+        acks.hold(std::num::NonZeroU16::new(4).unwrap());
+        acks.send(&control_tx).await.expect("written");
+        assert!(!acks.window_full(), "all written");
     }
 
     /// A failed flush is not a written PUBACK: the write task flushes again and meets the error.

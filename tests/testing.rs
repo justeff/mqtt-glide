@@ -913,3 +913,111 @@ async fn a_blocking_inline_handler_is_not_blamed_on_the_broker() {
     assert!(answered.is_ok(), "{answered:?}");
     assert_eq!(broker.connect_count(), 1, "the connection stayed");
 }
+
+/// The broker keeps to the client's Receive Maximum ([MQTT-3.3.4-9]): with 2, a third QoS 1
+/// delivery waits until a PUBACK makes room.
+#[tokio::test]
+async fn the_broker_keeps_to_the_clients_receive_maximum() {
+    use std::num::NonZeroU16;
+
+    use futures_util::{SinkExt, StreamExt};
+    use mqtt_glide::SubscriptionOptions;
+    use mqtt_glide::codec::{Connect, DecodedFrame, Packet, PublishAck, Subscribe, V5Codec};
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    let broker = TestBroker::start().await.expect("broker");
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", broker.port()))
+        .await
+        .expect("connect");
+    let (read, write) = stream.into_split();
+    let mut read = FramedRead::new(read, V5Codec::with_max_packet_size(0));
+    let mut write = FramedWrite::new(write, V5Codec::with_max_packet_size(0));
+    let mut next_frame = async || {
+        tokio::time::timeout(Duration::from_millis(300), read.next())
+            .await
+            .ok()
+            .flatten()
+            .map(|frame| frame.expect("decode").0)
+    };
+    let connect = Connect {
+        clean_start: true,
+        client_id: "slow".into(),
+        receive_max: NonZeroU16::new(2),
+        ..Connect::default()
+    };
+    write.send(Packet::Connect(Box::new(connect))).await.expect("CONNECT");
+    assert!(matches!(
+        next_frame().await,
+        Some(DecodedFrame::Control(Packet::ConnectAck(_)))
+    ));
+    let subscribe = Subscribe {
+        packet_id: NonZeroU16::new(1).expect("id"),
+        id: None,
+        user_properties: Vec::new(),
+        topic_filters: vec![(
+            "rm/#".into(),
+            SubscriptionOptions {
+                qos: QoS::AtLeastOnce,
+                ..SubscriptionOptions::default()
+            },
+        )],
+    };
+    write.send(Packet::Subscribe(subscribe)).await.expect("SUBSCRIBE");
+    assert!(matches!(
+        next_frame().await,
+        Some(DecodedFrame::Control(Packet::SubscribeAck(_)))
+    ));
+
+    for n in 0..4 {
+        broker.publish(Publish::new("rm/t", format!("{n}")).qos(QoS::AtLeastOnce));
+    }
+    let mut ids = Vec::new();
+    while let Some(DecodedFrame::Publish(publish)) = next_frame().await {
+        ids.push(publish.meta.packet_id.expect("QoS 1"));
+    }
+    assert_eq!(ids.len(), 2, "two deliveries before a PUBACK");
+    write
+        .send(Packet::PublishAck(PublishAck {
+            packet_id: ids[0],
+            ..PublishAck::default()
+        }))
+        .await
+        .expect("PUBACK");
+    let third = next_frame().await;
+    assert!(matches!(third, Some(DecodedFrame::Publish(_))), "{third:?}");
+    assert!(next_frame().await.is_none(), "still two unacknowledged");
+}
+
+/// A broker that keeps to a small Receive Maximum is never taken for one past it, however
+/// slowly the application reads: every message arrives, the connection stays.
+#[tokio::test]
+async fn a_broker_within_the_receive_maximum_is_never_disconnected() {
+    const N: usize = 500;
+    let broker = TestBroker::start().await.expect("broker");
+    let (tx, mut rx) = mpsc::channel(1);
+    let client = ClientBuilder::new(broker.url())
+        .expect("url")
+        .client_id("small-window")
+        .expect("client id")
+        .inbound_sink(tx)
+        .options(|options| options.receive_maximum(std::num::NonZeroU16::new(2).expect("2")))
+        .connect()
+        .await
+        .expect("connect");
+    client
+        .subscribe([("window/#", QoS::AtLeastOnce)])
+        .await
+        .expect("subscribe");
+    for n in 0..N {
+        broker.publish(Publish::new("window/t", n.to_string()).qos(QoS::AtLeastOnce));
+    }
+    for n in 0..N {
+        let message = next(&mut rx).await;
+        assert_eq!(&message.payload[..], n.to_string().as_bytes());
+        if n % 50 == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert!(client.is_connected());
+    assert_eq!(broker.connect_count(), 1, "no reconnect");
+}

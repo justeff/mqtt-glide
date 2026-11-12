@@ -167,6 +167,10 @@ struct Conn {
     task: Option<JoinHandle<()>>,
     /// QoS 1 deliveries to this client not yet acknowledged, in send order.
     unacked: Vec<(NonZeroU16, Delivery)>,
+    /// The client's Receive Maximum: at most this many in `unacked` ([MQTT-3.3.4-9]).
+    receive_max: usize,
+    /// QoS 1 deliveries waiting for a PUBACK to make room, in order.
+    waiting: std::collections::VecDeque<Delivery>,
     next_packet_id: u16,
     /// Session Expiry Interval from CONNECT (or a later DISCONNECT); 0 ends the session with
     /// the connection.
@@ -199,13 +203,34 @@ impl Conn {
             will: None,
             task,
             unacked: Vec::new(),
+            receive_max: usize::from(u16::MAX),
+            waiting: std::collections::VecDeque::new(),
             next_packet_id: 0,
             session_expiry: 0,
         }
     }
 
-    /// Sends a PUBLISH; a QoS 1 one gets a free Packet Identifier and waits for its PUBACK.
+    /// Sends a PUBLISH; a QoS 1 one gets a free Packet Identifier and waits for its PUBACK,
+    /// or, while the client's Receive Maximum are unacknowledged, for room.
     fn deliver(&mut self, delivery: Delivery) {
+        if delivery.qos != QoS::AtMostOnce && (self.unacked.len() >= self.receive_max || !self.waiting.is_empty()) {
+            self.waiting.push_back(delivery);
+            return;
+        }
+        self.send(delivery);
+    }
+
+    /// A PUBACK for `packet_id`: frees its slot and sends what waited for one.
+    fn acknowledged(&mut self, packet_id: NonZeroU16) {
+        self.unacked.retain(|(id, _)| *id != packet_id);
+        while self.unacked.len() < self.receive_max
+            && let Some(delivery) = self.waiting.pop_front()
+        {
+            self.send(delivery);
+        }
+    }
+
+    fn send(&mut self, delivery: Delivery) {
         let packet_id = (delivery.qos != QoS::AtMostOnce).then(|| {
             loop {
                 self.next_packet_id = self.next_packet_id.checked_add(1).unwrap_or(1);
@@ -238,7 +263,7 @@ impl Conn {
                 subscriptions: self.subscriptions,
                 unacked: self.unacked,
                 next_packet_id: self.next_packet_id,
-                queued: Vec::new(),
+                queued: self.waiting.into(),
                 expires_at,
             },
         ))
@@ -713,6 +738,9 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
         let mut conn = Conn::new(client_id.clone(), tx.clone(), task);
         conn.will = connect.will_message.clone();
         conn.session_expiry = connect.session_expiry_interval;
+        conn.receive_max = connect
+            .receive_max
+            .map_or(usize::from(u16::MAX), |max| usize::from(max.get()));
         let _ = tx.send(Outgoing::Packet(Packet::ConnectAck(Box::new(ConnectAck {
             session_present: resumed.is_some(),
             max_qos: QoS::AtLeastOnce,
@@ -936,7 +964,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
             }
             DecodedFrame::Control(Packet::PublishAck(ack)) => {
                 if let Some(conn) = lock(&shared).connections.get_mut(&id) {
-                    conn.unacked.retain(|(packet_id, _)| *packet_id != ack.packet_id);
+                    conn.acknowledged(ack.packet_id);
                 }
             }
             DecodedFrame::Control(Packet::Disconnect(disconnect)) => {

@@ -742,7 +742,6 @@ impl<H: InboundSink> Connection<H> {
                     .map(|link| link.for_connection(broker_max_packet_size)),
                 inbound_publish_ack_counter: self.options.bench_inbound_publish_ack_counter.clone(),
                 receive_maximum: self.options.receive_maximum,
-                shutdown_notify: self.shutdown_notify.clone(),
             },
             #[cfg(test)]
             read_stub_exit_rx,

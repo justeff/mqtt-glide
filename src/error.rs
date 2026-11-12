@@ -143,6 +143,10 @@ pub enum ProtocolError {
     /// Inbound Topic Alias is not supported (Topic Alias Maximum = 0).
     #[error("inbound topic alias is not supported")]
     TopicAliasNotSupported,
+    /// The broker sent a QoS 1 PUBLISH while it was owed as many PUBACKs as the client's
+    /// Receive Maximum allows ([MQTT-3.3.4-9]); the client disconnected with 0x93.
+    #[error("broker exceeded the client's Receive Maximum")]
+    ReceiveMaximumExceeded,
 }
 
 /// Application-level failure (inbound sink closed, command channel closed).
