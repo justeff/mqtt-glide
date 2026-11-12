@@ -779,6 +779,20 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
     while let Some(Ok((frame, _))) = frames.next().await {
         match frame {
             DecodedFrame::Publish(packet) => {
+                // What the broker could not forward, a control character in the topic for one
+                // (§1.5.4), ends the connection as at Mosquitto and HiveMQ: taken and then
+                // dropped, it would look delivered to the publisher.
+                let wire = PublishDelivery {
+                    dup: false,
+                    retain: packet.meta.retain,
+                    qos: packet.meta.qos,
+                    packet_id: packet.meta.packet_id,
+                };
+                if encode_publish(&packet.message, wire, 0, &mut BytesMut::new()).is_err() {
+                    let refusal = Disconnect::new(DisconnectReasonCode::MalformedPacket);
+                    let _ = tx.send(Outgoing::Packet(Packet::Disconnect(refusal)));
+                    break;
+                }
                 let delivery = Delivery {
                     message: packet.message,
                     qos: packet.meta.qos,

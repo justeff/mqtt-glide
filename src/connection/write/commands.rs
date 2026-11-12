@@ -614,7 +614,7 @@ pub(super) fn validate_subscribe_request(filters: &[(ByteString, SubscriptionOpt
                 "topic filter is longer than 65 535 bytes".into(),
             ));
         }
-        if topic_filter_bytes_invalid(filter.as_bytes()) {
+        if topic_filter_bytes_invalid(filter.as_bytes()) || crate::codec::utf8_disallowed(filter) {
             return Err(AppError::InvalidRequest(
                 "topic filter does not meet MQTT topic filter rules".into(),
             ));
@@ -652,7 +652,7 @@ pub(super) fn validate_unsubscribe_request(filters: &[ByteString]) -> Result<(),
                 "topic filter must be at least one character".into(),
             ));
         }
-        if topic_filter_bytes_invalid(filter.as_bytes()) {
+        if topic_filter_bytes_invalid(filter.as_bytes()) || crate::codec::utf8_disallowed(filter) {
             return Err(AppError::InvalidRequest(
                 "topic filter does not meet MQTT topic filter rules".into(),
             ));

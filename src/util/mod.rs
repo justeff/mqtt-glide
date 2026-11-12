@@ -40,6 +40,25 @@ pub(crate) fn random_unit() -> f64 {
 /// About 30 years, as Tokio's own timers use for a deadline that does not fit.
 const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
 
+/// Text from the peer as it may go into an error, and from there into logs: at most `max`
+/// characters, control characters escaped, so a peer cannot flood or drive a terminal.
+pub(crate) fn printable(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    for c in chars.by_ref().take(max) {
+        // Controls, and the separators and direction overrides that reorder or break lines.
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

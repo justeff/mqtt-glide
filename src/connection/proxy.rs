@@ -42,7 +42,7 @@ where
         .ok_or_else(|| {
             TransportError::Connection(format!(
                 "HTTP proxy sent no HTTP status: \"{}\"",
-                printable(status_line)
+                crate::util::printable(status_line, STATUS_LINE_MAX)
             ))
         })?;
     if (200..300).contains(&status) {
@@ -50,28 +50,13 @@ where
     } else {
         Err(TransportError::ProxyRefused {
             status,
-            status_line: printable(status_line),
+            status_line: crate::util::printable(status_line, STATUS_LINE_MAX),
         })
     }
 }
 
-/// The proxy's status line as it may go into an error, and from there into logs: at most 120
-/// characters, control characters escaped, so a proxy cannot flood or drive a terminal.
-fn printable(line: &str) -> String {
-    const MAX: usize = 120;
-    let mut out = String::new();
-    for c in line.chars().take(MAX) {
-        if c.is_control() {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    if line.chars().nth(MAX).is_some() {
-        out.push('…');
-    }
-    out
-}
+/// The longest part of a proxy's status line that goes into an error.
+const STATUS_LINE_MAX: usize = 120;
 
 /// Reads up to the blank line ending the response head, one byte at a time so nothing past
 /// it (the start of the tunnelled stream) is consumed.
@@ -226,7 +211,7 @@ mod tests {
     #[test]
     fn status_line_is_made_printable() {
         let hostile = format!("HTTP/1.1 403 \u{1b}[2J{}", "x".repeat(500));
-        let shown = super::printable(&hostile);
+        let shown = crate::util::printable(&hostile, super::STATUS_LINE_MAX);
         assert!(!shown.contains('\u{1b}'), "{shown}");
         assert!(shown.chars().count() <= 130, "{}", shown.len());
     }

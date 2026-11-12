@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A broker that does not answer ends the connection as `TransportError::Unresponsive` (with `Awaited::PingResp` or `Awaited::WriteProgress`) instead of a `TransportError::Connection` text
 - A broker that leaves the oldest QoS 1 publish in flight, or a SUBSCRIBE or UNSUBSCRIBE, unanswered for `ack_stall_timeout` (default 30 s) now ends the connection as `TransportError::Unresponsive`, and the client reconnects; before, each dropped publish kept a slot of the window until the client stopped sending. A resumed session resends the publish and gives it up with `AppError::PublishUnanswered` after three such connections. `ack_stall_timeout(None)` turns this off. With Keep Alive off the same timeout bounds a write the broker stopped reading
 - Dropping the last `MqttClient` (clones and `Requester`s count) shuts the connection down like `shutdown()`, except that the broker still publishes the Will (DISCONNECT 0x04); before, the connection stayed open and reconnected for good. Keep a handle as long as you read the inbound sink. `MqttClient` is `#[must_use]`
+- Control characters (U+0001 to U+001F, U+007F to U+009F) and Unicode non-characters are refused in every string the client sends (`InvalidRequest`, `ClientIdError::DisallowedCharacter`, `AuthError::Provider` for a user name), as U+0000 already was: Mosquitto and HiveMQ close the connection over them (§1.5.4). Inbound strings with them are still delivered
 - A broker that sends a QoS 1 PUBLISH while it is owed the client's Receive Maximum of PUBACKs is disconnected with 0x93 (`ProtocolError::ReceiveMaximumExceeded`); the message is not delivered. Before, the client took every message. A PUBACK still waiting in the client's write buffer counts as sent, so on a stalled uplink the check can let such a message through
 
 ### Removed
@@ -32,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ConnectOptions::ack_stall_timeout` and `DEFAULT_ACK_STALL_TIMEOUT`, `AppError::PublishUnanswered`
 - `ShutdownError::ClientDropped`
 - `AppError::SubscribeRefused`, `AppError::UnsubscribeRefused`
-- `TransportError::ProxyRefused`, `AuthError::BadAuthenticationMethod`, `ProtocolError::ReceiveMaximumExceeded`
+- `TransportError::ProxyRefused`, `AuthError::BadAuthenticationMethod`, `ProtocolError::ReceiveMaximumExceeded`, `ClientIdError::DisallowedCharacter`
 - `TestBroker::refuse_unsubscribe`, `UnsubscribeAckReason::is_success`
 - `ConnectOptions::tcp_keepalive` with `TcpKeepalive` (idle, interval, retries; on Linux also `TCP_USER_TIMEOUT`), so a connection with MQTT Keep Alive off still notices a dead network path
 
@@ -41,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A slow uplink with a backlog longer than Keep Alive no longer ends the connection as a missing PINGRESP while the broker keeps reading
 - `shutdown()`: a PUBACK, SUBACK or UNSUBACK that arrives while it drains completes its request instead of failing as `ConnectionLost`, and a SUBSCRIBE or UNSUBSCRIBE already sent waits for its acknowledgement before the DISCONNECT
 - `Requester::close` reports an unsubscribe the broker refused (`AppError::UnsubscribeRefused`) instead of `Ok(())`; the subscription remains and its messages reach the inbound sink
+- Broker text in error messages (Reason String, Server Reference) has its control characters escaped
 - `connect` refuses a host given to `HttpProxy::new` that is no host name or address, such as `proxy:3128` (`InvalidRequest`), instead of failing the name lookup on every attempt
 - `testing::TestBroker` keeps to the client's Receive Maximum: further QoS 1 deliveries wait for a PUBACK ([MQTT-3.3.4-9])
 - An inbound PUBLISH (or a Will) whose Response Topic is empty or has a wildcard is a malformed packet (DISCONNECT 0x81) instead of reaching the application ([MQTT-3.3.2-14])

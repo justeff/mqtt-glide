@@ -51,8 +51,8 @@ pub(crate) use channels::{
     PublishTicket, SubscribeReply, UnsubscribeReply, publish_reply,
 };
 pub use handshake::SessionParams;
-pub(crate) use handshake::validate_will_message;
 pub(crate) use handshake::{TlsMode, resolve_tls_mode};
+pub(crate) use handshake::{topic_name_invalid_reason, validate_will_message};
 pub(crate) use io_batch::io_batch;
 pub use lifecycle::{LifecycleHook, NoopLifecycle, SessionPhase};
 pub(crate) use session_policy::{inbound_publish_policy, validate_publish_against_broker_limits};
@@ -1194,17 +1194,27 @@ fn same_outcome(a: &ConnectionOutcome, b: &ConnectionOutcome) -> bool {
     }
 }
 
-/// Broker-supplied diagnostics for error messages: Reason String and Server Reference.
+/// Broker-supplied diagnostics for error messages: Reason String and Server Reference, with
+/// control characters escaped (§5.4.9: they could drive a terminal or forge log lines).
 pub(crate) fn broker_detail(reason_string: Option<&str>, server_reference: Option<&str>) -> String {
     let mut detail = String::new();
     if let Some(reason_string) = reason_string {
-        detail.push_str(&format!(" ({reason_string})"));
+        detail.push_str(&format!(
+            " ({})",
+            crate::util::printable(reason_string, BROKER_TEXT_MAX)
+        ));
     }
     if let Some(server_reference) = server_reference {
-        detail.push_str(&format!(" [server reference: {server_reference}]"));
+        detail.push_str(&format!(
+            " [server reference: {}]",
+            crate::util::printable(server_reference, BROKER_TEXT_MAX)
+        ));
     }
     detail
 }
+
+/// The longest part of a broker's Reason String or Server Reference that goes into an error.
+const BROKER_TEXT_MAX: usize = 512;
 
 /// Reports a session the dropped driver ended (see [`Connection::run`]) as `Disconnected`.
 struct DisconnectedOnDrop {

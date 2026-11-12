@@ -154,9 +154,9 @@ pub struct Requester {
 
 impl Requester {
     pub(crate) async fn subscribe(client: &MqttClient, response_topic: ByteString) -> Result<Self, AppError> {
-        if response_topic.is_empty() || response_topic.contains(['+', '#']) || response_topic.contains('\0') {
+        if crate::connection::topic_name_invalid_reason(&response_topic).is_some() {
             return Err(AppError::InvalidRequest(
-                "response topic must be a non-empty topic name without wildcards".into(),
+                "response topic must be a non-empty topic name without wildcards or control characters".into(),
             ));
         }
         // Subscribing to `$share/{group}/{topic}` subscribes to `{topic}`, so the responses,

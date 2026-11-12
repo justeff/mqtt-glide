@@ -131,6 +131,9 @@ mod prop {
     pub fn utf8(id: u8, v: &str) -> Vec<u8> {
         [&[id][..], &super::utf8(v)].concat()
     }
+    pub fn pair(id: u8, name: &str, value: &str) -> Vec<u8> {
+        [&[id][..], &super::utf8(name), &super::utf8(value)].concat()
+    }
 }
 
 /// Property length followed by the properties.
@@ -555,6 +558,10 @@ async fn attack_is_answered_with_disconnect_reason(#[case] attack: Vec<u8>, #[ca
 #[case::publish_dup_on_qos0(pkt(0x38, &[&utf8("a/b")[..], &[0], &b"x"[..]].concat()), 1)]
 #[case::subscription_identifier_zero(publish("a", 0, 0, &[prop::varint(0x0B, 0)], b"x"), 1)]
 #[case::invalid_utf8_with_payload_format_indicator(publish("a", 0, 0, &[prop::u8(0x01, 1)], &[0xC3, 0x28, 0xFF]), 1)]
+// §1.5.4: a receiver MAY refuse control characters and non-characters; a broker may forward
+// them (EMQX does), and refusing would make every redelivery end the connection again.
+#[case::control_character_in_topic(publish("a\u{1}b", 0, 0, &[], b"x"), 1)]
+#[case::non_character_in_user_property(publish("a", 0, 0, &[prop::pair(0x26, "k", "v\u{FFFF}")], b"x"), 1)]
 #[tokio::test]
 async fn tolerated_input_keeps_the_session(#[case] attack: Vec<u8>, #[case] delivered_expected: usize) {
     let (seen, result, delivered) = run_attack(attack, true).await;
@@ -660,6 +667,10 @@ const LONG_FILTER: &str = "a/very/long/filter/that/exceeds/twelve/bytes";
 #[case::unsubscribe_over_maximum_packet_size(Request::Unsubscribe(LONG_FILTER.into()), true)]
 #[case::subscribe_filter_longer_than_65535(Request::Subscribe("a".repeat(70_000)), false)]
 #[case::unsubscribe_filter_longer_than_65535(Request::Unsubscribe("a".repeat(70_000)), false)]
+// §1.5.4: Mosquitto and HiveMQ close the connection over these.
+#[case::publish_control_character(Request::Publish("a\u{1}b".into()), false)]
+#[case::subscribe_non_character(Request::Subscribe("a/\u{FFFF}".into()), false)]
+#[case::unsubscribe_c1_control(Request::Unsubscribe("a\u{85}".into()), false)]
 #[tokio::test]
 async fn refused_request_keeps_the_session(#[case] request: Request, #[case] tiny_limit: bool) {
     let connack_parts = if tiny_limit { vec![prop::u32(0x27, 12)] } else { vec![] };

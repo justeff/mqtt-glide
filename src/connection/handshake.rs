@@ -94,8 +94,10 @@ impl ConnectCredentials {
                 self.username.len()
             )));
         }
-        if self.username.contains('\0') {
-            return Err(AuthError::Provider("user name contains U+0000".into()));
+        if crate::codec::utf8_disallowed(&self.username) {
+            return Err(AuthError::Provider(
+                "user name contains U+0000, a control character or a non-character".into(),
+            ));
         }
         let password = self.password.expose().len();
         if password > max {
@@ -170,8 +172,10 @@ pub(crate) fn validate_will_message(will: &WillMessage) -> Result<(), AppError> 
         strings.push(("will user property value", &property.value));
     }
     for (field, value) in strings {
-        if value.as_bytes().contains(&0) {
-            return Err(AppError::InvalidRequest(format!("{field} must not contain U+0000")));
+        if crate::codec::utf8_disallowed(value) {
+            return Err(AppError::InvalidRequest(format!(
+                "{field} must not contain U+0000, control characters or non-characters"
+            )));
         }
         if value.len() > MAX_TWO_BYTE_LENGTH {
             return Err(AppError::InvalidRequest(format!("{field} is longer than 65535 bytes")));
@@ -211,8 +215,8 @@ const MAX_WILL_LEN: usize = crate::codec::MAX_VARIABLE_LENGTH as usize - CONNECT
 pub(crate) fn topic_name_invalid_reason(topic: &str) -> Option<&'static str> {
     if topic.is_empty() {
         Some("topic must not be empty")
-    } else if topic.as_bytes().contains(&0) {
-        Some("topic must not contain U+0000")
+    } else if crate::codec::utf8_disallowed(topic) {
+        Some("topic must not contain U+0000, control characters or non-characters")
     } else if topic.as_bytes().iter().any(|&b| matches!(b, b'+' | b'#')) {
         Some("topic must not contain wildcard characters")
     } else {

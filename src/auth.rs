@@ -206,9 +206,9 @@ impl SharedAuthenticator {
             Err(AppError::InvalidRequest(
                 "authentication method must not be empty".into(),
             ))
-        } else if method.contains(&0) {
+        } else if crate::codec::utf8_disallowed(&self.method) {
             Err(AppError::InvalidRequest(
-                "authentication method must not contain U+0000".into(),
+                "authentication method must not contain U+0000, control characters or non-characters".into(),
             ))
         } else if method.len() > usize::from(u16::MAX) {
             Err(AppError::InvalidRequest(

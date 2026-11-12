@@ -9,8 +9,8 @@ pub enum ShareNameError {
     /// ShareName must contain at least one character.
     #[error("share name must not be empty")]
     Empty,
-    /// ShareName must not contain `/`, `+`, `#` or U+0000.
-    #[error("share name must not contain '/', '+', '#' or U+0000")]
+    /// ShareName must not contain `/`, `+`, `#`, U+0000, control characters or non-characters.
+    #[error("share name must not contain '/', '+', '#', U+0000, control characters or non-characters")]
     InvalidCharacter,
 }
 
@@ -24,8 +24,8 @@ pub fn validate_share_name(name: &str) -> Result<(), ShareNameError> {
     if name.is_empty() {
         return Err(ShareNameError::Empty);
     }
-    // U+0000 is never allowed in a UTF-8 string ([MQTT-1.5.4-2]).
-    if name.as_bytes().iter().any(|&b| matches!(b, b'/' | b'+' | b'#' | b'\0')) {
+    // `/`, `+`, `#` ([MQTT-4.8.2-2]); U+0000, controls and non-characters ([MQTT-1.5.4-2], §1.5.4).
+    if name.contains(['/', '+', '#']) || crate::codec::utf8_disallowed(name) {
         return Err(ShareNameError::InvalidCharacter);
     }
     Ok(())

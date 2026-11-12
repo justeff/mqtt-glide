@@ -14,8 +14,8 @@ use crate::codec::publish::{PublishDelivery, PublishMessage, PublishProperties};
 use crate::codec::types::QoS;
 use crate::codec::types::packet_type;
 use crate::codec::utils::{
-    Encode, MAX_VARIABLE_LENGTH, capped_size_sum, contains_nul, encode_minimal_packet_id_ack,
-    topic_name_bytes_forbidden, write_variable_length,
+    Encode, MAX_VARIABLE_LENGTH, capped_size_sum, encode_minimal_packet_id_ack, topic_name_bytes_forbidden,
+    utf8_disallowed, write_variable_length,
 };
 use crate::codec::v5::property_type as pt;
 
@@ -51,18 +51,18 @@ impl OutboundTopicAlias {
 /// Topic Alias property: type byte + two-byte value.
 const TOPIC_ALIAS_PROPERTY_LEN: usize = 3;
 
-/// Summed property wire size. Rejects U+0000 in the UTF-8 property strings
-/// ([MQTT-1.5.4-2]) within the same plan-time walk over the properties — the hot
-/// no-properties path never calls this (see `is_wire_empty`).
+/// Summed property wire size. Rejects U+0000 and the other disallowed code points in the
+/// UTF-8 property strings ([MQTT-1.5.4-2], §1.5.4) within the same plan-time walk over the
+/// properties; the hot no-properties path never calls this (see `is_wire_empty`).
 fn canonical_props_len(props: &PublishProperties, alias: Option<OutboundTopicAlias>) -> Result<usize, EncodeError> {
     if let Some(content_type) = props.content_type.as_ref()
-        && contains_nul(content_type.as_bytes())
+        && utf8_disallowed(content_type)
     {
         return Err(EncodeError::MalformedPacket);
     }
     let mut user_props_len = 0;
     for property in &props.user_properties {
-        if contains_nul(property.name.as_bytes()) || contains_nul(property.value.as_bytes()) {
+        if utf8_disallowed(&property.name) || utf8_disallowed(&property.value) {
             return Err(EncodeError::MalformedPacket);
         }
         // prop type byte + name + value
@@ -171,15 +171,20 @@ fn publish_wire_plan(
         return Err(EncodeError::PacketIdRequired);
     }
     // Topic Name rules before any wire bytes ([MQTT-3.3.2-2], [MQTT-4.7.0-1], [MQTT-4.7.3-1/2]).
-    if message.topic.is_empty() || topic_name_bytes_forbidden(message.topic.as_bytes()) {
+    if message.topic.is_empty()
+        || topic_name_bytes_forbidden(message.topic.as_bytes())
+        || utf8_disallowed(&message.topic)
+    {
         return Err(EncodeError::MalformedPacket);
     }
-    // Response Topic follows Topic Name rules ([MQTT-3.3.2-13/14]) — same single pass
-    // family as the topic check above (NUL included via topic_name_bytes_forbidden).
-    // U+0000 in the remaining UTF-8 properties is rejected inside `canonical_props_len`
-    // ([MQTT-1.5.4-2]), within its existing plan-time walk over the properties.
+    // Response Topic follows Topic Name rules ([MQTT-3.3.2-13/14]), as the topic above.
+    // U+0000, control characters and non-characters in the remaining UTF-8 properties are
+    // rejected inside `canonical_props_len` ([MQTT-1.5.4-2], §1.5.4), within its plan-time walk
+    // over the properties.
     if let Some(response_topic) = message.properties.response_topic.as_ref()
-        && (response_topic.is_empty() || topic_name_bytes_forbidden(response_topic.as_bytes()))
+        && (response_topic.is_empty()
+            || topic_name_bytes_forbidden(response_topic.as_bytes())
+            || utf8_disallowed(response_topic))
     {
         return Err(EncodeError::MalformedPacket);
     }
@@ -1047,7 +1052,9 @@ mod tests {
     #[case::plus_wildcard("a/+")]
     #[case::hash_wildcard("a/#")]
     #[case::embedded_nul("a\0b")]
-    fn encode_publish_rejects_wildcard_and_nul_topic_names(#[case] topic: &str) {
+    #[case::control_character("a\u{1}b")]
+    #[case::non_character("a/\u{FFFF}")]
+    fn encode_publish_rejects_wildcard_and_disallowed_topic_names(#[case] topic: &str) {
         let delivery = PublishDelivery {
             dup: false,
             retain: false,
@@ -1078,6 +1085,7 @@ mod tests {
     #[case::plus_wildcard("reply/+")]
     #[case::hash_wildcard("reply/#")]
     #[case::embedded_nul("reply\0topic")]
+    #[case::c1_control("reply\u{85}")]
     fn encode_publish_rejects_invalid_response_topic(#[case] response_topic: &str) {
         let delivery = PublishDelivery {
             dup: false,
@@ -1109,7 +1117,10 @@ mod tests {
     #[case::content_type(PublishProperties::default().content_type("text/\0plain"))]
     #[case::user_property_name(PublishProperties::default().user_property("k\0", "v"))]
     #[case::user_property_value(PublishProperties::default().user_property("k", "v\0"))]
-    fn encode_publish_rejects_nul_in_utf8_properties(#[case] properties: PublishProperties) {
+    // §1.5.4: control characters and non-characters, refused by Mosquitto and HiveMQ.
+    #[case::newline_in_user_property(PublishProperties::default().user_property("k", "a\nb"))]
+    #[case::non_character_in_content_type(PublishProperties::default().content_type("text/\u{FDD0}"))]
+    fn encode_publish_rejects_disallowed_code_points_in_utf8_properties(#[case] properties: PublishProperties) {
         let delivery = PublishDelivery {
             dup: false,
             retain: false,

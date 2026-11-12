@@ -439,41 +439,44 @@ impl WireBodyEncode for Connect {
         // Validate before any wire bytes. CONNECT is encoded once per session, so these
         // passes are not on a hot path.
         //
-        // Client ID / User Name / Will properties are UTF-8 strings: no U+0000 on the
-        // wire ([MQTT-1.5.4-2]). Will Topic + Will Response Topic follow Topic Name rules
-        // ([MQTT-3.1.3-11], §3.1.3.2.6); decode enforces the same.
-        if utils::contains_nul(self.client_id.as_bytes())
+        // Client ID / User Name / Will properties are UTF-8 strings: no U+0000 on the wire
+        // ([MQTT-1.5.4-2]), nor the code points a receiver may refuse (§1.5.4). Will Topic and
+        // Will Response Topic follow Topic Name rules ([MQTT-3.1.3-11], §3.1.3.2.6); decode
+        // enforces the same.
+        if utils::utf8_disallowed(&self.client_id)
+            || self.username.as_deref().is_some_and(utils::utf8_disallowed)
+            || self.auth_method.as_deref().is_some_and(utils::utf8_disallowed)
             || self
-                .username
-                .as_ref()
-                .is_some_and(|username| utils::contains_nul(username.as_bytes()))
-            || self
-                .auth_method
-                .as_ref()
-                .is_some_and(|method| utils::contains_nul(method.as_bytes()))
-            || self.user_properties.iter().any(|property| {
-                utils::contains_nul(property.name.as_bytes()) || utils::contains_nul(property.value.as_bytes())
-            })
+                .user_properties
+                .iter()
+                .any(|property| utils::utf8_disallowed(&property.name) || utils::utf8_disallowed(&property.value))
         {
             return Err(EncodeError::MalformedPacket);
         }
         if let Some(will) = self.will_message.as_ref() {
-            if will.topic.is_empty() || utils::topic_name_bytes_forbidden(will.topic.as_bytes()) {
+            if will.topic.is_empty()
+                || utils::topic_name_bytes_forbidden(will.topic.as_bytes())
+                || utils::utf8_disallowed(&will.topic)
+            {
                 return Err(EncodeError::MalformedPacket);
             }
             if let Some(response_topic) = will.response_topic.as_ref()
-                && (response_topic.is_empty() || utils::topic_name_bytes_forbidden(response_topic.as_bytes()))
+                && (response_topic.is_empty()
+                    || utils::topic_name_bytes_forbidden(response_topic.as_bytes())
+                    || utils::utf8_disallowed(response_topic))
             {
                 return Err(EncodeError::MalformedPacket);
             }
             if let Some(content_type) = will.content_type.as_ref()
-                && utils::contains_nul(content_type.as_bytes())
+                && utils::utf8_disallowed(content_type)
             {
                 return Err(EncodeError::MalformedPacket);
             }
-            if will.user_properties.iter().any(|property| {
-                utils::contains_nul(property.name.as_bytes()) || utils::contains_nul(property.value.as_bytes())
-            }) {
+            if will
+                .user_properties
+                .iter()
+                .any(|property| utils::utf8_disallowed(&property.name) || utils::utf8_disallowed(&property.value))
+            {
                 return Err(EncodeError::MalformedPacket);
             }
         }

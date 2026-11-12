@@ -47,6 +47,22 @@ fn map_broker_disconnect_classifies_error_reason_codes() {
     );
 }
 
+/// Broker text reaches error messages with its control characters escaped: a Reason String
+/// cannot forge log lines or drive a terminal (§5.4.9).
+#[test]
+fn broker_text_in_errors_is_escaped() {
+    use crate::codec::{Disconnect, DisconnectReasonCode};
+
+    let disconnect = Disconnect {
+        reason_code: DisconnectReasonCode::ServerShuttingDown,
+        reason_string: Some("bye\nlevel=ERROR forged \u{1b}[2J".into()),
+        ..Disconnect::default()
+    };
+    let shown = map_broker_disconnect_outcome(&disconnect).to_string();
+    assert!(!shown.contains('\n') && !shown.contains('\u{1b}'), "{shown:?}");
+    assert!(shown.contains("bye\\nlevel=ERROR"), "{shown:?}");
+}
+
 /// Every DISCONNECT Reason Code maps to the outcome of its kind; the authentication failures
 /// (0x87, 0x8C) as in a CONNACK.
 #[test]

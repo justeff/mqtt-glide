@@ -25,10 +25,7 @@ pub struct PublishRejection {
 impl fmt::Display for PublishRejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}", self.reason)?;
-        if let Some(reason_string) = &self.reason_string {
-            write!(f, " ({reason_string})")?;
-        }
-        Ok(())
+        f.write_str(&crate::connection::broker_detail(self.reason_string.as_deref(), None))
     }
 }
 
@@ -277,5 +274,15 @@ mod tests {
             user_properties: Vec::new(),
         };
         assert_eq!(rejection.to_string(), "QuotaExceeded (too many messages)");
+    }
+
+    #[test]
+    fn publish_rejection_display_escapes_the_reason_string() {
+        let rejection = PublishRejection {
+            reason: PublishAckReason::QuotaExceeded,
+            reason_string: Some("a\nb\u{1b}[2J".into()),
+            user_properties: Vec::new(),
+        };
+        assert_eq!(rejection.to_string(), "QuotaExceeded (a\\nb\\u{1b}[2J)");
     }
 }

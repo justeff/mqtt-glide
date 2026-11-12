@@ -30,17 +30,22 @@ pub enum ClientIdError {
     /// MQTT UTF-8 strings MUST NOT encode U+0000 ([MQTT-1.5.4-2]).
     #[error("client ID must not contain U+0000")]
     ContainsNul,
+    /// A control character (U+0001 to U+001F, U+007F to U+009F) or a non-character, which a
+    /// sender should not use (§1.5.4): a broker may refuse the CONNECT over it.
+    #[error("client ID must not contain control characters or non-characters")]
+    DisallowedCharacter,
 }
 
 impl ClientId {
     /// Builds a client ID from a caller-chosen string (stable across process restarts).
     ///
     /// Validates MQTT UTF-8 string rules for CONNECT Client Identifier: non-empty,
-    /// at most 65535 UTF-8 bytes, no U+0000.
+    /// at most 65535 UTF-8 bytes, no U+0000, control characters or non-characters.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientIdError`] when `id` is empty, too long, or contains U+0000.
+    /// Returns [`ClientIdError`] when `id` is empty, too long, or contains U+0000, a control
+    /// character or a non-character.
     ///
     /// # Examples
     ///
@@ -62,6 +67,9 @@ impl ClientId {
         if id.as_bytes().contains(&0) {
             return Err(ClientIdError::ContainsNul);
         }
+        if crate::codec::utf8_disallowed(id) {
+            return Err(ClientIdError::DisallowedCharacter);
+        }
         Ok(Self(id.to_owned()))
     }
 
@@ -71,7 +79,8 @@ impl ClientId {
     ///
     /// # Panics
     ///
-    /// Panics if `prefix` contains U+0000 or the composed ID exceeds 65535 UTF-8 bytes
+    /// Panics if `prefix` contains U+0000, a control character or a non-character, or the
+    /// composed ID exceeds 65535 UTF-8 bytes
     /// (programmer error: prefixes are expected to be short static labels).
     pub fn from_prefix(prefix: &str) -> Self {
         let id = format!("{prefix}-{}", Uuid::new_v4().simple());

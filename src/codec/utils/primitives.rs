@@ -123,8 +123,30 @@ const SIMD_SCAN_MIN_LEN: usize = 32;
 /// short strings dominating property/identifier fields, without the code-size cost
 /// a `memchr`-crate dual path adds at every call site (measured slower here).
 #[inline]
-pub(crate) fn contains_nul(bytes: &[u8]) -> bool {
+fn contains_nul(bytes: &[u8]) -> bool {
     bytes.contains(&0)
+}
+
+/// Whether `text` holds a code point a sender must not ([MQTT-1.5.4-2]: U+0000) or should not
+/// (§1.5.4: U+0001 to U+001F, U+007F to U+009F, non-characters) send. A receiver may treat
+/// the packet as malformed, and Mosquitto and HiveMQ close the connection over them.
+#[inline]
+pub(crate) fn utf8_disallowed(text: &str) -> bool {
+    // One branch-free pass that flags anything outside printable ASCII; only such text gets a
+    // closer look.
+    let suspect = text
+        .as_bytes()
+        .iter()
+        .fold(false, |suspect, &byte| suspect | (byte.wrapping_sub(0x20) >= 0x5F));
+    suspect && has_disallowed_char(text)
+}
+
+#[inline(never)]
+fn has_disallowed_char(text: &str) -> bool {
+    text.chars().any(|c| {
+        let code = u32::from(c);
+        c.is_control() || (0xFDD0..=0xFDEF).contains(&code) || code & 0xFFFE == 0xFFFE
+    })
 }
 
 /// MQTT UTF-8 strings must be well-formed UTF-8 and MUST NOT encode U+0000. [MQTT-1.5.4-1], [MQTT-1.5.4-2]
@@ -360,6 +382,43 @@ impl Encode for &[u8] {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    /// §1.5.4: control characters and non-characters are refused on the way out, U+FEFF and
+    /// everything else is not.
+    #[rstest::rstest]
+    #[case('\u{0}', true)]
+    #[case('\u{1F}', true)]
+    #[case(' ', false)]
+    #[case('~', false)]
+    #[case('\u{7F}', true)]
+    #[case('\u{9F}', true)]
+    #[case('\u{A0}', false)]
+    #[case('\u{FDCF}', false)]
+    #[case('\u{FDD0}', true)]
+    #[case('\u{FDEF}', true)]
+    #[case('\u{FDF0}', false)]
+    #[case('\u{FEFF}', false)]
+    #[case('\u{FFFD}', false)]
+    #[case('\u{FFFE}', true)]
+    #[case('\u{1FFFE}', true)]
+    #[case('\u{10FFFF}', true)]
+    #[case('ü', false)]
+    fn disallowed_code_points(#[case] c: char, #[case] disallowed: bool) {
+        assert_eq!(utf8_disallowed(&format!("a/{c}/b")), disallowed, "{:#x}", u32::from(c));
+    }
+
+    /// The fast path agrees with the plain definition for every scalar value.
+    #[test]
+    fn disallowed_code_points_match_the_definition_everywhere() {
+        for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
+            let code = u32::from(c);
+            let expected = code <= 0x1F
+                || (0x7F..=0x9F).contains(&code)
+                || (0xFDD0..=0xFDEF).contains(&code)
+                || code & 0xFFFE == 0xFFFE;
+            assert_eq!(utf8_disallowed(c.encode_utf8(&mut [0; 4])), expected, "{code:#x}");
+        }
+    }
 
     #[test]
     fn decode_non_empty_topic_rejects_zero_length() {
