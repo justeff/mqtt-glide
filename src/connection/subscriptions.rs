@@ -294,6 +294,9 @@ pub(crate) fn apply_unsubscribe_ack_to_registry(
     registry.remove(to_remove);
 }
 
+/// Reason String of a subscription refused without asking the broker.
+pub(crate) const NOT_OFFERED: &str = "not offered by the broker on this connection (CONNACK)";
+
 /// The kinds of Topic Filter the broker accepts on this connection (CONNACK Wildcard and Shared
 /// Subscription Available, both `true` when absent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,7 +314,29 @@ impl Default for FilterSupport {
     }
 }
 
+/// Filters a broker refuses by its CONNACK: position in the request, filter, reason.
+pub(crate) type Unsupported = Vec<(usize, ByteString, SubscribeAckReason)>;
+
 impl FilterSupport {
+    /// Splits `filters` into those this broker accepts and those it would refuse.
+    pub(crate) fn split(
+        self,
+        filters: Vec<(ByteString, SubscriptionOptions)>,
+    ) -> (Vec<(ByteString, SubscriptionOptions)>, Unsupported) {
+        if self == Self::default() {
+            return (filters, Vec::new());
+        }
+        let mut kept = Vec::with_capacity(filters.len());
+        let mut refused = Vec::new();
+        for (index, (filter, options)) in filters.into_iter().enumerate() {
+            match self.refusal(&filter) {
+                None => kept.push((filter, options)),
+                Some(reason) => refused.push((index, filter, reason)),
+            }
+        }
+        (kept, refused)
+    }
+
     /// The SUBACK reason the broker would refuse `filter` with, if it would: it treats such a
     /// SUBSCRIBE as a Protocol Error and may close the connection over it (DISCONNECT 0xA2,
     /// 0x9E).
@@ -347,20 +372,15 @@ pub(crate) fn without_unsupported(
     let groups = groups
         .into_iter()
         .filter_map(|(id, filters)| {
-            let mut kept = Vec::with_capacity(filters.len());
-            for (filter, options) in filters {
-                match support.refusal(&filter) {
-                    None => kept.push((filter, options)),
-                    Some(reason) => refused.push((filter, reason)),
-                }
-            }
+            let (kept, unsupported) = support.split(filters);
+            refused.extend(unsupported.into_iter().map(|(_, filter, reason)| (filter, reason)));
             (!kept.is_empty()).then_some((id, kept))
         })
         .collect();
     if refuse
         && !refused.is_empty()
         && let Ok(mut registry) = registry.write()
-        && registry.refuse_locally(&refused, "not offered by the broker on this connection (CONNACK)")
+        && registry.refuse_locally(&refused, NOT_OFFERED)
     {
         tracing::warn!(
             filters = ?refused.iter().map(|(filter, _)| filter).collect::<Vec<_>>(),

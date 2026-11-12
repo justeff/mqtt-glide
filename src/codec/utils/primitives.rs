@@ -40,6 +40,18 @@ impl<T: Decode> Property for Option<T> {
     }
 }
 
+/// Reads a Response Topic property: a Topic Name, so not empty and without wildcards
+/// ([MQTT-3.3.2-14], [MQTT-4.7.3-1]); an invalid one makes the packet malformed, as an invalid
+/// Topic Name does.
+pub(in crate::codec) fn read_response_topic(slot: &mut Option<ByteString>, src: &mut Bytes) -> Result<(), DecodeError> {
+    ensure!(
+        slot.is_none(),
+        DecodeError::ProtocolViolation("property included more than once")
+    );
+    *slot = Some(decode_topic_name(src)?);
+    Ok(())
+}
+
 /// Reads a property whose value 0 is a Protocol Error, not a malformed packet as for the
 /// `NonZero*` decoders (Receive Maximum, Maximum Packet Size: §3.1.2.11.3, §3.1.2.11.4).
 pub(in crate::codec) fn read_nonzero_value<T: Decode, N>(

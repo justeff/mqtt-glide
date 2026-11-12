@@ -8,11 +8,12 @@ use tokio_util::codec::FramedWrite;
 
 use crate::ack::PublishResponse;
 use crate::codec::{
-    EncodeError, Packet, PublishDelivery, PublishMessage, QoS, Subscribe, SubscribeAckReason, SubscriptionOptions,
-    Unsubscribe, V5Codec, topic_filter_bytes_invalid,
+    EncodeError, Packet, PublishDelivery, PublishMessage, QoS, Subscribe, SubscriptionOptions, Unsubscribe, V5Codec,
+    topic_filter_bytes_invalid,
 };
 use crate::connection::io_batch::MAX_IO_BATCH;
 use crate::connection::packet_id::InflightPots;
+use crate::connection::subscriptions::FilterSupport;
 use crate::connection::{
     ClientCommand, CommandReceiver, PublishReply, SubscribeReply, UnsubscribeReply,
     validate_publish_against_broker_limits,
@@ -43,7 +44,7 @@ where
     /// CONNACK Subscription Identifiers Available.
     pub(super) subscription_identifiers_available: bool,
     /// CONNACK Wildcard and Shared Subscription Available.
-    pub(super) filter_support: crate::connection::subscriptions::FilterSupport,
+    pub(super) filter_support: FilterSupport,
 }
 
 /// Result of [`dispatch_client_command`].
@@ -154,14 +155,12 @@ where
             if !reply.is_closed() {
                 ctx.waiters.subscribe.insert(
                     packet_id,
-                    PendingSubscribe {
-                        reply: Some(reply),
-                        // One filter: the tests answer with a single reason code.
-                        filters: vec![(ByteString::from_static("test/waiter"), SubscriptionOptions::default())],
-                        id: None,
-                        refused_locally: Vec::new(),
-                        watched_since: None,
-                    },
+                    // One filter: the tests answer with a single reason code.
+                    PendingSubscribe::new(
+                        Some(reply),
+                        vec![(ByteString::from_static("test/waiter"), SubscriptionOptions::default())],
+                        None,
+                    ),
                 );
             }
             Ok(CommandDispatch::Continue)
@@ -172,11 +171,7 @@ where
             if !reply.is_closed() {
                 ctx.waiters.unsubscribe.insert(
                     packet_id,
-                    PendingUnsubscribe {
-                        reply,
-                        filters: vec![ByteString::from_static("test/waiter")],
-                        watched_since: None,
-                    },
+                    PendingUnsubscribe::new(reply, vec![ByteString::from_static("test/waiter")]),
                 );
             }
             Ok(CommandDispatch::Continue)
@@ -192,12 +187,8 @@ where
                 ctx.framed,
                 ctx.inflight,
                 ctx.waiters,
-                SubscribeRequest {
-                    filters,
-                    id,
-                    reply,
-                    filter_support: ctx.filter_support,
-                },
+                SubscribeRequest { filters, id, reply },
+                ctx.filter_support,
                 ctx.flush_abort,
             )
             .await?;
@@ -529,31 +520,6 @@ pub(super) struct SubscribeRequest {
     pub(super) filters: Vec<(ByteString, SubscriptionOptions)>,
     pub(super) id: Option<std::num::NonZeroU32>,
     pub(super) reply: SubscribeReply,
-    /// CONNACK Wildcard and Shared Subscription Available.
-    pub(super) filter_support: crate::connection::subscriptions::FilterSupport,
-}
-
-/// A subscribe request's filters with their options.
-type Filters = Vec<(ByteString, SubscriptionOptions)>;
-
-/// Splits off the filters `support` says the broker does not accept, with the reason code it
-/// would give and their position in `filters`.
-fn without_unoffered(
-    filters: Filters,
-    support: crate::connection::subscriptions::FilterSupport,
-) -> (Filters, Vec<(usize, SubscribeAckReason)>) {
-    if support == Default::default() {
-        return (filters, Vec::new());
-    }
-    let mut kept = Vec::with_capacity(filters.len());
-    let mut refused = Vec::new();
-    for (index, (filter, options)) in filters.into_iter().enumerate() {
-        match support.refusal(&filter) {
-            Some(reason) => refused.push((index, reason)),
-            None => kept.push((filter, options)),
-        }
-    }
-    (kept, refused)
 }
 
 pub(super) async fn handle_subscribe<W>(
@@ -561,17 +527,13 @@ pub(super) async fn handle_subscribe<W>(
     inflight: &mut InflightPots,
     waiters: &mut SubUnsubWaiters,
     request: SubscribeRequest,
+    support: FilterSupport,
     flush_abort: FlushAbort<'_>,
 ) -> Result<(), WriteOutcome>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let SubscribeRequest {
-        filters,
-        id,
-        reply,
-        filter_support,
-    } = request;
+    let SubscribeRequest { filters, id, reply } = request;
     if reply.is_closed() {
         return Ok(());
     }
@@ -579,15 +541,19 @@ where
         let _ = reply.send(Err(error));
         return Ok(());
     }
-    // A filter the broker said it does not offer would end the connection (DISCONNECT 0xA2,
-    // 0x9E): answer it here with the reason code the broker would give, as the restore does.
-    let (filters, refused_locally) = without_unoffered(filters, filter_support);
+    // A broker treats a filter its CONNACK ruled out as a Protocol Error and closes the
+    // connection (§3.2.2.3.11, §3.2.2.3.13): answer for it here, send the others.
+    let (filters, unsupported) = support.split(filters);
+    let local: Vec<_> = unsupported
+        .into_iter()
+        .map(|(index, _, reason)| (index, reason))
+        .collect();
     if filters.is_empty() {
         // No SUBACK, so no broker Reason String or User Properties either.
         let _ = reply.send(Ok(crate::ack::SubscribeResponse {
-            reasons: refused_locally.into_iter().map(|(_, reason)| reason).collect(),
+            reasons: local.into_iter().map(|(_, reason)| reason).collect(),
             reason_string: None,
-            user_properties: Default::default(),
+            user_properties: Vec::new(),
         }));
         return Ok(());
     }
@@ -603,11 +569,8 @@ where
     waiters.subscribe.insert(
         packet_id,
         PendingSubscribe {
-            reply: Some(reply),
-            filters: filters.clone(),
-            id,
-            refused_locally,
-            watched_since: None,
+            local,
+            ..PendingSubscribe::new(Some(reply), filters.clone(), id)
         },
     );
 
@@ -743,14 +706,9 @@ where
         }
     };
 
-    waiters.unsubscribe.insert(
-        packet_id,
-        PendingUnsubscribe {
-            reply,
-            filters: filters.clone(),
-            watched_since: None,
-        },
-    );
+    waiters
+        .unsubscribe
+        .insert(packet_id, PendingUnsubscribe::new(reply, filters.clone()));
 
     let packet = Packet::Unsubscribe(Unsubscribe {
         packet_id,

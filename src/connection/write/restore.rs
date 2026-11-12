@@ -109,16 +109,9 @@ impl RestoreRetry {
             // As on reconnect: the subscription matters more than the routing hint.
             let id = id.filter(|_| subscription_identifiers_available);
             tracing::debug!(filters = filters.len(), "retrying refused subscriptions");
-            waiters.subscribe.insert(
-                packet_id,
-                PendingSubscribe {
-                    reply: None,
-                    filters: filters.clone(),
-                    id,
-                    refused_locally: Vec::new(),
-                    watched_since: None,
-                },
-            );
+            waiters
+                .subscribe
+                .insert(packet_id, PendingSubscribe::new(None, filters.clone(), id));
             let packet = Packet::Subscribe(Subscribe {
                 packet_id,
                 id,

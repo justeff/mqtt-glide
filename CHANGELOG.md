@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `shutdown()`: a PUBACK, SUBACK or UNSUBACK that arrives while it drains completes its request instead of failing as `ConnectionLost`, and a SUBSCRIBE or UNSUBSCRIBE already sent waits for its acknowledgement before the DISCONNECT
 - `Requester::close` reports an unsubscribe the broker refused (`AppError::UnsubscribeRefused`) instead of `Ok(())`; the subscription remains and its messages reach the inbound sink
 - `connect` refuses a host given to `HttpProxy::new` that is no host name or address, such as `proxy:3128` (`InvalidRequest`), instead of failing the name lookup on every attempt
+- An inbound PUBLISH (or a Will) whose Response Topic is empty or has a wildcard is a malformed packet (DISCONNECT 0x81) instead of reaching the application ([MQTT-3.3.2-14])
+- A successful CONNACK with Authentication Data to a client that sent no Authentication Method is a protocol error (DISCONNECT 0x82), like one naming a method ([MQTT-4.12.0-6])
+- `connect` refuses a Will whose User Properties make it longer than a CONNECT can carry (`InvalidRequest`) instead of failing every attempt with a protocol error; a CONNECT that cannot be encoded stops the driver instead of being retried
 
 ## [0.5.3] - 2026-11-30
 

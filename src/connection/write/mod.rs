@@ -292,11 +292,11 @@ pub(super) struct PendingSubscribe {
     pub(super) filters: Vec<(ByteString, SubscriptionOptions)>,
     /// Subscription Identifier the SUBSCRIBE carried (kept in the registry for resubscribe).
     pub(super) id: Option<std::num::NonZeroU32>,
-    /// Filters of the caller's list answered without the broker: (position, reason); merged
-    /// into the SUBACK's reason codes for the reply.
-    pub(super) refused_locally: Vec<(usize, crate::codec::SubscribeAckReason)>,
     /// The ack watchdog's look that first saw it unanswered ([`ack_watch::AckWatch`]).
     pub(super) watched_since: Option<u32>,
+    /// Filters of the call not sent, as the broker rules them out (CONNACK), with their
+    /// positions in the call and the reason the response gives them.
+    pub(super) local: Vec<(usize, crate::codec::SubscribeAckReason)>,
 }
 
 pub(super) struct PendingUnsubscribe {
@@ -304,6 +304,32 @@ pub(super) struct PendingUnsubscribe {
     pub(super) filters: Vec<ByteString>,
     /// As [`PendingSubscribe::watched_since`].
     pub(super) watched_since: Option<u32>,
+}
+
+impl PendingSubscribe {
+    pub(super) fn new(
+        reply: Option<SubscribeReply>,
+        filters: Vec<(ByteString, SubscriptionOptions)>,
+        id: Option<std::num::NonZeroU32>,
+    ) -> Self {
+        Self {
+            reply,
+            filters,
+            id,
+            watched_since: None,
+            local: Vec::new(),
+        }
+    }
+}
+
+impl PendingUnsubscribe {
+    pub(super) fn new(reply: UnsubscribeReply, filters: Vec<ByteString>) -> Self {
+        Self {
+            reply,
+            filters,
+            watched_since: None,
+        }
+    }
 }
 
 impl SubUnsubWaiters {
@@ -694,8 +720,8 @@ where
     let read_stop = session.read_stop;
     let pending_acks = shared.pending_acks();
     let subscription_identifiers_available = session.subscription_identifiers_available;
-    let session_filter_support = session.filter_support;
-    let mut restore = restore::RestoreRetry::new(&subscription_registry, session.ack_timeout, session.filter_support);
+    let filter_support = session.filter_support;
+    let mut restore = restore::RestoreRetry::new(&subscription_registry, session.ack_timeout, filter_support);
     let mut awaiting_pingresp = false;
     let generation = session.generation;
     let publish_limits = BrokerPublishLimits {
@@ -1426,7 +1452,7 @@ where
                         publish_limits,
                         flush_abort,
                         subscription_identifiers_available,
-                        filter_support: session_filter_support,
+                        filter_support,
                     },
                     true, // primary recv path coalesces ready PUBLISHes
                 )

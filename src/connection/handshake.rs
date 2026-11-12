@@ -186,11 +186,26 @@ pub(crate) fn validate_will_message(will: &WillMessage) -> Result<(), AppError> 
             return Err(AppError::InvalidRequest(format!("{field} is longer than 65535 bytes")));
         }
     }
+    // Every field fits, but many User Properties can still make the CONNECT too long.
+    let len = will.encoded_len();
+    if len > MAX_WILL_LEN {
+        return Err(AppError::InvalidRequest(format!(
+            "will message is {len} bytes, more than a CONNECT can carry ({MAX_WILL_LEN})"
+        )));
+    }
     Ok(())
 }
 
 /// Longest UTF-8 string or binary data with a two-byte length prefix (§1.5.4, §1.5.6).
 const MAX_TWO_BYTE_LENGTH: usize = u16::MAX as usize;
+
+/// The longest CONNECT body without a Will: client identifier, user name, password,
+/// authentication method and data at 65 535 bytes each, and every other property set.
+const CONNECT_WITHOUT_WILL_MAX: usize = 327_718;
+
+/// The longest Will a CONNECT carries whatever the credentials, within the Remaining Length
+/// limit (§1.5.5).
+const MAX_WILL_LEN: usize = crate::codec::MAX_VARIABLE_LENGTH as usize - CONNECT_WITHOUT_WILL_MAX;
 
 /// Topic Name rules for Will Topic / Will Response Topic (mirrors outbound PUBLISH checks).
 pub(crate) fn topic_name_invalid_reason(topic: &str) -> Option<&'static str> {
@@ -510,6 +525,56 @@ mod tests {
     fn validate_will_message_accepts_the_longest_two_byte_lengths() {
         let will = WillMessage::new("t".repeat(65_535), vec![0u8; 65_535]).correlation_data(vec![0u8; 65_535]);
         validate_will_message(&will).expect("at the limit");
+    }
+
+    /// Every field fits, but the Will as a whole must leave room in a CONNECT for the longest
+    /// credentials (§1.5.5).
+    #[test]
+    fn validate_will_message_refuses_a_will_too_long_in_total() {
+        // One shared 65 000-byte value: no real memory for 268 MB of properties.
+        let value = ByteString::from("v".repeat(65_000));
+        let will_with = |count: usize| {
+            let mut will = WillMessage::new("t", "");
+            will.user_properties = vec![crate::codec::UserProperty::from(("k", value.clone())); count];
+            will
+        };
+        let fits = will_with(4_124);
+        assert!(fits.encoded_len() <= MAX_WILL_LEN);
+        validate_will_message(&fits).expect("fits");
+        let too_long = will_with(4_125);
+        assert!(too_long.encoded_len() > MAX_WILL_LEN);
+        assert!(matches!(
+            validate_will_message(&too_long),
+            Err(AppError::InvalidRequest(_))
+        ));
+    }
+
+    /// The reserve for everything but the Will is the longest CONNECT the client can send.
+    #[test]
+    fn the_reserve_for_a_will_is_the_longest_connect_without_one() {
+        use tokio_util::codec::Encoder;
+
+        let long = "x".repeat(65_535);
+        let options = ConnectOptions::new(BrokerUrl::parse("mqtt://127.0.0.1").expect("url"))
+            .clean_start(false)
+            .session_expiry(Some(Duration::from_secs(60)))
+            .receive_maximum(nonzero!(10u16))
+            .max_packet_size(nonzero!(1_000_000u32))
+            .topic_alias_maximum(5)
+            .request_response_information(true);
+        let credentials = ConnectCredentials {
+            username: long.clone(),
+            password: Password::from(long.clone()),
+        };
+        let mut connect = build_connect(&options, &long, &credentials);
+        connect.auth_method = Some(ByteString::from(long.as_str()));
+        connect.auth_data = Some(Bytes::from(long.clone().into_bytes()));
+        let mut wire = bytes::BytesMut::new();
+        crate::codec::V5Codec::with_max_packet_size(0)
+            .encode(crate::codec::Packet::Connect(Box::new(connect)), &mut wire)
+            .expect("encode");
+        // Fixed header: the type byte and a three-byte Remaining Length.
+        assert_eq!(wire.len() - 4, CONNECT_WITHOUT_WILL_MAX);
     }
 
     /// A Will QoS of 1 is accepted ([MQTT-3.1.2-12]); QoS 2 is refused above, like PUBLISH.

@@ -177,6 +177,12 @@ impl WillMessage {
         self
     }
 
+    /// Its share of a CONNECT body: properties with their length, topic and payload.
+    pub(crate) fn encoded_len(&self) -> usize {
+        let prop_len = self.properties_len();
+        var_int_len(prop_len) as usize + prop_len + self.topic.encoded_size() + self.payload.encoded_size()
+    }
+
     fn properties_len(&self) -> usize {
         encoded_property_size(&self.will_delay_interval)
             + encoded_property_size(&self.correlation_data)
@@ -391,7 +397,7 @@ fn decode_will_message(src: &mut Bytes, flags: ConnectFlags) -> Result<WillMessa
             pt::MSG_EXPIRY_INT => message_expiry_interval.read_value(prop_src)?,
             pt::CONTENT_TYPE => content_type.read_value(prop_src)?,
             pt::UTF8_PAYLOAD => payload_format_indicator.read_value(prop_src)?,
-            pt::RESP_TOPIC => response_topic.read_value(prop_src)?,
+            pt::RESP_TOPIC => utils::read_response_topic(&mut response_topic, prop_src)?,
             pt::USER => user_properties.push(UserProperty::decode(prop_src)?),
             _ => return Err(DecodeError::MalformedPacket("unknown property or reason code")),
         }
@@ -424,10 +430,7 @@ impl WireBodyEncode for Connect {
             + var_int_len(prop_len) as usize // properties len
             + prop_len // properties
             + self.client_id.encoded_size()
-            + self.will_message.as_ref().map_or(0, |will| { // will message content
-                let prop_len = will.properties_len();
-                var_int_len(prop_len) as usize + prop_len + will.topic.encoded_size() + will.payload.encoded_size()
-            })
+            + self.will_message.as_ref().map_or(0, WillMessage::encoded_len)
             + self.username.as_ref().map_or(0, |v| v.encoded_size())
             + self.password.as_ref().map_or(0, |v| v.encoded_size()))
     }

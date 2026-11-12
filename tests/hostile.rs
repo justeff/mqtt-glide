@@ -128,6 +128,9 @@ mod prop {
     pub fn varint(id: u8, v: usize) -> Vec<u8> {
         [&[id][..], &super::varint(v)].concat()
     }
+    pub fn utf8(id: u8, v: &str) -> Vec<u8> {
+        [&[id][..], &super::utf8(v)].concat()
+    }
 }
 
 /// Property length followed by the properties.
@@ -510,6 +513,9 @@ async fn run_attack(attack: Vec<u8>, sentinel: bool) -> (Seen, Result<(), Connec
 #[case::publish_qos3(pkt(0x36, &[&utf8("a/b")[..], &[0, 1, 0]].concat()), 0x81)]
 #[case::publish_wildcard_topic(publish("a/+/b", 0, 0, &[], b"x"), 0x81)]
 #[case::publish_topic_invalid_utf8(pkt(0x30, &[0, 2, 0xC3, 0x28, 0]), 0x81)]
+// [MQTT-3.3.2-14], [MQTT-4.7.3-1]: the Response Topic is a Topic Name.
+#[case::publish_wildcard_response_topic(publish("a", 0, 0, &[prop::utf8(0x08, "r/#")], b"x"), 0x81)]
+#[case::publish_empty_response_topic(publish("a", 0, 0, &[prop::utf8(0x08, "")], b"x"), 0x81)]
 #[case::publish_qos2_unsupported(publish("a/b", 2, 7, &[], b"x"), 0x82)]
 #[case::publish_empty_topic_without_alias(publish("", 0, 0, &[], b"x"), 0x82)]
 #[case::publish_duplicate_property(publish("a", 0, 0, &[prop::u32(0x02, 1), prop::u32(0x02, 2)], b"x"), 0x82)]

@@ -139,7 +139,7 @@ fn parse_publish_properties(src: &mut Bytes) -> Result<Option<PublishWirePropert
             pt::UTF8_PAYLOAD => payload_format_indicator.read_value(prop_src)?,
             pt::MSG_EXPIRY_INT => message_expiry_interval.read_value(prop_src)?,
             pt::CONTENT_TYPE => content_type.read_value(prop_src)?,
-            pt::RESP_TOPIC => response_topic.read_value(prop_src)?,
+            pt::RESP_TOPIC => utils::read_response_topic(&mut response_topic, prop_src)?,
             pt::CORR_DATA => correlation_data.read_value(prop_src)?,
             pt::SUB_ID => {
                 // One per matching subscription that carried an identifier (§3.3.2.3.8).
@@ -213,6 +213,37 @@ mod tests {
         assert_eq!(publish.meta.qos, QoS::AtMostOnce);
         assert!(!publish.meta.dup);
         assert_eq!(publish.message.payload.as_ref(), b"data");
+    }
+
+    /// The Response Topic is a Topic Name ([MQTT-3.3.2-13], [MQTT-3.3.2-14], [MQTT-4.7.3-1]):
+    /// empty or with a wildcard the packet is malformed (0x81); twice is a protocol error.
+    #[rstest::rstest]
+    #[case(&["r/#"], Some(DisconnectReasonCode::MalformedPacket))]
+    #[case(&["+"], Some(DisconnectReasonCode::MalformedPacket))]
+    #[case(&[""], Some(DisconnectReasonCode::MalformedPacket))]
+    #[case(&["r\0s"], Some(DisconnectReasonCode::MalformedPacket))]
+    #[case(&["r/s", "r/t"], Some(DisconnectReasonCode::ProtocolError))]
+    #[case(&["r/s"], None)]
+    fn publish_decode_checks_the_response_topic(
+        #[case] topics: &[&str],
+        #[case] refused: Option<DisconnectReasonCode>,
+    ) {
+        let mut props = BytesMut::new();
+        for topic in topics {
+            props.put_u8(0x08);
+            props.put_u16(topic.len() as u16);
+            props.put_slice(topic.as_bytes());
+        }
+        let mut body = BytesMut::new();
+        ByteString::from_static("topic").encode(&mut body).unwrap();
+        body.put_u8(props.len() as u8);
+        body.put(props);
+        body.put_slice(b"x");
+        match (PublishPacket::decode(body.freeze(), QOS0_FLAGS), refused) {
+            (Ok(publish), None) => assert_eq!(publish.message.properties.response_topic.as_deref(), Some("r/s")),
+            (Err(error), Some(reason)) => assert_eq!(error.to_reason_code(), reason),
+            (result, _) => panic!("{result:?}"),
+        }
     }
 
     /// §3.3.2.3.4: Topic Alias 0 is not permitted; the receiver answers with DISCONNECT 0x94.

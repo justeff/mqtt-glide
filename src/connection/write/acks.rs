@@ -112,7 +112,7 @@ pub(super) fn complete_subscribe_ack(
     if let Ok(mut registry) = subscription_registry.write() {
         apply_subscribe_ack_to_registry(&mut registry, &pending.filters, pending.id, &ack.status);
     }
-    let reasons = merge_local_refusals(ack.status, pending.refused_locally);
+    let reasons = merge_local_refusals(ack.status, pending.local);
     let _ = reply.send(Ok(crate::ack::SubscribeResponse {
         reasons,
         reason_string: ack.reason_string,

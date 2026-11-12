@@ -257,9 +257,11 @@ where
                 refuse_after_connect(progress, framed_write, DisconnectReasonCode::UnspecifiedError, outcome).await,
             );
         }
-    } else if ack.auth_method.is_some() {
-        // [MQTT-4.12.0-6] Without a method in CONNECT the broker must not name one.
-        let outcome = protocol_violation("CONNACK Authentication Method without one in CONNECT ([MQTT-4.12.0-6])");
+    } else if ack.auth_method.is_some() || ack.auth_data.is_some() {
+        // [MQTT-4.12.0-6] Without a method in CONNECT the broker must not name one, and data
+        // means something only for a method.
+        let outcome =
+            protocol_violation("CONNACK Authentication Method or Data without a method in CONNECT ([MQTT-4.12.0-6])");
         return Err(refuse_after_connect(progress, framed_write, DisconnectReasonCode::ProtocolError, outcome).await);
     }
     apply_session_limits_to_codecs(framed_write, &session);
@@ -370,7 +372,10 @@ fn map_connect_send_error(error: crate::codec::EncodeError) -> ConnectionOutcome
         crate::codec::EncodeError::Io(message) => {
             ConnectionOutcome::Transport(TransportError::Connection(message.to_string()))
         }
-        other => ConnectionOutcome::Protocol(ProtocolError::Violation(other.to_string())),
+        // The options themselves cannot go out: retrying would fail the same way every time.
+        other => ConnectionOutcome::Application(crate::error::AppError::InvalidRequest(format!(
+            "CONNECT cannot be encoded: {other}"
+        ))),
     }
 }
 
@@ -682,6 +687,24 @@ mod tests {
     use crate::codec::V5Codec;
     use crate::util::BrokerUrl;
     use tokio_util::codec::{FramedRead, FramedWrite};
+
+    /// A CONNECT the options make unencodable stops the driver; a failed write is retried.
+    #[test]
+    fn a_connect_that_cannot_be_encoded_is_an_application_error() {
+        use crate::codec::EncodeError;
+        use crate::error::AppError;
+
+        for error in [EncodeError::InvalidLength, EncodeError::MalformedPacket] {
+            assert!(matches!(
+                map_connect_send_error(error),
+                ConnectionOutcome::Application(AppError::InvalidRequest(_))
+            ));
+        }
+        assert!(matches!(
+            map_connect_send_error(EncodeError::Io("reset".into())),
+            ConnectionOutcome::Transport(TransportError::Connection(_))
+        ));
+    }
 
     /// A broker AUTH leaves the method out only as a Success without any properties.
     #[test]

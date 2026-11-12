@@ -328,35 +328,22 @@ async fn shutdown_fail_all_waiters_releases_subscribe_unsubscribe_and_publish() 
     let (subscribe_tx, subscribe_rx) = oneshot::channel();
     waiters.subscribe.insert(
         subscribe_id,
-        PendingSubscribe {
-            reply: Some(subscribe_tx),
-            filters: vec![(filter(), SubscriptionOptions::default())],
-            id: None,
-            refused_locally: Vec::new(),
-            watched_since: None,
-        },
+        PendingSubscribe::new(
+            Some(subscribe_tx),
+            vec![(filter(), SubscriptionOptions::default())],
+            None,
+        ),
     );
     let retry_id = inflight.alloc_subscribe().expect("alloc restore retry");
     waiters.subscribe.insert(
         retry_id,
-        PendingSubscribe {
-            reply: None,
-            filters: vec![(filter(), SubscriptionOptions::default())],
-            id: None,
-            refused_locally: Vec::new(),
-            watched_since: None,
-        },
+        PendingSubscribe::new(None, vec![(filter(), SubscriptionOptions::default())], None),
     );
     let unsubscribe_id = inflight.alloc_subscribe().expect("alloc unsubscribe");
     let (unsubscribe_tx, unsubscribe_rx) = oneshot::channel();
-    waiters.unsubscribe.insert(
-        unsubscribe_id,
-        PendingUnsubscribe {
-            reply: unsubscribe_tx,
-            filters: vec![filter()],
-            watched_since: None,
-        },
-    );
+    waiters
+        .unsubscribe
+        .insert(unsubscribe_id, PendingUnsubscribe::new(unsubscribe_tx, vec![filter()]));
     let publish_id = inflight.alloc_publish().expect("alloc publish");
     let (publish_tx, publish_ticket) = publish_reply(true);
     let publish_rx = publish_ticket.rx;
@@ -1950,13 +1937,11 @@ impl GracefulParts {
         let (reply, reply_rx) = oneshot::channel();
         self.waiters.subscribe.insert(
             packet_id,
-            PendingSubscribe {
-                reply: Some(reply),
-                filters: vec![(ByteString::from_static("t/1"), SubscriptionOptions::default())],
-                id: None,
-                refused_locally: Vec::new(),
-                watched_since: None,
-            },
+            PendingSubscribe::new(
+                Some(reply),
+                vec![(ByteString::from_static("t/1"), SubscriptionOptions::default())],
+                None,
+            ),
         );
         (packet_id, caller.then_some(reply_rx))
     }

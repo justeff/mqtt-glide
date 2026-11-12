@@ -170,7 +170,8 @@ async fn only_auth_goes_out_before_the_connack() {
 /// A broker AUTH that does not fit is answered with DISCONNECT 0x82: another method than the
 /// CONNECT's, or a CONNACK naming another method or none ([MQTT-4.12.0-5]); without a method in
 /// the CONNECT, an AUTH before or after the CONNACK or a CONNACK naming a method
-/// ([MQTT-4.12.0-6]); with one, an AUTH after the CONNACK that answers no AUTH of the client.
+/// ([MQTT-4.12.0-6]) or Authentication Data; with one, an AUTH after the CONNACK that answers
+/// no AUTH of the client.
 #[tokio::test]
 async fn broker_breaking_the_connect_exchange_gets_a_protocol_error() {
     enum Break {
@@ -179,6 +180,7 @@ async fn broker_breaking_the_connect_exchange_gets_a_protocol_error() {
         ConnackWithoutMethod,
         AuthWithoutMethodInConnect,
         ConnackMethodWithoutMethodInConnect,
+        ConnackDataWithoutMethodInConnect,
         AuthAfterConnackWithoutMethodInConnect,
         UnsolicitedAuthAfterConnack,
     }
@@ -188,6 +190,7 @@ async fn broker_breaking_the_connect_exchange_gets_a_protocol_error() {
         Break::ConnackWithoutMethod,
         Break::AuthWithoutMethodInConnect,
         Break::ConnackMethodWithoutMethodInConnect,
+        Break::ConnackDataWithoutMethodInConnect,
         Break::AuthAfterConnackWithoutMethodInConnect,
         Break::UnsolicitedAuthAfterConnack,
     ] {
@@ -195,6 +198,7 @@ async fn broker_breaking_the_connect_exchange_gets_a_protocol_error() {
             broken,
             Break::AuthWithoutMethodInConnect
                 | Break::ConnackMethodWithoutMethodInConnect
+                | Break::ConnackDataWithoutMethodInConnect
                 | Break::AuthAfterConnackWithoutMethodInConnect
         ))
         .then(Scripted::default);
@@ -210,6 +214,10 @@ async fn broker_breaking_the_connect_exchange_gets_a_protocol_error() {
                     Break::ConnackMethod => vec![connack_with_method("other")],
                     Break::ConnackWithoutMethod => vec![Packet::ConnectAck(Box::default())],
                     Break::ConnackMethodWithoutMethodInConnect => vec![connack_with_method(METHOD)],
+                    Break::ConnackDataWithoutMethodInConnect => vec![Packet::ConnectAck(Box::new(ConnectAck {
+                        auth_data: Some(Bytes::from_static(b"data")),
+                        ..ConnectAck::default()
+                    }))],
                     Break::AuthAfterConnackWithoutMethodInConnect => vec![
                         Packet::ConnectAck(Box::default()),
                         auth(AuthReasonCode::ContinueAuth, METHOD, b"nonce"),
