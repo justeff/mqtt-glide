@@ -318,6 +318,15 @@ impl SubUnsubWaiters {
         self.subscribe.is_empty() && self.unsubscribe.is_empty()
     }
 
+    /// Whether a request still has a caller waiting for its acknowledgement (the driver's own
+    /// restore retries and requests whose caller gave up have none).
+    pub(super) fn have_callers(&self) -> bool {
+        self.subscribe
+            .values()
+            .any(|pending| pending.reply.as_ref().is_some_and(|reply| !reply.is_closed()))
+            || self.unsubscribe.values().any(|pending| !pending.reply.is_closed())
+    }
+
     /// Every request with the ack watchdog's mark, for [`ack_watch::AckWatch::look`].
     fn watched(&mut self) -> impl Iterator<Item = (&mut Option<u32>, crate::error::Awaited)> {
         let subscribes = self
@@ -640,6 +649,9 @@ pub(crate) struct WriteSession {
     pub ack_timeout: Duration,
     /// [`crate::ConnectOptions::ack_stall_timeout`], at least `ack_timeout`; `None`: off.
     pub ack_stall_timeout: Option<Duration>,
+    /// With a Will configured: set when the last client handle was dropped, so the DISCONNECT
+    /// asks the broker to publish the Will (0x04).
+    pub will_on_drop: Option<Arc<AtomicBool>>,
 }
 
 /// Runs the write task until cancelled, shut down, or signalled to exit.
@@ -698,6 +710,7 @@ where
     // `blocked_progress` when the PINGRESP watchdog last looked.
     let mut ping_seen_progress = 0;
     let mut ack_watch = ack_watch::AckWatch::new(session.ack_stall_timeout);
+    let will_on_drop = session.will_on_drop;
     let flush_abort = FlushAbort::Hot {
         cancel: &cancel,
         shutdown_notify: &shutdown_notify,
@@ -739,6 +752,7 @@ where
                 generation,
                 read_stop: &read_stop,
                 pending_acks,
+                will_on_drop: will_on_drop.as_deref(),
             },
             read_done,
             outcome,
@@ -781,6 +795,7 @@ where
                         generation,
                         read_stop: &read_stop,
                         pending_acks,
+                        will_on_drop: will_on_drop.as_deref(),
                     },
                     read_done,
                     outcome,
@@ -831,6 +846,7 @@ where
                         generation,
                         read_stop: &read_stop,
                         pending_acks,
+                        will_on_drop: will_on_drop.as_deref(),
                     },
                     read_done,
                 )
@@ -927,6 +943,7 @@ where
                             generation,
                             read_stop: &read_stop,
                             pending_acks,
+                            will_on_drop: will_on_drop.as_deref(),
                         },
                         read_done,
                         outcome,
@@ -981,6 +998,7 @@ where
                                     generation,
                                     read_stop: &read_stop,
                                     pending_acks,
+                                    will_on_drop: will_on_drop.as_deref(),
                                 },
                                 read_done,
                                 outcome,
@@ -1013,6 +1031,7 @@ where
                                     generation,
                                     read_stop: &read_stop,
                                     pending_acks,
+                                    will_on_drop: will_on_drop.as_deref(),
                                 },
                                 read_done,
                                 outcome,
@@ -1053,6 +1072,7 @@ where
                                     generation,
                                     read_stop: &read_stop,
                                     pending_acks,
+                                    will_on_drop: will_on_drop.as_deref(),
                                 },
                                 read_done,
                                 outcome,
@@ -1100,6 +1120,7 @@ where
                                     generation,
                                     read_stop: &read_stop,
                                     pending_acks,
+                                    will_on_drop: will_on_drop.as_deref(),
                                 },
                                 read_done,
                                 outcome,
@@ -1133,6 +1154,7 @@ where
                                     generation,
                                     read_stop: &read_stop,
                                     pending_acks,
+                                    will_on_drop: will_on_drop.as_deref(),
                                 },
                                 read_done,
                                 outcome,
@@ -1185,6 +1207,7 @@ where
                                     generation,
                                     read_stop: &read_stop,
                                     pending_acks,
+                                    will_on_drop: will_on_drop.as_deref(),
                                 },
                                 read_done,
                                 outcome,
@@ -1240,6 +1263,7 @@ where
                                     generation,
                                     read_stop: &read_stop,
                                     pending_acks,
+                                    will_on_drop: will_on_drop.as_deref(),
                                 },
                                 read_done,
                                 outcome,
@@ -1263,6 +1287,7 @@ where
                                     generation,
                                     read_stop: &read_stop,
                                     pending_acks,
+                                    will_on_drop: will_on_drop.as_deref(),
                                 },
                                 read_done,
                                 outcome,
@@ -1317,6 +1342,7 @@ where
                             generation,
                             read_stop: &read_stop,
                             pending_acks,
+                            will_on_drop: will_on_drop.as_deref(),
                         },
                         read_done,
                         outcome,
@@ -1423,6 +1449,7 @@ where
                                 generation,
                                 read_stop: &read_stop,
                                 pending_acks,
+                                will_on_drop: will_on_drop.as_deref(),
                             },
                             read_done,
                         )
@@ -1443,6 +1470,7 @@ where
                                 generation,
                                 read_stop: &read_stop,
                                 pending_acks,
+                                will_on_drop: will_on_drop.as_deref(),
                             },
                             read_done,
                             outcome,

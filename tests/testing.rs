@@ -221,6 +221,89 @@ async fn a_dropped_client_reconnects_resubscribes_and_its_will_goes_out() {
     assert_eq!(&next(&mut device_rx).await.payload[..], b"reboot");
 }
 
+/// A device whose Will says it went offline.
+async fn device_with_a_will(broker: &TestBroker) -> (MqttClient, mpsc::Receiver<InboundMessage>) {
+    let (tx, rx) = mpsc::channel(16);
+    let device = ClientBuilder::new(broker.url())
+        .expect("url")
+        .client_id("device")
+        .expect("client id")
+        .will("status/device", "offline")
+        .inbound_sink(tx)
+        .connect()
+        .await
+        .expect("connect");
+    (device, rx)
+}
+
+/// The connection lives as long as a client handle (a clone, a `Requester`): dropping the last
+/// one ends it like `shutdown()`, except that the broker publishes the Will, and the driver
+/// does not reconnect.
+#[tokio::test]
+async fn dropping_the_last_handle_ends_the_connection_with_the_will() {
+    use mqtt_glide::{ConnectionOutcome, SessionPhase, ShutdownError};
+
+    let broker = TestBroker::start().await.expect("broker");
+    let (observer, mut observer_rx) = client(&broker.url(), "observer").await;
+    observer
+        .subscribe([("status/#", QoS::AtMostOnce)])
+        .await
+        .expect("subscribe");
+    let (device, mut device_rx) = device_with_a_will(&broker).await;
+    let mut phase = device.session_phase();
+    let requester = device.requester("reply/device").await.expect("requester");
+
+    drop(device);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        broker.connected_clients(),
+        ["device", "observer"],
+        "the requester keeps it"
+    );
+
+    drop(requester);
+    let will = next(&mut observer_rx).await;
+    assert_eq!((&*will.topic, &will.payload[..]), ("status/device", &b"offline"[..]));
+    let ended = tokio::time::timeout(WAIT, device_rx.recv())
+        .await
+        .expect("receiver ends");
+    assert!(ended.is_none(), "{ended:?}");
+    let ended = tokio::time::timeout(
+        WAIT,
+        phase.wait_for(|phase| matches!(phase, SessionPhase::Disconnected(_))),
+    )
+    .await
+    .expect("phase in time")
+    .expect("phase")
+    .clone();
+    assert_eq!(
+        ended,
+        SessionPhase::Disconnected(ConnectionOutcome::Shutdown(ShutdownError::ClientDropped))
+    );
+    let connects = broker.connect_count();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(broker.connected_clients(), ["observer"]);
+    assert_eq!(broker.connect_count(), connects, "no reconnect");
+}
+
+/// `shutdown()` ends the connection with DISCONNECT 0x00: the broker discards the Will.
+#[tokio::test]
+async fn shutdown_discards_the_will() {
+    let broker = TestBroker::start().await.expect("broker");
+    let (observer, mut observer_rx) = client(&broker.url(), "observer").await;
+    observer
+        .subscribe([("status/#", QoS::AtMostOnce)])
+        .await
+        .expect("subscribe");
+    let (device, _device_rx) = device_with_a_will(&broker).await;
+
+    device.shutdown().await.expect("shutdown");
+    drop(device);
+    let will = tokio::time::timeout(Duration::from_millis(500), observer_rx.recv()).await;
+    assert!(will.is_err(), "{will:?}");
+    assert_eq!(broker.connected_clients(), ["observer"]);
+}
+
 /// A broker that refuses a subscription after a reconnect (an ACL revoked meanwhile) leaves
 /// the client connected and publishing; the client lists the refusal and gets the
 /// subscription back on its own once the broker allows it again.

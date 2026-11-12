@@ -156,7 +156,7 @@ Three things change in your code.
 
 ### No `eventloop.poll()`
 
-In a polled client the event loop is yours to drive: connection progress, keep-alive, and incoming publishes all happen as a side effect of your poll call. Here `connect()` spawns the driver and it owns the socket; your code only keeps `MqttClient` handles, which are cheap to clone.
+In a polled client the event loop is yours to drive: connection progress, keep-alive, and incoming publishes all happen as a side effect of your poll call. Here `connect()` spawns the driver and it owns the socket; your code only keeps `MqttClient` handles, which are cheap to clone. The connection lives as long as one of them: dropping the last ends it like `shutdown()`, except that the broker still publishes the Will.
 
 ### One queue instead of two
 
@@ -379,7 +379,7 @@ Each delivery is an `InboundMessage`: `topic`, `payload`, `properties`, plus `re
 | `subscribe(filters)` | `SubscribeResponse`: one reason code per filter (`reasons`, also via deref / `as_slice`) plus the SUBACK's `reason_string` and `user_properties`. A wildcard or shared filter the broker's CONNACK does not offer is not sent; it gets the reason code the broker would give (0xA2, 0x9E). Accepts `[("topic", QoS)]`, `[Subscription::new(...).no_local(true)]`, or a `Vec`. QoS 2 filters are rejected (`InvalidRequest`). |
 | `subscribe_with_id(id, filters)` | Same, tagging the filters with a Subscription Identifier (`1..=268_435_455`); matching inbound messages report it in `subscription_ids`. Kept across reconnects; `InvalidRequest` if the broker announced no support. |
 | `unsubscribe(filters)` | `UnsubscribeResponse`: per-filter `UNSUBACK` reason codes plus `reason_string` and `user_properties`. Accepts `["topic"]` / `Vec` / any `IntoIterator`. |
-| `shutdown()` | Graceful drain, then `DISCONNECT`: queued commands are sent, outbound QoS 1 waits for its `PUBACK`s, inbound keeps being delivered and acknowledged meanwhile. New commands fail with `AppError::ShuttingDown`. Bounded by `graceful_disconnect_timeout`; `shutdown()` itself returns once shutdown is requested. Dropping every client handle does not request a shutdown: the driver keeps the connection until `shutdown()`, a fatal error, or a reconnect policy that gives up. |
+| `shutdown()` | Graceful drain, then `DISCONNECT`: queued publishes are sent, outbound QoS 1 waits for its `PUBACK`s and a SUBSCRIBE or UNSUBSCRIBE already sent for its acknowledgement, inbound keeps being delivered and acknowledged meanwhile. New commands fail with `AppError::ShuttingDown`. Bounded by `graceful_disconnect_timeout`; `shutdown()` itself returns once shutdown is requested. Dropping the last handle does the same, but with `DISCONNECT` 0x04, so the broker publishes the Will. |
 
 Shared filters: build with `shared_filter(group, topic)` (validates ShareName). To route inbound messages by filter, `topic_matches(filter, topic)` applies the MQTT matching rules (`+`, `#`, `$`-topics, `$share/…`); Subscription Identifiers (`subscribe_with_id`) let the broker do it instead.
 

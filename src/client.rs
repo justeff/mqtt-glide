@@ -477,24 +477,25 @@ fn completed(
 ///
 /// Created by [`connect`], or by [`ClientBuilder`], which applies defaults and spawns the driver.
 ///
-/// Dropping every clone does not request a shutdown: the driver keeps the connection (and
-/// reconnects, as its policy says) until [`MqttClient::shutdown`], a fatal error, or a policy
-/// that gives up. Call [`MqttClient::shutdown`] to end it gracefully.
+/// The connection lives as long as a handle: dropping the last one (clones and
+/// [`Requester`](crate::Requester)s count) shuts the driver down like [`Self::shutdown`],
+/// except that the broker still publishes the Will, and the session phase ends as
+/// [`ShutdownError::ClientDropped`](crate::ShutdownError::ClientDropped). Keep a handle for as
+/// long as you read the inbound sink. A handle the driver itself holds (inside an `on_inbound`
+/// closure, a [`LifecycleHook`] or a credentials provider) keeps it running until
+/// [`Self::shutdown`]. At process exit the drain is best effort: await [`Connection::run`] (or
+/// watch the phase) after [`Self::shutdown`] when it must finish.
 #[derive(Debug, Clone)]
+#[must_use = "dropping the last handle shuts the connection down"]
 pub struct MqttClient {
     /// Shared sender replaced by the driver on each reconnect session (lock-free load).
     command_tx: Arc<ArcSwap<CommandSender>>,
-    /// Cancels the driver during connect/backoff when no write task is listening.
-    cancel: CancellationToken,
-    /// Priority graceful-shutdown signal — not starved by a full command channel.
-    shutdown_notify: CancellationToken,
+    /// Shared by the clones of this handle; the last one dropped shuts the driver down.
+    handles: Arc<Handles>,
     /// Deadline waiting for PUBACK / SUBACK / UNSUBACK (from [`ConnectOptions::ack_timeout`]).
     pub(crate) ack_timeout: Duration,
     /// Set by the driver between Connected and Disconnected.
     connected: Arc<AtomicBool>,
-    /// Set by [`Self::shutdown`]. Checked on every command, so it is a plain atomic:
-    /// `CancellationToken::is_cancelled` takes a mutex.
-    shutting_down: Arc<AtomicBool>,
     /// [`ConnectOptions::fail_fast_when_disconnected`].
     fail_fast_when_disconnected: bool,
     /// Session phase watch (the same one [`connect`] returns), for [`Self::session_phase`].
@@ -510,6 +511,38 @@ pub struct MqttClient {
     /// Counters kept by the driver.
     #[cfg(feature = "stats")]
     stats: crate::stats::Stats,
+}
+
+/// The shutdown signals every clone of a client handle shares. Dropped with the last handle,
+/// which shuts the driver down as [`MqttClient::shutdown`] does, unless that ran already.
+#[derive(Debug)]
+struct Handles {
+    /// Set by [`MqttClient::shutdown`]. Checked on every command, so it is a plain atomic:
+    /// `CancellationToken::is_cancelled` takes a mutex.
+    shutting_down: AtomicBool,
+    /// Cancels the driver during connect/backoff when no write task is listening.
+    cancel: CancellationToken,
+    /// Priority graceful-shutdown signal — not starved by a full command channel.
+    shutdown_notify: CancellationToken,
+    /// Tells the driver the shutdown came from the last handle being dropped.
+    dropped: Arc<AtomicBool>,
+}
+
+impl Handles {
+    fn shut_down(&self) {
+        self.shutdown_notify.cancel();
+        self.cancel.cancel();
+    }
+}
+
+impl Drop for Handles {
+    fn drop(&mut self) {
+        if !self.shutting_down.load(Ordering::Acquire) {
+            // Before the tokens: the driver reads it once they woke it.
+            self.dropped.store(true, Ordering::Release);
+            self.shut_down();
+        }
+    }
 }
 
 /// The [`ConnectOptions`] a client handle needs after the options moved into the driver.
@@ -534,18 +567,15 @@ impl MqttClient {
     /// Creates a handle wired to the driver's bounded command channel.
     fn new(
         command_tx: Arc<ArcSwap<CommandSender>>,
-        cancel: CancellationToken,
-        shutdown_notify: CancellationToken,
+        handles: Handles,
         options: &ClientOptions,
         shared: DriverShared,
     ) -> Self {
         Self {
             command_tx,
-            cancel,
-            shutdown_notify,
+            handles: Arc::new(handles),
             ack_timeout: options.ack_timeout,
             connected: shared.connected,
-            shutting_down: Arc::default(),
             fail_fast_when_disconnected: options.fail_fast_when_disconnected,
             phase: shared.phase,
             refused: shared.refused,
@@ -645,7 +675,7 @@ impl MqttClient {
                 "re-authentication needs an authenticator (ConnectOptions::authenticator)".into(),
             ));
         };
-        if self.shutting_down.load(Ordering::Acquire) {
+        if self.handles.shutting_down.load(Ordering::Acquire) {
             return Err(AppError::ShuttingDown);
         }
         // The request belongs to this connection: when it ends, the caller learns at once,
@@ -716,7 +746,7 @@ impl MqttClient {
     /// Refuses a command before it is queued: shutting down, or disconnected in fail-fast mode.
     #[inline]
     fn check_accepting(&self) -> Result<(), AppError> {
-        if self.shutting_down.load(Ordering::Acquire) {
+        if self.handles.shutting_down.load(Ordering::Acquire) {
             return Err(AppError::ShuttingDown);
         }
         if self.fail_fast_when_disconnected && !self.is_connected() {
@@ -773,7 +803,9 @@ impl MqttClient {
                     permit.send(command);
                     return Ok(());
                 }
-                Ok(Err(_closed)) if self.shutting_down.load(Ordering::Acquire) => return Err(AppError::ShuttingDown),
+                Ok(Err(_closed)) if self.handles.shutting_down.load(Ordering::Acquire) => {
+                    return Err(AppError::ShuttingDown);
+                }
                 Ok(Err(_closed)) if !Arc::ptr_eq(&sender, &self.command_tx.load_full()) => continue,
                 Ok(Err(_closed)) => return Err(AppError::CommandChannelClosed),
                 Err(_elapsed) => {
@@ -1105,22 +1137,24 @@ impl MqttClient {
     ///
     /// From this call on, every client command fails with [`AppError::ShuttingDown`]. An
     /// active session then drains, bounded by
-    /// [`ConnectOptions::graceful_disconnect_timeout`]: commands already queued are sent,
-    /// QoS 1 publishes get their `PUBACK`s, and the read task keeps delivering (and
-    /// acknowledging) inbound messages until that is done. Then the client sends DISCONNECT
+    /// [`ConnectOptions::graceful_disconnect_timeout`]: queued publishes are sent (queued
+    /// subscribes and unsubscribes fail with [`AppError::ShuttingDown`]), QoS 1 publishes get
+    /// their `PUBACK`s, a SUBSCRIBE or UNSUBSCRIBE already sent its acknowledgement, and the
+    /// read task keeps delivering (and acknowledging) inbound messages until that is done.
+    /// Then the client sends DISCONNECT
     /// and closes the connection. Whatever is still unacknowledged when the budget runs out
     /// fails with [`AppError::ConnectionLost`].
+    ///
+    /// Only this discards the Will (DISCONNECT 0x00); dropping the last handle ends the
+    /// connection the same way but has the broker publish it.
     ///
     /// Returns once shutdown is requested, not when the driver finished; await the
     /// [`Connection::run`] handle (or watch the session phase) for that. Connect / backoff
     /// phases stop at once.
-    ///
-    /// Dropping every clone of the client does not request it: the driver keeps running.
     pub async fn shutdown(&self) -> Result<(), AppError> {
         // Signalled via tokens, not the command channel, so a full channel cannot delay it.
-        self.shutting_down.store(true, Ordering::Release);
-        self.shutdown_notify.cancel();
-        self.cancel.cancel();
+        self.handles.shutting_down.store(true, Ordering::Release);
+        self.handles.shut_down();
         Ok(())
     }
 
@@ -1274,6 +1308,7 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     let (write_stub_exit_tx, write_stub_exit_rx) = mpsc::channel(1);
     let cancel = CancellationToken::new();
     let shutdown_notify = CancellationToken::new();
+    let handles_dropped = Arc::new(AtomicBool::new(false));
     let connected = Arc::new(AtomicBool::new(false));
     let router = Arc::new(crate::request::ResponseRouter::default());
     let stats = crate::stats::Stats::default();
@@ -1297,6 +1332,7 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
         response_router: Arc::clone(&router),
         reauth: reauth_link,
         refused_subscriptions: refused_tx,
+        handles_dropped: Arc::clone(&handles_dropped),
         #[cfg(feature = "stats")]
         stats: stats.clone(),
         #[cfg(not(feature = "stats"))]
@@ -1324,8 +1360,12 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     Ok((
         MqttClient::new(
             command_tx,
-            cancel,
-            shutdown_notify,
+            Handles {
+                shutting_down: AtomicBool::new(false),
+                cancel,
+                shutdown_notify,
+                dropped: handles_dropped,
+            },
             &client_options,
             DriverShared {
                 connected,

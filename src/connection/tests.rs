@@ -119,14 +119,23 @@ async fn commands_queued_in_the_backoff_fail_when_shutdown_stops_the_driver() {
     assert!(matches!(subscribe, Err(AppError::ShuttingDown)), "{subscribe:?}");
 }
 
-/// `shutdown()` ends `run()` with `Ok(())` in every phase, not only with a session up: before
-/// the first dial, while the broker has not answered CONNECT, and while waiting to reconnect.
+/// `shutdown()`, or dropping the last client handle, ends `run()` with `Ok(())` in every phase,
+/// not only with a session up: before the first dial, while the broker has not answered
+/// CONNECT, and while waiting to reconnect.
+#[rstest::rstest]
+#[case::shutdown(false)]
+#[case::last_handle_dropped(true)]
 #[tokio::test]
-async fn run_returns_ok_after_shutdown_in_every_phase() {
-    async fn run_until_shutdown(port: u16, before_shutdown: impl std::future::Future<Output = ()>, early: bool) {
+async fn run_returns_ok_after_shutdown_in_every_phase(#[case] drop_client: bool) {
+    async fn run_until_shutdown(
+        port: u16,
+        before_shutdown: impl std::future::Future<Output = ()>,
+        early: bool,
+        drop_client: bool,
+    ) -> SessionPhase {
         let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
         let (tx, _rx) = flume::bounded::<InboundMessage>(4);
-        let (client, connection, _phase) = connect(
+        let (client, connection, phase) = connect(
             ConnectOptions::new(url),
             static_test_credentials(),
             SlowReconnect,
@@ -134,21 +143,32 @@ async fn run_returns_ok_after_shutdown_in_every_phase() {
             NoopLifecycle,
         )
         .expect("connect wiring");
+        let stop = |client: crate::MqttClient| async move {
+            if drop_client {
+                drop(client);
+            } else {
+                client.shutdown().await.expect("shutdown");
+            }
+        };
+        let mut client = Some(client);
         if early {
-            client.shutdown().await.expect("shutdown");
+            stop(client.take().expect("client")).await;
         }
         let run = tokio::spawn(connection.run());
         before_shutdown.await;
-        client.shutdown().await.expect("shutdown");
+        if let Some(client) = client {
+            stop(client).await;
+        }
         let result = timeout(Duration::from_secs(5), run)
             .await
             .expect("driver stops")
             .expect("join");
         assert!(result.is_ok(), "{result:?}");
+        phase.borrow().clone()
     }
 
     // Before the first dial.
-    run_until_shutdown(1, async {}, true).await;
+    run_until_shutdown(1, async {}, true, drop_client).await;
 
     // CONNECT sent, CONNACK never comes.
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -158,14 +178,20 @@ async fn run_returns_ok_after_shutdown_in_every_phase() {
         tokio::time::sleep(Duration::from_secs(10)).await;
         drop(stream);
     });
-    run_until_shutdown(port, tokio::time::sleep(Duration::from_millis(100)), false).await;
+    let phase = run_until_shutdown(port, tokio::time::sleep(Duration::from_millis(100)), false, drop_client).await;
+    let expected = if drop_client {
+        ShutdownError::ClientDropped
+    } else {
+        ShutdownError::Cancelled
+    };
+    assert_eq!(phase, SessionPhase::Disconnected(ConnectionOutcome::Shutdown(expected)));
     held.abort();
 
     // Refused dial, then the one-minute backoff.
     let refused = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = refused.local_addr().expect("addr").port();
     drop(refused);
-    run_until_shutdown(port, tokio::time::sleep(Duration::from_millis(100)), false).await;
+    run_until_shutdown(port, tokio::time::sleep(Duration::from_millis(100)), false, drop_client).await;
 }
 
 /// Only a redirect that ends a long session starts a new streak: a redirecting CONNACK still
@@ -1261,6 +1287,7 @@ fn test_channels() -> (
         connected: Arc::default(),
         response_router: Arc::default(),
         reauth: None,
+        handles_dropped: Arc::default(),
         stats: Default::default(),
         refused_subscriptions: watch::channel(Vec::new()).0,
         read_stub_exit_tx,

@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Auth failures no longer add up over the life of the process: a broker that ends every long session with 0x87 (an expired token) is redialled within a second each time, not after 30 s from the tenth time on
 - A broker that does not answer ends the connection as `TransportError::Unresponsive` (with `Awaited::PingResp` or `Awaited::WriteProgress`) instead of a `TransportError::Connection` text
 - A broker that leaves the oldest QoS 1 publish in flight, or a SUBSCRIBE or UNSUBSCRIBE, unanswered for `ack_stall_timeout` (default 30 s) now ends the connection as `TransportError::Unresponsive`, and the client reconnects; before, each dropped publish kept a slot of the window until the client stopped sending. A resumed session resends the publish and gives it up with `AppError::PublishUnanswered` after three such connections. `ack_stall_timeout(None)` turns this off. With Keep Alive off the same timeout bounds a write the broker stopped reading
+- Dropping the last `MqttClient` (clones and `Requester`s count) shuts the connection down like `shutdown()`, except that the broker still publishes the Will (DISCONNECT 0x04); before, the connection stayed open and reconnected for good. Keep a handle as long as you read the inbound sink. `MqttClient` is `#[must_use]`
 
 ### Removed
 
@@ -25,11 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ReconnectContext`, `StandardReconnectPolicy::backoff`, `DEFAULT_FIRST_DELAY`, `DEFAULT_MAX_DELAY`
 - `TransportError::Unresponsive` with `Awaited`
 - `ConnectOptions::ack_stall_timeout` and `DEFAULT_ACK_STALL_TIMEOUT`, `AppError::PublishUnanswered`
+- `ShutdownError::ClientDropped`
 - `ConnectOptions::tcp_keepalive` with `TcpKeepalive` (idle, interval, retries; on Linux also `TCP_USER_TIMEOUT`), so a connection with MQTT Keep Alive off still notices a dead network path
 
 ### Fixed
 
 - A slow uplink with a backlog longer than Keep Alive no longer ends the connection as a missing PINGRESP while the broker keeps reading
+- `shutdown()`: a PUBACK, SUBACK or UNSUBACK that arrives while it drains completes its request instead of failing as `ConnectionLost`, and a SUBSCRIBE or UNSUBSCRIBE already sent waits for its acknowledgement before the DISCONNECT
 
 ## [0.5.3] - 2026-11-30
 

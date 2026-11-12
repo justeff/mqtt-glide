@@ -236,6 +236,12 @@ pub enum ShutdownError {
     /// The driver was cancelled before completing graceful disconnect.
     #[error("shutdown cancelled")]
     Cancelled,
+    /// The last [`MqttClient`](crate::MqttClient) handle was dropped (clones and
+    /// [`Requester`](crate::Requester)s count), which shuts the driver down like
+    /// [`MqttClient::shutdown`](crate::MqttClient::shutdown), except that a Will is still
+    /// published (DISCONNECT 0x04).
+    #[error("every client handle was dropped")]
+    ClientDropped,
 }
 
 /// Outcome of a connection attempt or session end, fed to [`crate::ReconnectPolicy`].

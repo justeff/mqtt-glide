@@ -93,6 +93,8 @@ pub(crate) struct ConnectionChannels<H: InboundSink> {
     pub stats: crate::stats::Stats,
     /// Behind [`crate::MqttClient::refused_subscriptions`], kept current by the registry.
     pub refused_subscriptions: watch::Sender<Vec<crate::ack::RefusedSubscription>>,
+    /// Set when the last [`crate::MqttClient`] was dropped, just before it shut the driver down.
+    pub handles_dropped: Arc<std::sync::atomic::AtomicBool>,
     /// Test/supervision hooks: clone senders before [`Connection::run`].
     #[cfg(test)]
     #[allow(dead_code)]
@@ -356,6 +358,11 @@ impl<H: InboundSink> Connection<H> {
     }
 
     /// Publishes `Disconnected` on the phase watch and invokes the lifecycle hook (sync).
+    /// Whether the last [`crate::MqttClient`] was dropped, which shut the driver down.
+    fn handles_dropped(&self) -> bool {
+        self.channels.handles_dropped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn notify_disconnected(&self, outcome: ConnectionOutcome) {
         let phase = SessionPhase::Disconnected(outcome);
         self.channels
@@ -373,8 +380,9 @@ impl<H: InboundSink> Connection<H> {
     /// Connects again after a failed attempt or a lost session as the [`ReconnectPolicy`] says;
     /// a shutdown stops it.
     ///
-    /// Returns `Ok(())` once [`crate::MqttClient::shutdown`] stopped it, whatever the
-    /// connection was doing at the time (connected, connecting or waiting to reconnect).
+    /// Returns `Ok(())` once [`crate::MqttClient::shutdown`] stopped it, or the last client handle
+    /// was dropped, whatever the connection was doing at the time (connected, connecting or
+    /// waiting to reconnect).
     ///
     /// # Errors
     ///
@@ -555,12 +563,14 @@ impl<H: InboundSink> Connection<H> {
     }
 
     /// Ends a connection the tasks never took over with DISCONNECT 0x00, which tells the broker
-    /// not to publish the Will; bounded by the graceful disconnect timeout.
+    /// not to publish the Will, or with 0x04 when the last client handle was dropped and a Will
+    /// is configured (only `shutdown()` discards it); bounded by the graceful disconnect timeout.
     async fn disconnect_normally<W>(&self, framed_write: &mut FramedWrite<W, V5Codec>)
     where
         W: AsyncWrite + Unpin,
     {
-        let disconnect = framed_write.send(Packet::Disconnect(Disconnect::default()));
+        let reason = closing_reason(self.options.will_message.is_some() && self.handles_dropped());
+        let disconnect = framed_write.send(Packet::Disconnect(Disconnect::new(reason)));
         let _ = tokio::time::timeout(self.options.graceful_disconnect_timeout, disconnect).await;
     }
 
@@ -775,6 +785,11 @@ impl<H: InboundSink> Connection<H> {
                 .options
                 .ack_stall_timeout
                 .map(|timeout| timeout.max(self.options.ack_timeout)),
+            will_on_drop: self
+                .options
+                .will_message
+                .is_some()
+                .then(|| Arc::clone(&self.channels.handles_dropped)),
         };
         // The task hands the command receiver back with its outcome.
         let write_handle = tokio::spawn(async move {
@@ -911,6 +926,12 @@ impl<H: InboundSink> Connection<H> {
         from_active_session: bool,
         session_lasted: Option<Duration>,
     ) -> SessionDisposition {
+        let outcome = match outcome {
+            ConnectionOutcome::Shutdown(_) if self.handles_dropped() => {
+                ConnectionOutcome::Shutdown(ShutdownError::ClientDropped)
+            }
+            outcome => outcome,
+        };
         self.count_session_end(&outcome, from_active_session);
         self.redirects_in_row = 0;
         self.state = ConnectionState::Draining;
@@ -1002,7 +1023,7 @@ impl<H: InboundSink> Connection<H> {
     /// A shutdown (requested, or cancelled before it could drain) ends the driver as asked.
     fn map_final_result(outcome: ConnectionOutcome) -> Result<(), ConnectionOutcome> {
         match &outcome {
-            ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(AppError::CommandChannelClosed) => Ok(()),
+            ConnectionOutcome::Shutdown(_) => Ok(()),
             _ => Err(outcome),
         }
     }
@@ -1129,6 +1150,17 @@ enum SessionDisposition {
     Retry,
     /// Driver finished; return this result to the caller.
     Stop(Result<(), ConnectionOutcome>),
+}
+
+/// The DISCONNECT that ends a connection the client closes: 0x04 Disconnect with Will Message
+/// when `will_on_drop` (the last client handle was dropped and a Will is configured), as only
+/// `shutdown()` discards the Will; 0x00 otherwise.
+pub(crate) fn closing_reason(will_on_drop: bool) -> DisconnectReasonCode {
+    if will_on_drop {
+        DisconnectReasonCode::DisconnectWithWillMessage
+    } else {
+        DisconnectReasonCode::NormalDisconnection
+    }
 }
 
 /// Broker-supplied diagnostics for error messages: Reason String and Server Reference.

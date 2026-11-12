@@ -63,6 +63,8 @@ pub(super) struct GracefulDisconnectCtx<'a> {
     pub(super) generation: Generation,
     pub(super) read_stop: &'a StopSignal,
     pub(super) pending_acks: &'a PendingAcks,
+    /// [`super::WriteSession::will_on_drop`].
+    pub(super) will_on_drop: Option<&'a AtomicBool>,
 }
 
 /// Graceful shutdown, bounded by `flush_budget`:
@@ -71,7 +73,8 @@ pub(super) struct GracefulDisconnectCtx<'a> {
 ///    and send what is already queued (publishes are encoded or parked; subscribe /
 ///    unsubscribe fail with [`AppError::ShuttingDown`]).
 /// 2. Keep processing control while outbound QoS-1 publishes (in flight or parked) await
-///    their PUBACKs. The read task is still running, so inbound messages keep being
+///    their PUBACKs, and SUBSCRIBEs / UNSUBSCRIBEs already sent whose caller still waits
+///    their acknowledgements. The read task is still running, so inbound messages keep being
 ///    delivered and acknowledged instead of being dropped in the socket buffer.
 /// 3. Stop the read task, flush its last inbound PUBACKs, send DISCONNECT.
 ///
@@ -111,10 +114,13 @@ where
         generation,
         read_stop,
         pending_acks,
+        will_on_drop,
     } = ctx;
 
-    // Normal Disconnection, unless the read task reports a packet it could not accept.
-    let mut disconnect_reason = DisconnectReasonCode::NormalDisconnection;
+    // Unless the read task reports a packet it could not accept.
+    let closing_reason =
+        crate::connection::closing_reason(will_on_drop.is_some_and(|dropped| dropped.load(Ordering::Acquire)));
+    let mut disconnect_reason = closing_reason;
     // A closed PUBACK queue here means a protocol DISCONNECT is already in the buffer and
     // `shutdown()` cut its flush short: it stays the last packet ([MQTT-3.14.4-1]), so only
     // its flush and the close are left.
@@ -132,7 +138,7 @@ where
         flush_writes(framed, flush_abort).await?;
 
         let mut read_finished = false;
-        while !publish_waiters.by_id.is_empty() || publish_waiters.waiting_for_window() > 0 {
+        while !publish_waiters.by_id.is_empty() || publish_waiters.waiting_for_window() > 0 || waiters.have_callers() {
             tokio::select! {
                 biased;
                 msg = control_rx.recv() => match msg {
@@ -182,10 +188,18 @@ where
 
         read_stop.cancel();
         let read_done = (!read_finished).then_some(&mut read_done);
+        let mut targets = AckTargets {
+            waiters: &mut *waiters,
+            publish_waiters: &mut *publish_waiters,
+            inflight: &mut *inflight,
+            subscription_registry,
+            generation,
+        };
         drain_inbound_publish_acks_until_read_done(
             framed,
             control_rx,
             pending_acks,
+            &mut targets,
             read_done,
             flush_abort,
             &mut disconnect_reason,
@@ -207,6 +221,15 @@ where
 
     let drained = tokio::time::timeout(flush_budget, drain).await;
     read_stop.cancel();
+    // Out of budget or failed: acknowledgements the read task queued still complete theirs.
+    let _ = apply_queued_acks(
+        control_rx,
+        waiters,
+        publish_waiters,
+        inflight,
+        subscription_registry,
+        generation,
+    );
     fail_all_waiters(waiters, publish_waiters, inflight, &AppError::ConnectionLost);
     // What the budget left in the channel was never taken up.
     crate::connection::channels::fail_queued_commands(command_rx, &AppError::ShuttingDown);
@@ -222,7 +245,7 @@ where
             if !disconnect_fed {
                 let _ = tokio::time::timeout(
                     Duration::from_millis(50),
-                    send_packet(framed, Packet::Disconnect(Disconnect::default()), flush_abort),
+                    send_packet(framed, Packet::Disconnect(Disconnect::new(closing_reason)), flush_abort),
                 )
                 .await;
             }
@@ -287,13 +310,14 @@ where
 }
 
 /// Feeds the read task's queued PUBACKs ([`ControlMessage::AcksPending`]) until it has exited,
-/// then whatever it queued last.
-/// A [`ControlMessage::ProtocolDisconnect`] met on the way sets `disconnect_reason`.
+/// then whatever it queued last. Acknowledgements met on the way complete their requests; a
+/// [`ControlMessage::ProtocolDisconnect`] sets `disconnect_reason`.
 pub(super) async fn drain_inbound_publish_acks_until_read_done<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     control_rx: &mut ControlReceiver,
     pending_acks: &PendingAcks,
-    mut read_done: Option<&mut oneshot::Receiver<()>>,
+    targets: &mut AckTargets<'_>,
+    read_done: Option<&mut oneshot::Receiver<()>>,
     flush_abort: FlushAbort<'_>,
     disconnect_reason: &mut DisconnectReasonCode,
 ) -> Result<(), WriteOutcome>
@@ -303,50 +327,33 @@ where
     let mut dirty = false;
     // Recv Acks concurrently with waiting for read-join (read may still be sending Acks).
     // `None`: the read task has already exited.
-    while let Some(read_done) = read_done.as_deref_mut() {
-        tokio::select! {
-            biased;
-            msg = control_rx.recv() => {
-                match msg {
+    if let Some(read_done) = read_done {
+        loop {
+            tokio::select! {
+                biased;
+                msg = control_rx.recv() => match msg {
                     Some(ControlMessage::AcksPending) => {
                         dirty |= pending_acks.feed(framed, None)? > 0;
                         flush_if_buffer_large(framed, flush_abort).await?;
                     }
-                    Some(ControlMessage::ProtocolDisconnect(reason)) => *disconnect_reason = reason,
-                    Some(_other) => {
-                        // Waiters already failed; ignore non-ack control during drain.
-                    }
-                    None => {
-                        dirty |= pending_acks.feed(framed, None)? > 0;
-                        if dirty {
-                            flush_writes(framed, flush_abort).await?;
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-            result = &mut *read_done => {
-                let _ = result;
-                break;
+                    Some(message) => targets.apply_at_end(message, disconnect_reason),
+                    None => break,
+                },
+                _ = &mut *read_done => break,
             }
         }
     }
 
     // Read has exited: every PUBACK it queued is in `pending_acks` now, told or not (its exit
     // path does not wait for room in the channel).
-    loop {
-        match control_rx.try_recv() {
-            Ok(ControlMessage::ProtocolDisconnect(reason)) => *disconnect_reason = reason,
-            Ok(_other) => {}
-            Err(mpsc::error::TryRecvError::Empty) | Err(mpsc::error::TryRecvError::Disconnected) => {
-                dirty |= pending_acks.feed(framed, None)? > 0;
-                if dirty {
-                    flush_writes(framed, flush_abort).await?;
-                }
-                return Ok(());
-            }
-        }
+    while let Ok(message) = control_rx.try_recv() {
+        targets.apply_at_end(message, disconnect_reason);
     }
+    dirty |= pending_acks.feed(framed, None)? > 0;
+    if dirty {
+        flush_writes(framed, flush_abort).await?;
+    }
+    Ok(())
 }
 
 /// Time allowed for a DISCONNECT the read task asked for when the session is already being
@@ -369,6 +376,70 @@ where
     let _ = tokio::time::timeout(PENDING_DISCONNECT_BUDGET, disconnect).await;
 }
 
+/// The requests a session's last acknowledgements complete.
+pub(super) struct AckTargets<'a> {
+    pub(super) waiters: &'a mut SubUnsubWaiters,
+    pub(super) publish_waiters: &'a mut PublishWaiters,
+    pub(super) inflight: &'a mut InflightPots,
+    pub(super) subscription_registry: &'a Arc<RwLock<SubscriptionRegistry>>,
+    pub(super) generation: Generation,
+}
+
+impl AckTargets<'_> {
+    /// Completes the request `message` acknowledges, and returns the reason of a DISCONNECT the
+    /// read task asked for. Other control messages are dropped: the session is ending.
+    fn apply(&mut self, message: ControlMessage) -> Result<Option<DisconnectReasonCode>, WriteOutcome> {
+        match message {
+            ControlMessage::PublishAck {
+                ack,
+                generation: ack_generation,
+            } => complete_publish_ack(
+                self.publish_waiters,
+                self.inflight,
+                self.generation,
+                ack_generation,
+                ack,
+            ),
+            ControlMessage::SubscribeAck {
+                ack,
+                generation: ack_generation,
+            } => complete_subscribe_ack(
+                self.waiters,
+                self.inflight,
+                self.subscription_registry,
+                self.generation,
+                ack_generation,
+                ack,
+            )?,
+            ControlMessage::UnsubscribeAck {
+                ack,
+                generation: ack_generation,
+            } => complete_unsubscribe_ack(
+                self.waiters,
+                self.inflight,
+                self.subscription_registry,
+                self.generation,
+                ack_generation,
+                ack,
+            )?,
+            ControlMessage::ProtocolDisconnect(reason) => return Ok(Some(reason)),
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    /// [`Self::apply`] while the DISCONNECT is still to be sent: a protocol DISCONNECT's reason,
+    /// or 0x82 for an acknowledgement that does not fit its request, becomes its reason. A freed
+    /// publish slot sends nothing parked, as the broker would not acknowledge it any more.
+    fn apply_at_end(&mut self, message: ControlMessage, disconnect_reason: &mut DisconnectReasonCode) {
+        match self.apply(message) {
+            Ok(Some(reason)) => *disconnect_reason = reason,
+            Ok(None) => {}
+            Err(_) => *disconnect_reason = DisconnectReasonCode::ProtocolError,
+        }
+    }
+}
+
 /// At the end of a session: completes the requests whose acknowledgements are already queued,
 /// and returns the reason of a DISCONNECT the read task asked for, if any.
 pub(super) fn apply_queued_acks(
@@ -379,43 +450,23 @@ pub(super) fn apply_queued_acks(
     subscription_registry: &Arc<RwLock<SubscriptionRegistry>>,
     generation: Generation,
 ) -> Result<Option<DisconnectReasonCode>, WriteOutcome> {
+    let mut targets = AckTargets {
+        waiters,
+        publish_waiters,
+        inflight,
+        subscription_registry,
+        generation,
+    };
     let mut disconnect = None;
+    // A broken acknowledgement ends the session, but the ones behind it still complete.
+    let mut broken = None;
     while let Ok(message) = control_rx.try_recv() {
-        match message {
-            ControlMessage::PublishAck {
-                ack,
-                generation: ack_generation,
-            } => complete_publish_ack(publish_waiters, inflight, generation, ack_generation, ack),
-            ControlMessage::SubscribeAck {
-                ack,
-                generation: ack_generation,
-            } => complete_subscribe_ack(
-                waiters,
-                inflight,
-                subscription_registry,
-                generation,
-                ack_generation,
-                ack,
-            )?,
-            ControlMessage::UnsubscribeAck {
-                ack,
-                generation: ack_generation,
-            } => complete_unsubscribe_ack(
-                waiters,
-                inflight,
-                subscription_registry,
-                generation,
-                ack_generation,
-                ack,
-            )?,
-            // A DISCONNECT the read task asked for is still to be sent.
-            ControlMessage::ProtocolDisconnect(reason) => {
-                disconnect.get_or_insert(reason);
-            }
-            _ => {}
+        match targets.apply(message) {
+            Ok(reason) => disconnect = disconnect.or(reason),
+            Err(outcome) => broken = broken.or(Some(outcome)),
         }
     }
-    Ok(disconnect)
+    broken.map_or(Ok(disconnect), Err)
 }
 
 /// Feeds a success PUBACK without flushing (caller coalesces + flushes).

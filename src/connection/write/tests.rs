@@ -132,6 +132,7 @@ where
         stats: Default::default(),
         ack_timeout: Duration::from_secs(30),
         ack_stall_timeout: None,
+        will_on_drop: None,
     };
     let join = tokio::spawn(async move {
         let mut command_rx = command_rx;
@@ -1404,14 +1405,11 @@ async fn graceful_disconnect_with_one_parked_publish<W>(framed: &mut FramedWrite
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (_control_tx, mut control_rx) = mpsc::channel(8);
-    let (_command_tx, mut command_rx) = mpsc::channel(8);
-    let mut waiters = SubUnsubWaiters::new();
-    let mut publish_waiters = PublishWaiters::new();
+    let (_control_tx, control_rx) = mpsc::channel(8);
     // The window has room again, yet a publish still waits in the parked queue.
-    let mut inflight = InflightPots::new(nonzero!(1u16));
+    let mut parts = GracefulParts::new(control_rx, nonzero!(1u16));
     let (reply, _reply_ticket) = publish_reply(true);
-    publish_waiters.parked.push_back(PendingOutboundPublish {
+    parts.publish_waiters.parked.push_back(PendingOutboundPublish {
         message: PublishMessage {
             topic: ByteString::from_static("t/parked"),
             payload: Bytes::from_static(b"x"),
@@ -1423,30 +1421,7 @@ where
     });
     // The read task is gone: nothing more is acknowledged.
     let (_, read_done) = oneshot::channel();
-    let registry = Arc::new(RwLock::new(SubscriptionRegistry::default()));
-    let read_stop = StopSignal::new();
-
-    graceful_disconnect(
-        framed,
-        GracefulDisconnectCtx {
-            control_rx: &mut control_rx,
-            waiters: &mut waiters,
-            publish_waiters: &mut publish_waiters,
-            inflight: &mut inflight,
-            flush_budget: Duration::from_secs(2),
-            command_rx: &mut command_rx,
-            publish_limits: BrokerPublishLimits {
-                max_qos: QoS::AtLeastOnce,
-                retain_available: true,
-            },
-            subscription_registry: &registry,
-            generation: Generation(1),
-            read_stop: &read_stop,
-            pending_acks: &PendingAcks::default(),
-        },
-        read_done,
-    )
-    .await
+    parts.disconnect(framed, Duration::from_secs(2), read_done).await
 }
 
 /// The PUBACK that frees the window can be handled in the same step that then runs into
@@ -1914,6 +1889,291 @@ async fn a_full_socket_the_broker_keeps_draining_is_no_dead_broker() {
     }
     harness.cancel.cancel();
     broker.abort();
+}
+
+fn subscribe_ack(packet_id: std::num::NonZeroU16) -> ControlMessage {
+    ControlMessage::SubscribeAck {
+        ack: crate::codec::SubscribeAck {
+            packet_id,
+            properties: Vec::new(),
+            reason_string: None,
+            status: vec![crate::codec::SubscribeAckReason::GrantedQos1],
+        },
+        generation: Generation(1),
+    }
+}
+
+fn publish_ack(packet_id: std::num::NonZeroU16) -> ControlMessage {
+    ControlMessage::PublishAck {
+        ack: crate::codec::PublishAck {
+            packet_id,
+            reason_code: crate::codec::PublishAckReason::Success,
+            properties: Vec::new(),
+            reason_string: None,
+        },
+        generation: Generation(1),
+    }
+}
+
+/// Session state for calling [`graceful_disconnect`] directly.
+struct GracefulParts {
+    control_rx: ControlReceiver,
+    command_rx: CommandReceiver,
+    _command_tx: crate::connection::CommandSender,
+    waiters: SubUnsubWaiters,
+    publish_waiters: PublishWaiters,
+    inflight: InflightPots,
+    registry: Arc<RwLock<SubscriptionRegistry>>,
+    read_stop: StopSignal,
+    pending_acks: PendingAcks,
+}
+
+impl GracefulParts {
+    fn new(control_rx: ControlReceiver, window: NonZeroU16) -> Self {
+        let (command_tx, command_rx) = mpsc::channel(8);
+        Self {
+            control_rx,
+            command_rx,
+            _command_tx: command_tx,
+            waiters: SubUnsubWaiters::new(),
+            publish_waiters: PublishWaiters::new(),
+            inflight: InflightPots::new(window),
+            registry: Arc::new(RwLock::new(SubscriptionRegistry::default())),
+            read_stop: StopSignal::new(),
+            pending_acks: PendingAcks::default(),
+        }
+    }
+
+    /// A SUBSCRIBE of `t/1` on the wire; `None` once its caller gave up.
+    fn subscribe(&mut self, caller: bool) -> (std::num::NonZeroU16, Option<oneshot::Receiver<SubscribeResult>>) {
+        let packet_id = self.inflight.alloc_subscribe().expect("alloc subscribe");
+        let (reply, reply_rx) = oneshot::channel();
+        self.waiters.subscribe.insert(
+            packet_id,
+            PendingSubscribe {
+                reply: Some(reply),
+                filters: vec![(ByteString::from_static("t/1"), SubscriptionOptions::default())],
+                id: None,
+                refused_locally: Vec::new(),
+                watched_since: None,
+            },
+        );
+        (packet_id, caller.then_some(reply_rx))
+    }
+
+    fn subscribed(&self) -> bool {
+        self.registry
+            .read()
+            .expect("registry")
+            .snapshot()
+            .iter()
+            .any(|(filter, _)| filter == "t/1")
+    }
+
+    async fn disconnect<W>(
+        &mut self,
+        framed: &mut FramedWrite<W, V5Codec>,
+        flush_budget: Duration,
+        read_done: oneshot::Receiver<()>,
+    ) -> WriteOutcome
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        graceful_disconnect(
+            framed,
+            GracefulDisconnectCtx {
+                control_rx: &mut self.control_rx,
+                waiters: &mut self.waiters,
+                publish_waiters: &mut self.publish_waiters,
+                inflight: &mut self.inflight,
+                flush_budget,
+                command_rx: &mut self.command_rx,
+                publish_limits: BrokerPublishLimits {
+                    max_qos: QoS::AtLeastOnce,
+                    retain_available: true,
+                },
+                subscription_registry: &self.registry,
+                generation: Generation(1),
+                read_stop: &self.read_stop,
+                pending_acks: &self.pending_acks,
+                will_on_drop: None,
+            },
+            read_done,
+        )
+        .await
+    }
+}
+
+type SubscribeResult = Result<crate::ack::SubscribeResponse, AppError>;
+
+/// `shutdown()` waits for the SUBACK of a SUBSCRIBE already sent whose caller still waits,
+/// before it stops the read task and sends DISCONNECT.
+#[tokio::test]
+async fn shutdown_waits_for_the_suback_of_a_subscribe_already_sent() {
+    let (control_tx, control_rx) = mpsc::channel(8);
+    let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
+    let (packet_id, reply_rx) = parts.subscribe(true);
+    // The read task: delivers the SUBACK a little later, unless it was stopped before.
+    let read_stop = parts.read_stop.clone();
+    let (read_done_tx, read_done) = oneshot::channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = read_stop.cancelled() => {}
+            () = tokio::time::sleep(Duration::from_millis(50)) => {
+                control_tx.send(subscribe_ack(packet_id)).await.expect("suback");
+                read_stop.cancelled().await;
+            }
+        }
+        drop(read_done_tx);
+    });
+    let (mut framed, _peer) = duplex_framed_write();
+
+    let outcome = parts.disconnect(&mut framed, Duration::from_secs(2), read_done).await;
+    assert_eq!(outcome, WriteOutcome::Shutdown);
+    let response = reply_rx.expect("caller").await.expect("reply");
+    assert!(response.is_ok(), "{response:?}");
+    assert!(parts.subscribed());
+}
+
+/// The same for an UNSUBSCRIBE: `shutdown()` waits for its UNSUBACK, which completes the
+/// caller and takes the filter out of the registry.
+#[tokio::test]
+async fn shutdown_waits_for_the_unsuback_of_an_unsubscribe_already_sent() {
+    let (control_tx, control_rx) = mpsc::channel(8);
+    let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
+    parts
+        .registry
+        .write()
+        .expect("registry")
+        .upsert(vec![(ByteString::from_static("t/1"), SubscriptionOptions::default())]);
+    let packet_id = parts.inflight.alloc_subscribe().expect("alloc unsubscribe");
+    let (reply, reply_rx) = oneshot::channel();
+    parts.waiters.unsubscribe.insert(
+        packet_id,
+        PendingUnsubscribe {
+            reply,
+            filters: vec![ByteString::from_static("t/1")],
+            watched_since: None,
+        },
+    );
+    let read_stop = parts.read_stop.clone();
+    let (read_done_tx, read_done) = oneshot::channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = read_stop.cancelled() => {}
+            () = tokio::time::sleep(Duration::from_millis(50)) => {
+                let ack = crate::codec::UnsubscribeAck {
+                    packet_id,
+                    properties: Vec::new(),
+                    reason_string: None,
+                    status: vec![crate::codec::UnsubscribeAckReason::Success],
+                };
+                control_tx
+                    .send(ControlMessage::UnsubscribeAck { ack, generation: Generation(1) })
+                    .await
+                    .expect("unsuback");
+                read_stop.cancelled().await;
+            }
+        }
+        drop(read_done_tx);
+    });
+    let (mut framed, _peer) = duplex_framed_write();
+
+    let outcome = parts.disconnect(&mut framed, Duration::from_secs(2), read_done).await;
+    assert_eq!(outcome, WriteOutcome::Shutdown);
+    let response = reply_rx.await.expect("reply");
+    assert!(response.is_ok(), "{response:?}");
+    assert!(!parts.subscribed(), "the UNSUBACK took the filter out");
+}
+
+/// A SUBACK the read task forwarded after the shutdown stopped it still updates the
+/// subscription registry, though nobody waits for it any more.
+#[tokio::test]
+async fn a_suback_met_while_draining_is_applied() {
+    let (control_tx, control_rx) = mpsc::channel(8);
+    let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
+    let (packet_id, _) = parts.subscribe(false);
+    control_tx.try_send(subscribe_ack(packet_id)).expect("suback");
+    let (read_done_tx, read_done) = oneshot::channel::<()>();
+    let read_stop = parts.read_stop.clone();
+    tokio::spawn(async move {
+        read_stop.cancelled().await;
+        drop((read_done_tx, control_tx));
+    });
+    let (mut framed, _peer) = duplex_framed_write();
+
+    let outcome = parts.disconnect(&mut framed, Duration::from_secs(2), read_done).await;
+    assert_eq!(outcome, WriteOutcome::Shutdown);
+    assert!(parts.subscribed(), "the SUBACK was dropped");
+    assert!(!parts.inflight.subscribe_contains(packet_id));
+}
+
+/// A PUBACK the read task queued just before it exited completes its publish instead of
+/// failing it as lost.
+#[tokio::test]
+async fn a_puback_queued_by_the_exited_read_task_completes_its_publish() {
+    let (control_tx, control_rx) = mpsc::channel(8);
+    let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
+    let packet_id = parts.inflight.alloc_publish().expect("alloc publish");
+    let (reply, ticket) = publish_reply(true);
+    parts.publish_waiters.insert(packet_id, reply);
+    control_tx.try_send(publish_ack(packet_id)).expect("puback");
+    let (mut framed, _peer) = duplex_framed_write();
+    let mut targets = io::AckTargets {
+        waiters: &mut parts.waiters,
+        publish_waiters: &mut parts.publish_waiters,
+        inflight: &mut parts.inflight,
+        subscription_registry: &parts.registry,
+        generation: Generation(1),
+    };
+    let mut reason = DisconnectReasonCode::NormalDisconnection;
+
+    io::drain_inbound_publish_acks_until_read_done(
+        &mut framed,
+        &mut parts.control_rx,
+        &parts.pending_acks,
+        &mut targets,
+        None,
+        FlushAbort::Graceful,
+        &mut reason,
+    )
+    .await
+    .expect("drain");
+    let mut reply = ticket.rx;
+    assert!(matches!(reply.try_recv(), Ok(Ok(_))), "the PUBACK was dropped");
+    assert!(!parts.inflight.publish_contains(packet_id));
+    assert_eq!(reason, DisconnectReasonCode::NormalDisconnection);
+}
+
+/// When the shutdown budget runs out, a PUBACK already queued still completes its publish.
+#[tokio::test]
+async fn a_queued_puback_completes_its_publish_when_the_budget_runs_out() {
+    let (control_tx, control_rx) = mpsc::channel(8);
+    let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
+    let packet_id = parts.inflight.alloc_publish().expect("alloc publish");
+    let (reply, ticket) = publish_reply(true);
+    parts.publish_waiters.insert(packet_id, reply);
+    // A parked publish larger than the pipe, which nobody reads: its flush never ends.
+    let (parked, _parked_ticket) = publish_reply(true);
+    parts.publish_waiters.parked.push_back(PendingOutboundPublish {
+        message: PublishMessage {
+            topic: ByteString::from_static("t/parked"),
+            payload: Bytes::from(vec![0u8; 4 * DUPLEX_BUFFER]),
+            properties: Default::default(),
+        },
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        reply: parked,
+    });
+    control_tx.try_send(publish_ack(packet_id)).expect("puback");
+    let (_read_done_tx, read_done) = oneshot::channel();
+    let (mut framed, _peer) = duplex_framed_write();
+
+    let outcome = parts
+        .disconnect(&mut framed, Duration::from_millis(50), read_done)
+        .await;
+    assert_eq!(outcome, WriteOutcome::Shutdown);
+    assert!(ticket.rx.await.expect("reply").is_ok(), "the queued PUBACK was dropped");
 }
 
 /// A flush that stops because the task used up its cooperative budget found no full socket: it

@@ -268,8 +268,8 @@ impl<S: InboundSink> ClientBuilder<InboundSinkReady<S>> {
     /// for [`SessionPhase::Connected`].
     ///
     /// On success the driver [`JoinHandle`](tokio::task::JoinHandle) is detached
-    /// under a panic-logging supervisor; use [`MqttClient::shutdown`] to stop the
-    /// session. On wait failure this method best-effort shuts the client down and
+    /// under a panic-logging supervisor; [`MqttClient::shutdown`], or dropping the last
+    /// handle, stops it. On wait failure this method best-effort shuts the client down and
     /// joins the driver so reconnect cannot continue after `Err`.
     pub async fn connect(self) -> Result<MqttClient, ConnectError> {
         finish_connect(self.config, self.handoff.sink, None).await
@@ -281,8 +281,8 @@ impl ClientBuilder<InboundSinkDiscard> {
     /// for [`SessionPhase::Connected`].
     ///
     /// On success the driver [`JoinHandle`](tokio::task::JoinHandle) is detached
-    /// under a panic-logging supervisor; use [`MqttClient::shutdown`] to stop the
-    /// session. On wait failure this method best-effort shuts the client down and
+    /// under a panic-logging supervisor; [`MqttClient::shutdown`], or dropping the last
+    /// handle, stops it. On wait failure this method best-effort shuts the client down and
     /// joins the driver so reconnect cannot continue after `Err`.
     pub async fn connect(self) -> Result<MqttClient, ConnectError> {
         let receive_maximum = self.config.options.receive_maximum;
@@ -322,8 +322,8 @@ async fn finish_connect<S: InboundSink>(
     let (client, connection, mut phase) = connect_with_shared(options, credentials, reconnect, sink, lifecycle)?;
 
     let run_handle = tokio::spawn(connection.run());
-    // A caller that gives up on this future (a timeout around `connect()`) gets no client, so
-    // nothing could stop the driver: it would connect and reconnect for good on its own.
+    // A caller that gives up on this future (a timeout around `connect()`) never had a client:
+    // end the driver as `shutdown()` does, not with the Will that dropping the last handle sends.
     let mut given_up = ShutdownUnlessReturned(Some(client.clone()));
 
     let wait = connect_timeout.saturating_add(CONNECT_RESULT_GRACE);
