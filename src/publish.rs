@@ -256,10 +256,11 @@ impl<'a> PublishBuilder<'a> {
         &mut self.publish
     }
 
-    /// How long to wait for completion (the PUBACK for QoS 1) instead of
+    /// How long to wait, for room in the command channel and then for completion (the PUBACK
+    /// for QoS 1) together, instead of
     /// [`ConnectOptions::ack_timeout`](crate::ConnectOptions::ack_timeout); `None` waits until
-    /// the PUBACK arrives or the publish fails for good. Waiting for room in the command channel
-    /// stays bounded by the client's timeout.
+    /// the PUBACK arrives or the publish fails for good. With [`Self::start`] it bounds the wait
+    /// for room, and [`PublishCompletion::wait`](crate::PublishCompletion::wait) gets it anew.
     #[inline]
     pub fn ack_timeout(mut self, ack_timeout: Option<Duration>) -> Self {
         self.ack_timeout = Some(ack_timeout);

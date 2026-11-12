@@ -422,9 +422,22 @@ impl PublishCompletion {
 }
 
 /// Waits for a publish's answer, at most `ack_timeout`.
-async fn wait_ticket(
+// Not `async`: hands back the inner future itself, so the hot path keeps one layer.
+#[inline]
+fn wait_ticket(
+    ticket: PublishTicket,
+    ack_timeout: Option<Duration>,
+    ack_deadlines: &AckDeadlines,
+) -> impl Future<Output = Result<crate::ack::PublishResponse, crate::ack::PublishError>> + Send + '_ {
+    wait_ticket_within(ticket, ack_timeout, ack_timeout, ack_deadlines)
+}
+
+/// [`wait_ticket`] that waits `wait` of the timeout `ack_timeout` (what an earlier wait for
+/// room left of it); a timeout names `ack_timeout`.
+async fn wait_ticket_within(
     mut ticket: PublishTicket,
     ack_timeout: Option<Duration>,
+    wait: Option<Duration>,
     ack_deadlines: &AckDeadlines,
 ) -> Result<crate::ack::PublishResponse, crate::ack::PublishError> {
     use crate::ack::{Delivery, PublishError};
@@ -433,13 +446,13 @@ async fn wait_ticket(
     // the timeout. A pending poll has registered this task's waker, so the awaits below do not
     // lose the wakeup.
     let first = std::future::poll_fn(|cx| std::task::Poll::Ready(Pin::new(&mut ticket.rx).poll(cx))).await;
-    let received = match (first, ack_timeout) {
+    let received = match (first, ack_timeout.zip(wait)) {
         (std::task::Poll::Ready(received), _) => received,
-        (std::task::Poll::Pending, Some(limit)) => {
+        (std::task::Poll::Pending, Some((limit, wait))) => {
             // The driver's deadline sweeper while it runs, a runtime timer otherwise.
-            let answer = match ack_deadlines.start(limit) {
+            let answer = match ack_deadlines.start(wait) {
                 Some(deadline) => deadline.race(&mut ticket.rx).await.ok(),
-                None => timeout(limit, &mut ticket.rx).await.ok(),
+                None => timeout(wait, &mut ticket.rx).await.ok(),
             };
             match answer {
                 Some(received) => received,
@@ -788,13 +801,16 @@ impl MqttClient {
     ///
     /// Fast path is a plain `try_send`. When full, reserves a slot on the current sender;
     /// if that sender closes because the driver swapped it on reconnect, retries on the
-    /// new one. Times out with [`AppError::Backpressure`].
-    async fn send_command(&self, command: ClientCommand) -> Result<(), AppError> {
+    /// new one. Times out with [`AppError::Backpressure`]. Returns what is left of the timeout
+    /// for the acknowledgement: one deadline bounds both waits.
+    async fn send_command_within(&self, command: ClientCommand) -> Result<Duration, AppError> {
         match self.try_send_or_return(command)? {
-            None => Ok(()),
+            None => Ok(self.ack_timeout),
             // Boxed so the rare wait state (timer + reserve) does not inflate every
             // publish future on the hot path.
-            Some(command) => Box::pin(self.wait_for_room(command)).await,
+            Some(command) => Ok(Box::pin(self.wait_for_room(command, Some(self.ack_timeout)))
+                .await?
+                .expect("a limit leaves a rest")),
         }
     }
 
@@ -809,17 +825,27 @@ impl MqttClient {
         }
     }
 
+    /// Waits for room in the command channel, up to `limit` (`None`: without one), and returns
+    /// what is left of it.
     #[cold]
-    async fn wait_for_room(&self, command: ClientCommand) -> Result<(), AppError> {
-        let deadline = crate::util::deadline_after(self.ack_timeout);
+    async fn wait_for_room(
+        &self,
+        command: ClientCommand,
+        limit: Option<Duration>,
+    ) -> Result<Option<Duration>, AppError> {
+        let deadline = limit.map(crate::util::deadline_after);
         loop {
             let sender = self.command_tx.load_full();
             // No select on the shutdown signal: it holds one waker, the write task's. Shutdown
             // closes the channel instead, which ends `reserve` here.
-            match tokio::time::timeout_at(deadline, sender.reserve()).await {
+            let reserved = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, sender.reserve()).await,
+                None => Ok(sender.reserve().await),
+            };
+            match reserved {
                 Ok(Ok(permit)) => {
                     permit.send(command);
-                    return Ok(());
+                    return Ok(deadline.map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now())));
                 }
                 Ok(Err(_closed)) if self.handles.shutting_down.load(Ordering::Acquire) => {
                     return Err(AppError::ShuttingDown);
@@ -827,10 +853,9 @@ impl MqttClient {
                 Ok(Err(_closed)) if !Arc::ptr_eq(&sender, &self.command_tx.load_full()) => continue,
                 Ok(Err(_closed)) => return Err(AppError::CommandChannelClosed),
                 Err(_elapsed) => {
-                    return Err(AppError::Backpressure(format!(
-                        "command channel full for {:?}",
-                        self.ack_timeout
-                    )));
+                    // Only a deadline elapses, and only one with a limit exists.
+                    let limit = limit.unwrap_or_default();
+                    return Err(AppError::Backpressure(format!("command channel full for {limit:?}")));
                 }
             }
         }
@@ -842,9 +867,9 @@ impl MqttClient {
     /// command channel, then for completion — encoded into the write buffer for QoS 0
     /// (not necessarily flushed or broker-received), the matching `PUBACK` for QoS 1.
     /// QoS 1 publishes beyond the broker's Receive Maximum wait for a free slot.
-    /// Both waits are bounded by [`ConnectOptions::ack_timeout`]
-    /// ([`AppError::Backpressure`] / [`AppError::PublishTimeout`]); the wait for completion can
-    /// be set per publish with [`PublishBuilder::ack_timeout`]. Returns the broker's
+    /// Both waits together are bounded by one [`ConnectOptions::ack_timeout`], or the one set
+    /// per publish with [`PublishBuilder::ack_timeout`]: [`AppError::Backpressure`] when it ran
+    /// out before there was room, [`AppError::PublishTimeout`] after. Returns the broker's
     /// [`PublishResponse`](crate::PublishResponse), or a [`PublishError`](crate::PublishError)
     /// that says whether the broker can have the message.
     ///
@@ -895,9 +920,11 @@ impl MqttClient {
         // Flat on purpose: one future layer and a sync `try_send` on the hot path.
         let (command, ticket) = Self::publish_command(publish).map_err(PublishError::not_sent)?;
         if let Some(command) = self.try_send_or_return(command).map_err(PublishError::not_sent)? {
-            Box::pin(self.wait_for_room(command))
+            // One deadline for both waits: the acknowledgement gets what the room left.
+            let left = Box::pin(self.wait_for_room(command, ack_timeout))
                 .await
                 .map_err(PublishError::not_sent)?;
+            return wait_ticket_within(ticket, ack_timeout, left, &self.ack_deadlines).await;
         }
         wait_ticket(ticket, ack_timeout, &self.ack_deadlines).await
     }
@@ -952,7 +979,7 @@ impl MqttClient {
 
         let (command, ticket) = Self::publish_command(publish).map_err(PublishError::not_sent)?;
         if let Some(command) = self.try_send_or_return(command).map_err(PublishError::not_sent)? {
-            Box::pin(self.wait_for_room(command))
+            Box::pin(self.wait_for_room(command, ack_timeout))
                 .await
                 .map_err(PublishError::not_sent)?;
         }
@@ -1117,13 +1144,13 @@ impl MqttClient {
             })
             .collect();
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.send_command(ClientCommand::Subscribe {
+        let command = ClientCommand::Subscribe {
             filters,
             id,
             reply: reply_tx,
-        })
-        .await?;
-        await_ack(self.ack_timeout, reply_rx, AckKind::Subscribe).await
+        };
+        let left = self.send_command_within(command).await?;
+        await_ack(left, self.ack_timeout, reply_rx, AckKind::Subscribe).await
     }
 
     /// Unsubscribes from topic filters and returns the UNSUBACK: **per-filter** reason codes
@@ -1143,12 +1170,13 @@ impl MqttClient {
     ) -> Result<crate::ack::UnsubscribeResponse, AppError> {
         let filters: Vec<_> = filters.into_iter().map(Into::into).collect();
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.send_command(ClientCommand::Unsubscribe {
-            filters,
-            reply: reply_tx,
-        })
-        .await?;
-        await_ack(self.ack_timeout, reply_rx, AckKind::Unsubscribe).await
+        let left = self
+            .send_command_within(ClientCommand::Unsubscribe {
+                filters,
+                reply: reply_tx,
+            })
+            .await?;
+        await_ack(left, self.ack_timeout, reply_rx, AckKind::Unsubscribe).await
     }
 
     /// Requests graceful shutdown of the connection driver.
@@ -1222,17 +1250,19 @@ enum AckKind {
     Unsubscribe,
 }
 
+/// Waits `wait` for the acknowledgement; a timeout names `limit`, the whole budget.
 async fn await_ack<T>(
-    deadline: Duration,
+    wait: Duration,
+    limit: Duration,
     reply_rx: oneshot::Receiver<Result<T, AppError>>,
     kind: AckKind,
 ) -> Result<T, AppError> {
-    match timeout(deadline, reply_rx).await {
+    match timeout(wait, reply_rx).await {
         Ok(Ok(result)) => result,
         Ok(Err(_closed)) => Err(AppError::CommandChannelClosed),
         Err(_elapsed) => match kind {
-            AckKind::Subscribe => Err(AppError::SubscribeAckTimeout(deadline)),
-            AckKind::Unsubscribe => Err(AppError::UnsubscribeAckTimeout(deadline)),
+            AckKind::Subscribe => Err(AppError::SubscribeAckTimeout(limit)),
+            AckKind::Unsubscribe => Err(AppError::UnsubscribeAckTimeout(limit)),
         },
     }
 }
@@ -3521,6 +3551,56 @@ mod tests {
             ),
             "got {result:?}"
         );
+        let _ = timeout(Duration::from_secs(2), run).await;
+    }
+
+    /// One `ack_timeout` bounds the wait for room and the wait for the PUBACK together: a
+    /// publish that waited for room most of it has only the rest for its acknowledgement.
+    #[tokio::test]
+    async fn room_and_acknowledgement_share_one_ack_timeout() {
+        const LIMIT: Duration = Duration::from_secs(2);
+        let port = spawn_broker_once(|mut framed_read, mut framed_write| async move {
+            if accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
+                // Takes every publish, acknowledges none.
+                while framed_read.next().await.is_some() {}
+            }
+        })
+        .await;
+        let options = options_for(port)
+            .command_channel_capacity(NonZeroUsize::new(1).expect("nz"))
+            .ack_timeout(LIMIT);
+        let (tx, _rx) = flume::bounded::<InboundMessage>(4);
+        let (client, connection, _phase) =
+            connect(options, static_test_credentials(), NoReconnect, tx, NoopLifecycle).expect("connect wiring");
+        let _queued = client
+            .try_start_publish(Publish::new("t/w", "fills the channel"))
+            .expect("first fits");
+        let started = tokio::time::Instant::now();
+        let waiter = tokio::spawn({
+            let client = client.clone();
+            async move { client.publish("t/w", "waits for room").qos(QoS::AtLeastOnce).await }
+        });
+        // The channel empties once the driver runs, 60 % into the timeout.
+        tokio::time::sleep(LIMIT * 3 / 5).await;
+        let run = tokio::spawn(connection.run());
+
+        let result = timeout(Duration::from_secs(3), waiter)
+            .await
+            .expect("ends")
+            .expect("join");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                result,
+                Err(PublishError {
+                    error: AppError::PublishTimeout(limit),
+                    ..
+                }) if limit == LIMIT
+            ),
+            "got {result:?}"
+        );
+        assert!(elapsed < LIMIT * 13 / 10, "took {elapsed:?}, not one ack_timeout");
+        client.shutdown().await.expect("shutdown");
         let _ = timeout(Duration::from_secs(2), run).await;
     }
 
