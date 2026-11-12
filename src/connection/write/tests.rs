@@ -123,6 +123,7 @@ where
         handoff_stalled: Arc::default(),
         inbound_activity: Arc::new(AtomicBool::new(false)),
         bench_inbound_publish_ack_counter: None,
+        resumable: overrides.session_carry.is_some(),
         session_carry: overrides.session_carry,
         read_stop: StopSignal::new(),
         outbound_topic_aliases: 0,
@@ -1729,7 +1730,7 @@ fn publish_that_only_fits_without_a_new_alias_is_sent_without_one() {
 #[tokio::test]
 async fn resend_cut_off_by_a_lost_connection_keeps_the_rest() {
     let (framed, _peer_end) = duplex_framed_write(); // peer never reads
-    let carry: SessionCarry = Arc::new(std::sync::Mutex::new(Carry::new(true)));
+    let carry: SessionCarry = Arc::new(std::sync::Mutex::new(Carry::default()));
     let mut tickets = Vec::new();
     {
         let mut slot = carry.lock().expect("test value");

@@ -195,6 +195,11 @@ pub struct Connection<H: InboundSink = tokio::sync::mpsc::Sender<crate::codec::I
     /// The outcome of the last of those attempts, and how many in a row ended with it (see
     /// [`crate::ReconnectContext::same_in_row`]).
     last_outcome: Option<(ConnectionOutcome, u32)>,
+    /// Without a configured Client Identifier: the one a server assigned, and that server.
+    /// Later connections to it present this id; another server would not know it.
+    assigned_client_id: Option<(crate::util::ClientId, crate::util::broker_url::BrokerUrl)>,
+    /// Without a configured Client Identifier: the server of the current attempt.
+    attempt_server: Option<crate::util::broker_url::BrokerUrl>,
 }
 
 impl<H: InboundSink> std::fmt::Debug for Connection<H> {
@@ -219,8 +224,7 @@ impl<H: InboundSink> Connection<H> {
         ack_deadlines: AckDeadlines,
     ) -> Self {
         let inflight = packet_id::InflightPots::new(options.receive_maximum);
-        let resumable = !options.clean_start && handshake::session_expiry_secs(options.session_expiry) > 0;
-        let session_carry = Arc::new(std::sync::Mutex::new(write::Carry::new(resumable)));
+        let session_carry = Arc::new(std::sync::Mutex::new(write::Carry::default()));
         let subscription_registry = Arc::new(std::sync::RwLock::new(SubscriptionRegistry::new(
             channels.refused_subscriptions.clone(),
         )));
@@ -238,6 +242,8 @@ impl<H: InboundSink> Connection<H> {
             subscription_registry,
             session_carry,
             redirect_once: None,
+            assigned_client_id: None,
+            attempt_server: None,
             tls_load: None,
             redirects_in_row: 0,
             session_up_since: None,
@@ -361,12 +367,36 @@ impl<H: InboundSink> Connection<H> {
         self.channels.lifecycle.on_lifecycle(&phase);
     }
 
-    /// Publishes `Disconnected` on the phase watch and invokes the lifecycle hook (sync).
+    /// Keeps the Client Identifier a server assigned for the next connections to it. One that
+    /// the CONNECT could not carry is not kept: the server is asked again.
+    fn adopt_assigned_client_id(&mut self, session: &SessionParams) {
+        if self.options.client_id.is_some() || self.assigned_client_id.is_some() || session.client_id.is_empty() {
+            return;
+        }
+        let Some(server) = self.attempt_server.take() else {
+            return;
+        };
+        match crate::util::ClientId::try_new(&*session.client_id) {
+            Ok(id) => self.assigned_client_id = Some((id, server)),
+            Err(error) => {
+                let client_id = crate::util::printable(&session.client_id, BROKER_TEXT_MAX);
+                tracing::warn!(%client_id, %error, "not keeping the assigned Client Identifier");
+            }
+        }
+    }
+
+    /// The Client Identifier the server of this attempt assigned before, if any.
+    fn assigned_here(&self) -> Option<&crate::util::ClientId> {
+        let (id, from) = self.assigned_client_id.as_ref()?;
+        (self.attempt_server.as_ref() == Some(from)).then_some(id)
+    }
+
     /// Whether the last [`crate::MqttClient`] was dropped, which shut the driver down.
     fn handles_dropped(&self) -> bool {
         self.channels.handles_dropped.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Publishes `Disconnected` on the phase watch and invokes the lifecycle hook (sync).
     fn notify_disconnected(&self, outcome: ConnectionOutcome) {
         let phase = SessionPhase::Disconnected(outcome);
         self.channels
@@ -434,6 +464,17 @@ impl<H: InboundSink> Connection<H> {
             broker_url,
             ..self.options.clone()
         });
+        if self.options.client_id.is_none() {
+            let server = redirected
+                .as_ref()
+                .map_or(&self.options.broker_url, |options| &options.broker_url);
+            // A server the client moved to for good does not know the old server's id. A
+            // one-off redirect keeps it: the next attempt goes back to that server.
+            if redirected.is_none() && self.assigned_client_id.as_ref().is_some_and(|(_, from)| from != server) {
+                self.assigned_client_id = None;
+            }
+            self.attempt_server = Some(server.clone());
+        }
         let options = redirected.as_ref().unwrap_or(&self.options);
         let websocket = options.broker_url.websocket_path().is_some();
         // Any bytes from the broker prove it alive, not only whole packets: a large PUBLISH on
@@ -533,10 +574,17 @@ impl<H: InboundSink> Connection<H> {
             &self.options,
         );
         let mut progress = transport::HandshakeProgress::default();
+        // A configured id, else the one this server assigned before, else none: the server
+        // assigns one ([MQTT-3.1.3-6]).
+        let client_id = match (&self.options.client_id, self.assigned_here()) {
+            (Some(id), _) | (None, Some(id)) => id.as_str(),
+            (None, None) => "",
+        };
         let establish = transport::establish_session_on(
             &mut framed_read,
             &mut framed_write,
             &self.options,
+            client_id,
             &self.credentials,
             deadline,
             &mut progress,
@@ -547,8 +595,25 @@ impl<H: InboundSink> Connection<H> {
             () = self.cancel.cancelled() => None,
         };
         let session = match established {
-            Some(Ok(session)) => session,
-            Some(Err(outcome)) => return self.finish_session_or_redirect(outcome, false, progress.redirect).await,
+            Some(Ok(session)) => {
+                self.adopt_assigned_client_id(&session);
+                session
+            }
+            Some(Err(outcome)) => {
+                // An assigned id the server no longer takes: ask it for a new one.
+                if self.assigned_here().is_some()
+                    && matches!(
+                        &outcome,
+                        ConnectionOutcome::Transport(TransportError::ConnectRefused {
+                            reason: crate::codec::ConnectAckReason::ClientIdentifierNotValid,
+                            ..
+                        })
+                    )
+                {
+                    self.assigned_client_id = None;
+                }
+                return self.finish_session_or_redirect(outcome, false, progress.redirect).await;
+            }
             None => {
                 // `shutdown()` after the CONNECT went out: the broker may have accepted it
                 // already, and a dropped connection would make it publish the Will. DISCONNECT
@@ -596,6 +661,7 @@ impl<H: InboundSink> Connection<H> {
         } = link;
         self.generation = self.generation.next();
         let keep_alive = session.keep_alive;
+        let session_expiry = session.session_expiry;
         let subscription_identifiers_available = session.subscription_identifiers_available;
         let filter_support = subscriptions::FilterSupport {
             wildcard: session.wildcard_subscription_available,
@@ -777,6 +843,7 @@ impl<H: InboundSink> Connection<H> {
             inbound_activity,
             bench_inbound_publish_ack_counter: self.options.bench_inbound_publish_ack_counter.clone(),
             session_carry: Some(Arc::clone(&self.session_carry)),
+            resumable: !self.options.clean_start && !session_expiry.is_zero(),
             read_stop,
             outbound_topic_aliases,
             subscription_identifiers_available,

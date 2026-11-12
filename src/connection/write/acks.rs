@@ -256,7 +256,11 @@ pub(super) fn fail_waiters_for_outcome(
                 refusals: entry.refusals,
             });
         }
-        slot.unacked.extend(publish_waiters.resend_parked.drain(..));
+        // Resends waiting for a free slot are session state too: kept only by a session that
+        // keeps messages (the broker may have answered Session Expiry 0 to a resume).
+        if publish_waiters.keep_messages {
+            slot.unacked.extend(publish_waiters.resend_parked.drain(..));
+        }
         slot.unsent.extend(publish_waiters.parked.drain(..));
     }
     let error = waiter_error_for_outcome(outcome);
@@ -316,5 +320,48 @@ mod tests {
             [G0, Wild, Wild, G1]
         );
         assert_eq!(merge_local_refusals(vec![G0], vec![(1, Shared)]), [G0, Shared]);
+    }
+
+    /// A connection whose broker answered Session Expiry 0 keeps no messages: when it is lost,
+    /// the resends still waiting for a slot fail at once instead of waiting in the carry for the
+    /// next connection.
+    #[test]
+    fn a_session_that_keeps_no_messages_carries_no_parked_resend() {
+        use std::num::NonZeroU16;
+        use std::sync::{Arc, Mutex};
+
+        use bytestring::ByteString;
+
+        use super::super::{CarriedPublish, Carry, PublishWaiters, SubUnsubWaiters, WriteOutcome};
+        use crate::codec::PublishMessage;
+        use crate::connection::packet_id::InflightPots;
+        use crate::error::TransportError;
+
+        let carry = Arc::new(Mutex::new(Carry::default()));
+        let mut publish_waiters = PublishWaiters::with_carry(Some(Arc::clone(&carry)), false);
+        let (reply, ticket) = crate::connection::channels::publish_reply(true);
+        publish_waiters.resend_parked.push_back(CarriedPublish {
+            packet_id: NonZeroU16::MIN,
+            message: PublishMessage {
+                topic: ByteString::from_static("t"),
+                payload: bytes::Bytes::from_static(b"x"),
+                properties: Default::default(),
+            },
+            retain: false,
+            reply,
+            expiry: None,
+            seq: 0,
+            refusals: 0,
+        });
+        let mut inflight = InflightPots::new(NonZeroU16::MIN);
+        super::fail_waiters_for_outcome(
+            &mut SubUnsubWaiters::new(),
+            &mut publish_waiters,
+            &mut inflight,
+            &WriteOutcome::Transport(TransportError::Connection("reset".into())),
+        );
+        assert!(carry.lock().expect("carry").unacked.is_empty());
+        let mut rx = ticket.rx;
+        assert!(matches!(rx.try_recv(), Ok(Err(_))), "the resend failed at once");
     }
 }

@@ -478,9 +478,6 @@ pub(crate) type SessionCarry = Arc<std::sync::Mutex<Carry>>;
 /// Contents of a [`SessionCarry`].
 #[derive(Debug, Default)]
 pub(crate) struct Carry {
-    /// Session outlives the connection (Clean Start 0, Session Expiry > 0): unacknowledged
-    /// QoS-1 publishes are session state and get resent ([MQTT-4.4.0-1]).
-    pub(crate) resumable: bool,
     /// Unacknowledged QoS-1 publishes (resumable sessions only), resent with DUP.
     pub(crate) unacked: Vec<CarriedPublish>,
     /// Publishes parked behind the broker's Receive Maximum, never put on the wire; sent like
@@ -492,13 +489,6 @@ pub(crate) struct Carry {
 }
 
 impl Carry {
-    pub(crate) fn new(resumable: bool) -> Self {
-        Self {
-            resumable,
-            ..Self::default()
-        }
-    }
-
     /// Takes everything out, failing nothing (caller decides).
     pub(crate) fn take_all(&mut self) -> (Vec<CarriedPublish>, VecDeque<PendingOutboundPublish>) {
         self.oldest_on_wire = None;
@@ -512,13 +502,10 @@ impl PublishWaiters {
         Self::default()
     }
 
-    fn with_carry(carry: Option<SessionCarry>) -> Self {
-        let keep_messages = carry.as_ref().is_some_and(|carry| {
-            carry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .resumable
-        });
+    /// `resumable`: the session outlives this connection, so in-flight messages are kept for
+    /// a resend ([MQTT-4.4.0-1]).
+    fn with_carry(carry: Option<SessionCarry>, resumable: bool) -> Self {
+        let keep_messages = carry.is_some() && resumable;
         Self {
             carry,
             keep_messages,
@@ -675,6 +662,9 @@ pub(crate) struct WriteSession {
     pub ack_timeout: Duration,
     /// [`crate::ConnectOptions::ack_stall_timeout`], at least `ack_timeout`; `None`: off.
     pub ack_stall_timeout: Option<Duration>,
+    /// The session outlives this connection (Clean Start 0, and the Session Expiry Interval in
+    /// force is above 0): unacknowledged QoS 1 publishes are session state, kept for a resend.
+    pub resumable: bool,
     /// With a Will configured: set when the last client handle was dropped, so the DISCONNECT
     /// asks the broker to publish the Will (0x04).
     pub will_on_drop: Option<Arc<AtomicBool>>,
@@ -709,7 +699,7 @@ where
     let shutdown_notify = session.shutdown_notify;
     let graceful_disconnect_timeout = session.graceful_disconnect_timeout;
     let mut waiters = SubUnsubWaiters::new();
-    let mut publish_waiters = PublishWaiters::with_carry(session.session_carry);
+    let mut publish_waiters = PublishWaiters::with_carry(session.session_carry, session.resumable);
     publish_waiters.aliases = crate::connection::topic_alias::OutboundTopicAliases::new(session.outbound_topic_aliases);
     publish_waiters.stats = session.stats;
     let mut ping_timer = keep_alive_ping_timer(session.keep_alive);

@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dropping the last `MqttClient` (clones and `Requester`s count) shuts the connection down like `shutdown()`, except that the broker still publishes the Will (DISCONNECT 0x04); before, the connection stayed open and reconnected for good. Keep a handle as long as you read the inbound sink. `MqttClient` is `#[must_use]`
 - Control characters (U+0001 to U+001F, U+007F to U+009F) and Unicode non-characters are refused in every string the client sends (`InvalidRequest`, `ClientIdError::DisallowedCharacter`, `AuthError::Provider` for a user name), as U+0000 already was: Mosquitto and HiveMQ close the connection over them (§1.5.4). Inbound strings with them are still delivered
 - A broker that sends a QoS 1 PUBLISH while it is owed the client's Receive Maximum of PUBACKs is disconnected with 0x93 (`ProtocolError::ReceiveMaximumExceeded`); the message is not delivered. Before, the client took every message. A PUBACK still waiting in the client's write buffer counts as sent, so on a stalled uplink the check can let such a message through
+- The Session Expiry Interval a broker answers in CONNACK is applied: with 0, unacknowledged QoS 1 publishes fail as `ConnectionLost` when the connection is lost instead of after the reconnect; above 0 with Clean Start 0 they are resent, though the client asked for no session
+- A client without a Client Identifier keeps the one the broker assigned for its reconnects instead of asking for a new one each time, and after a redirect asks the other server; `connect` accepts `clean_start(false)` without a client id, so such a session is resumed on reconnects
 
 ### Removed
 
@@ -34,7 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ShutdownError::ClientDropped`
 - `AppError::SubscribeRefused`, `AppError::UnsubscribeRefused`
 - `TransportError::ProxyRefused`, `AuthError::BadAuthenticationMethod`, `ProtocolError::ReceiveMaximumExceeded`, `ClientIdError::DisallowedCharacter`
-- `TestBroker::refuse_unsubscribe`, `UnsubscribeAckReason::is_success`
+- `SessionParams::client_id`, `SessionParams::session_expiry`
+- `TestBroker::refuse_unsubscribe`, `TestBroker::session_expiry`, `UnsubscribeAckReason::is_success`
 - `ConnectOptions::tcp_keepalive` with `TcpKeepalive` (idle, interval, retries; on Linux also `TCP_USER_TIMEOUT`), so a connection with MQTT Keep Alive off still notices a dead network path
 
 ### Fixed
@@ -44,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Requester::close` reports an unsubscribe the broker refused (`AppError::UnsubscribeRefused`) instead of `Ok(())`; the subscription remains and its messages reach the inbound sink
 - Broker text in error messages (Reason String, Server Reference) has its control characters escaped
 - `connect` refuses a host given to `HttpProxy::new` that is no host name or address, such as `proxy:3128` (`InvalidRequest`), instead of failing the name lookup on every attempt
+- `testing::TestBroker` honours Retain Handling (no retained messages with 2, or with 1 for a subscription that exists) and Retain As Published (forwarded messages keep RETAIN)
 - `testing::TestBroker` keeps to the client's Receive Maximum: further QoS 1 deliveries wait for a PUBACK ([MQTT-3.3.4-9])
 - An inbound PUBLISH (or a Will) whose Response Topic is empty or has a wildcard is a malformed packet (DISCONNECT 0x81) instead of reaching the application ([MQTT-3.3.2-14])
 - A successful CONNACK with Authentication Data to a client that sent no Authentication Method is a protocol error (DISCONNECT 0x82), like one naming a method ([MQTT-4.12.0-6])

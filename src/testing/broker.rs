@@ -18,9 +18,9 @@ use tokio_util::codec::FramedRead;
 use crate::Publish;
 use crate::codec::{
     Auth, AuthReasonCode, ConnectAck, ConnectAckReason, DecodedFrame, Disconnect, DisconnectReasonCode, Packet,
-    PublishAck, PublishAckReason, PublishDelivery, PublishMessage, PublishProperties, QoS, SubscribeAck,
-    SubscribeAckReason, UnsubscribeAck, UnsubscribeAckReason, UserProperties, UserProperty, V5Codec, WillMessage,
-    encode_publish,
+    PublishAck, PublishAckReason, PublishDelivery, PublishMessage, PublishProperties, QoS, RetainHandling,
+    SubscribeAck, SubscribeAckReason, UnsubscribeAck, UnsubscribeAckReason, UserProperties, UserProperty, V5Codec,
+    WillMessage, encode_publish,
 };
 use crate::util::topic_matches;
 
@@ -155,6 +155,8 @@ struct State {
     sessions: HashMap<String, Session>,
     /// Accept QoS 1 PUBLISHes without answering them (PUBACKs lost on the way).
     withhold_pubacks: bool,
+    /// Session Expiry Interval the broker answers every CONNECT with instead of the client's.
+    session_expiry: Option<u32>,
     /// Enhanced authentication: the method it accepts and how it answers.
     enhanced_auth: Option<(ByteString, AuthFn)>,
 }
@@ -290,6 +292,8 @@ struct Subscription {
     group: Option<ByteString>,
     qos: QoS,
     no_local: bool,
+    /// Forwarded messages keep their RETAIN flag ([MQTT-3.3.1-13]); otherwise it is 0.
+    retain_as_published: bool,
 }
 
 #[derive(Clone)]
@@ -562,6 +566,13 @@ impl TestBroker {
         lock(&self.shared).withhold_pubacks = withhold;
     }
 
+    /// Answers every following CONNECT with this Session Expiry Interval in CONNACK and keeps
+    /// sessions that long, whatever the client asked for, like a broker that caps or raises it
+    /// (§3.2.2.3.2). `None`: the client's value again.
+    pub fn session_expiry(&self, expiry: Option<Duration>) {
+        lock(&self.shared).session_expiry = expiry.map(|expiry| u32::try_from(expiry.as_secs()).unwrap_or(u32::MAX));
+    }
+
     /// Whether the broker keeps a session for the disconnected client `client_id`: it
     /// connected with a Session Expiry Interval above 0, and that interval has not run out.
     pub fn has_session(&self, client_id: &str) -> bool {
@@ -737,7 +748,8 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
         let resumed = kept.filter(|session| !connect.clean_start && !session.expired(tokio::time::Instant::now()));
         let mut conn = Conn::new(client_id.clone(), tx.clone(), task);
         conn.will = connect.will_message.clone();
-        conn.session_expiry = connect.session_expiry_interval;
+        let session_expiry = state.session_expiry;
+        conn.session_expiry = session_expiry.unwrap_or(connect.session_expiry_interval);
         conn.receive_max = connect
             .receive_max
             .map_or(usize::from(u16::MAX), |max| usize::from(max.get()));
@@ -750,6 +762,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                 .then(|| ByteString::from(format!("responses/{client_id}"))),
             auth_method: auth_method.clone(),
             auth_data,
+            session_expiry_interval: session_expiry,
             ..ConnectAck::default()
         }))));
         if let Some(session) = resumed {
@@ -847,7 +860,19 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                         } else {
                             SubscribeAckReason::GrantedQos1
                         });
-                        if group.is_none() {
+                        // Retain Handling (§3.8.3.1): 0 always, 1 only for a new subscription,
+                        // 2 never; a shared subscription gets none ([MQTT-3.8.4-4]).
+                        let existed = state.connections.get(&id).is_some_and(|conn| {
+                            conn.subscriptions
+                                .iter()
+                                .any(|sub| sub.filter == filter && sub.group == group)
+                        });
+                        let send_retained = match options.retain_handling {
+                            RetainHandling::AtSubscribe => true,
+                            RetainHandling::AtSubscribeNew => !existed,
+                            RetainHandling::NoAtSubscribe => false,
+                        };
+                        if group.is_none() && send_retained {
                             retained.extend(
                                 state
                                     .retained
@@ -867,6 +892,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                                 group,
                                 qos,
                                 no_local: options.no_local,
+                                retain_as_published: options.retain_as_published,
                             });
                         }
                     }
@@ -1085,6 +1111,9 @@ async fn write_loop(mut write: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<O
     let _ = write.shutdown().await;
 }
 
+/// A connection to deliver to, at a QoS, and whether RETAIN is kept (Retain As Published).
+type Target = (u64, QoS, bool);
+
 /// Delivers `delivery` to every matching subscription (one member per shared group) and
 /// updates the retained store. `from` is the publishing connection, for No Local.
 fn route(shared: &Shared, from: Option<u64>, delivery: Delivery) {
@@ -1099,44 +1128,44 @@ fn route(shared: &Shared, from: Option<u64>, delivery: Delivery) {
     let topic = delivery.message.topic.clone();
     // A shared subscription is its share name and its filter ([MQTT-4.8.2]): two filters in one
     // group are two subscriptions, each delivering a copy.
-    let mut groups: BTreeMap<(ByteString, ByteString), Vec<(u64, QoS)>> = BTreeMap::new();
+    let mut groups: BTreeMap<(ByteString, ByteString), Vec<Target>> = BTreeMap::new();
     let mut targets = Vec::new();
     for (id, conn) in &state.connections {
-        // Several matching subscriptions of one client: one copy at the highest QoS.
-        let mut best: Option<QoS> = None;
+        let mut best: Option<(QoS, bool)> = None;
         for sub in &conn.subscriptions {
             if !topic_matches(&sub.filter, &topic) || (sub.no_local && from == Some(*id)) {
                 continue;
             }
             match &sub.group {
-                Some(group) => groups
-                    .entry((group.clone(), sub.filter.clone()))
-                    .or_default()
-                    .push((*id, sub.qos)),
-                None => best = Some(best.map_or(sub.qos, |qos| qos.max(sub.qos))),
+                Some(group) => groups.entry((group.clone(), sub.filter.clone())).or_default().push((
+                    *id,
+                    sub.qos,
+                    sub.retain_as_published,
+                )),
+                None => best = merge_matches(best, sub),
             }
         }
-        if let Some(qos) = best {
-            targets.push((*id, qos));
+        if let Some((qos, rap)) = best {
+            targets.push((*id, qos, rap));
         }
     }
     for members in groups.values_mut() {
-        members.sort_by_key(|(id, _)| *id);
+        members.sort_by_key(|(id, _, _)| *id);
         let pick = state.shared_cursor % members.len();
         targets.push(members[pick]);
     }
     if !groups.is_empty() {
         state.shared_cursor += 1;
     }
-    // Forwarded as a live message: RETAIN only on deliveries caused by a subscribe.
-    let forward = |qos: QoS| Delivery {
+    // Forwarded as a live message: RETAIN only for Retain As Published ([MQTT-3.3.1-12/13]).
+    let forward = |qos: QoS, rap: bool| Delivery {
         qos: delivery.qos.min(qos),
-        retain: false,
+        retain: delivery.retain && rap,
         message: delivery.message.clone(),
     };
-    for (id, qos) in targets {
+    for (id, qos, rap) in targets {
         if let Some(conn) = state.connections.get_mut(&id) {
-            conn.deliver(forward(qos));
+            conn.deliver(forward(qos, rap));
         }
     }
     // Disconnected clients with a session keep their QoS 1 messages until they return
@@ -1144,18 +1173,25 @@ fn route(shared: &Shared, from: Option<u64>, delivery: Delivery) {
     let now = tokio::time::Instant::now();
     state.sessions.retain(|_, session| !session.expired(now));
     for session in state.sessions.values_mut() {
-        let best = session
+        let matching = session
             .subscriptions
             .iter()
-            .filter(|sub| sub.group.is_none() && topic_matches(&sub.filter, &topic))
-            .map(|sub| sub.qos)
-            .max();
-        if let Some(qos) = best
+            .filter(|sub| sub.group.is_none() && topic_matches(&sub.filter, &topic));
+        let best = matching.fold(None, merge_matches);
+        if let Some((qos, rap)) = best
             && delivery.qos.min(qos) == QoS::AtLeastOnce
         {
-            session.queued.push(forward(qos));
+            session.queued.push(forward(qos, rap));
         }
     }
+}
+
+/// Several matching subscriptions of one client deliver one copy: at the highest QoS, with
+/// RETAIN kept if any of them asks for it (the spec leaves this open).
+fn merge_matches(best: Option<(QoS, bool)>, sub: &Subscription) -> Option<(QoS, bool)> {
+    Some(best.map_or((sub.qos, sub.retain_as_published), |(qos, rap)| {
+        (qos.max(sub.qos), rap || sub.retain_as_published)
+    }))
 }
 
 /// `$share/<group>/<filter>` → `(Some(group), filter)`; anything else → `(None, filter)`.

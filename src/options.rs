@@ -378,7 +378,9 @@ impl ConnectOptions {
     /// Sets the MQTT client identifier sent in CONNECT.
     ///
     /// Use [`ClientId::try_new`] for a stable ID across process restarts, or
-    /// [`ClientId::from_prefix`] for a fresh random ID.
+    /// [`ClientId::from_prefix`] for a fresh random ID. Without one (only with [`crate::connect`];
+    /// the builder generates one) the broker assigns an ID, which the client keeps for its later
+    /// connections to that broker ([`SessionParams::client_id`](crate::SessionParams::client_id)).
     pub fn client_id(mut self, client_id: ClientId) -> Self {
         self.client_id = Some(client_id);
         self
@@ -417,7 +419,9 @@ impl ConnectOptions {
     ///
     /// `false` together with a non-zero [`Self::session_expiry`] makes the session outlive the
     /// connection: unacknowledged QoS 1 publishes are resent after a reconnect into it
-    /// ([MQTT-4.4.0-1]). Needs a stable [`Self::client_id`].
+    /// ([MQTT-4.4.0-1]). The session lives as long as its [`Self::client_id`]: a set one across
+    /// process restarts, one the broker assigned for the life of the driver. Some brokers
+    /// (EMQX) refuse a CONNECT with neither (0x85).
     pub fn clean_start(mut self, clean_start: bool) -> Self {
         self.clean_start = clean_start;
         self

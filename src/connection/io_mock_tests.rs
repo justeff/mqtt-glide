@@ -164,6 +164,7 @@ where
         inbound_activity: Arc::new(AtomicBool::new(false)),
         bench_inbound_publish_ack_counter: None,
         session_carry: None,
+        resumable: false,
         read_stop: StopSignal::new(),
         outbound_topic_aliases: 0,
         subscription_identifiers_available: true,

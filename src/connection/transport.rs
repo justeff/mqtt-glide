@@ -13,10 +13,7 @@ use tokio::time::timeout_at;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_util::codec::{FramedRead, FramedWrite};
 
-use super::handshake::{
-    ConnectCredentials, SessionParams, apply_connack, build_connect, distinct_v5_codecs_for_framed_halves,
-    on_auth_failure, resolve_client_id_str,
-};
+use super::handshake::{ConnectCredentials, SessionParams, apply_connack, build_connect, on_auth_failure};
 use super::redirect::ServerRedirect;
 use super::subscriptions::refuse_packet;
 use crate::auth::check_auth_data;
@@ -118,6 +115,7 @@ pub(crate) async fn establish_session_on<R, W>(
     framed_read: &mut FramedRead<R, V5Codec>,
     framed_write: &mut FramedWrite<W, V5Codec>,
     options: &ConnectOptions,
+    client_id: &str,
     credentials: &SharedCredentials,
     deadline: Instant,
     progress: &mut HandshakeProgress,
@@ -142,8 +140,8 @@ where
     if let Err(error) = connect_credentials.check() {
         return Err(auth_failed(ConnectionOutcome::Auth(error)).await);
     }
-    let client_id = resolve_client_id_str(options);
-    let mut connect = build_connect(options, &client_id, &connect_credentials);
+    let mut connect = build_connect(options, client_id, &connect_credentials);
+    let session_expiry = connect.session_expiry_interval;
     let mut exchange = match authenticator {
         Some(authenticator) => {
             match within_connect(deadline, options, "enhanced authentication", authenticator.start()).await? {
@@ -226,7 +224,7 @@ where
             .await?
             .map_err(map_connect_send_error)?;
     };
-    let session = match apply_connack(options.keep_alive, &ack) {
+    let session = match apply_connack(options.keep_alive, session_expiry, client_id, &ack) {
         Ok(session) => session,
         Err(outcome) => {
             // The broker refused the CONNECT; it closes the connection, nothing more is owed.
@@ -235,6 +233,14 @@ where
             return Err(auth_failed(outcome).await);
         }
     };
+    // A CONNECT without Client Identifier starts a new one ([MQTT-3.1.3-7]): no session can be
+    // present. Reconnecting into the same claim would loop, so this stops the driver.
+    if client_id.is_empty() && session.session_present {
+        let outcome = ConnectionOutcome::Application(crate::error::AppError::SessionPresentInconsistent(
+            "broker set Session Present = 1 for a CONNECT without Client Identifier".into(),
+        ));
+        return Err(refuse_after_connect(progress, framed_write, DisconnectReasonCode::ProtocolError, outcome).await);
+    }
     if let (Some(authenticator), Some(mut exchange)) = (authenticator, exchange) {
         // A broker that left the method out may never have run the exchange; `finish` would
         // then accept a client that was not authenticated with this method at all.
@@ -299,10 +305,10 @@ pub(crate) fn framed_halves<R: AsyncRead, W: AsyncWrite>(
     write_half: W,
     options: &ConnectOptions,
 ) -> (FramedRead<R, V5Codec>, FramedWrite<W, V5Codec>) {
-    let (read_codec, write_codec) = distinct_v5_codecs_for_framed_halves(options.max_packet_size.get());
+    // The outbound limit comes with the CONNACK (`apply_session_limits_to_codecs`).
     (
-        FramedRead::new(read_half, read_codec),
-        FramedWrite::new(write_half, write_codec),
+        FramedRead::new(read_half, V5Codec::new(options.max_packet_size.get(), 0)),
+        FramedWrite::new(write_half, V5Codec::new(0, 0)),
     )
 }
 
@@ -803,9 +809,17 @@ mod tests {
         let (read_half, write_half) = tcp_stream.into_split();
         let (mut read, mut write) = framed_halves(read_half, write_half, &options);
         let mut progress = HandshakeProgress::default();
-        establish_session_on(&mut read, &mut write, &options, &credentials, deadline, &mut progress)
-            .await
-            .expect("handshake");
+        establish_session_on(
+            &mut read,
+            &mut write,
+            &options,
+            "c",
+            &credentials,
+            deadline,
+            &mut progress,
+        )
+        .await
+        .expect("handshake");
 
         server.await.expect("server join");
         assert!(
@@ -847,11 +861,20 @@ mod tests {
         let (read_half, write_half) = tcp_stream.into_split();
         let (mut read, mut write) = framed_halves(read_half, write_half, &options);
         let mut progress = HandshakeProgress::default();
-        let err =
-            match establish_session_on(&mut read, &mut write, &options, &credentials, deadline, &mut progress).await {
-                Err(outcome) => outcome,
-                Ok(_) => panic!("CONNACK must time out"),
-            };
+        let err = match establish_session_on(
+            &mut read,
+            &mut write,
+            &options,
+            "c",
+            &credentials,
+            deadline,
+            &mut progress,
+        )
+        .await
+        {
+            Err(outcome) => outcome,
+            Ok(_) => panic!("CONNACK must time out"),
+        };
         match err {
             ConnectionOutcome::Transport(TransportError::Connection(message)) => {
                 assert!(message.contains("CONNACK timed out"), "unexpected message: {message}");
@@ -974,7 +997,7 @@ mod tests {
             max_packet_size: Some(1024),
             ..Default::default()
         };
-        let session = apply_connack(Duration::from_secs(60), &ack).expect("success");
+        let session = apply_connack(Duration::from_secs(60), 0, "", &ack).expect("success");
         apply_session_limits_to_codecs(&mut framed_write, &session);
 
         // Outbound capped by broker CONNACK ([MQTT-3.2.2-15]); this unit test starts with

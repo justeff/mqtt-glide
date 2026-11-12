@@ -1277,18 +1277,6 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     if inbound.is_closed() {
         return Err(ConnectError::Application(AppError::InboundSinkClosed));
     }
-    // [MQTT-3.1.3-7]: Clean Start = 0 with a Zero-length ClientID is a Protocol Error.
-    if !options.clean_start {
-        let empty_id = options
-            .client_id
-            .as_ref()
-            .is_none_or(|client_id| client_id.as_str().is_empty());
-        if empty_id {
-            return Err(ConnectError::Application(AppError::InvalidRequest(
-                "clean_start = false requires a non-empty client_id ([MQTT-3.1.3-7])".into(),
-            )));
-        }
-    }
     if let Some(will) = options.will_message.as_ref() {
         crate::connection::validate_will_message(will)?;
     }
@@ -1536,16 +1524,6 @@ mod tests {
         let (tx, _rx) = flume::bounded(1);
         let result = connect(options, AnonymousCredentials, NoReconnect, tx, NoopLifecycle);
         assert_eq!(result.is_ok(), valid, "{keepalive:?}");
-    }
-
-    #[test]
-    fn connect_rejects_clean_start_false_without_client_id() {
-        let url = BrokerUrl::parse("mqtt://127.0.0.1:9").expect("url");
-        let options = ConnectOptions::new(url).clean_start(false);
-        let (tx, _rx) = flume::bounded(1);
-        let err = connect(options, AnonymousCredentials, NoReconnect, tx, NoopLifecycle)
-            .expect_err("empty client id with clean_start=false");
-        assert!(matches!(err, ConnectError::Application(AppError::InvalidRequest(_))));
     }
 
     #[test]
@@ -4320,6 +4298,104 @@ mod tests {
 
         client.shutdown().await.expect("shutdown");
         let _ = run.await;
+    }
+
+    /// A client without a ClientID presents the one the broker assigned on its reconnects
+    /// ([MQTT-3.1.3-6]), and asks again once the broker refuses it (0x85).
+    #[tokio::test]
+    async fn an_assigned_client_id_is_kept_until_the_broker_refuses_it() {
+        let seen: Arc<tokio::sync::Mutex<Vec<(String, bool)>>> = Arc::default();
+        let seen_broker = Arc::clone(&seen);
+        let port = crate::connection::test_support::spawn_broker_loop(move |mut framed_read, mut framed_write| {
+            let seen = Arc::clone(&seen_broker);
+            async move {
+                let Some(Ok((DecodedFrame::Control(Packet::Connect(connect)), _))) = framed_read.next().await else {
+                    return;
+                };
+                let index = {
+                    let mut seen = seen.lock().await;
+                    seen.push((connect.client_id.to_string(), connect.clean_start));
+                    seen.len() - 1
+                };
+                let mut ack = ConnectAck::default();
+                match index {
+                    1 => ack.reason_code = crate::codec::ConnectAckReason::ClientIdentifierNotValid,
+                    _ if connect.client_id.is_empty() => {
+                        ack.assigned_client_id = Some(format!("srv-{index}").into());
+                    }
+                    _ => {}
+                }
+                if framed_write.send(Packet::ConnectAck(Box::new(ack))).await.is_err() {
+                    return;
+                }
+                if index >= 2 {
+                    while framed_read.next().await.is_some() {}
+                }
+            }
+        })
+        .await;
+        let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
+        let (tx, _rx) = flume::bounded::<InboundMessage>(4);
+        let (client, connection, mut phase) = connect(
+            ConnectOptions::new(url),
+            AnonymousCredentials,
+            ImmediateReconnect,
+            tx,
+            NoopLifecycle,
+        )
+        .expect("connect wiring");
+        let run = tokio::spawn(connection.run());
+
+        let connects = wait_for_connects(&seen, 3).await;
+        let ids: Vec<&str> = connects.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["", "srv-0", ""]);
+        let session = timeout(
+            Duration::from_secs(5),
+            phase.wait_for(|phase| matches!(phase, SessionPhase::Connected { .. })),
+        )
+        .await
+        .expect("connected")
+        .expect("phase")
+        .clone();
+        let SessionPhase::Connected { session, .. } = session else {
+            unreachable!()
+        };
+        assert_eq!(&*session.client_id, "srv-2");
+        client.shutdown().await.expect("shutdown");
+        let _ = run.await;
+    }
+
+    /// A broker that claims a session for a CONNECT without ClientID contradicts itself
+    /// ([MQTT-3.1.3-7]: it names a new one): the client stops instead of looping.
+    #[tokio::test]
+    async fn session_present_for_a_connect_without_client_id_stops_the_driver() {
+        let port = spawn_broker_once(|mut framed_read, mut framed_write| async move {
+            let mut ack = ConnectAck::default();
+            ack.session_present = true;
+            ack.assigned_client_id = Some("srv".into());
+            if accept_connect_send_connack_with(&mut framed_read, &mut framed_write, ack).await {
+                while framed_read.next().await.is_some() {}
+            }
+        })
+        .await;
+        let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
+        let (tx, _rx) = flume::bounded::<InboundMessage>(4);
+        let (_client, connection, _phase) = connect(
+            ConnectOptions::new(url).clean_start(false),
+            AnonymousCredentials,
+            ImmediateReconnect,
+            tx,
+            NoopLifecycle,
+        )
+        .expect("connect wiring");
+        let result = timeout(Duration::from_secs(5), connection.run()).await.expect("stops");
+        assert!(
+            matches!(
+                result,
+                Err(ConnectionOutcome::Application(AppError::SessionPresentInconsistent(_)))
+            ),
+            "{result:?}"
+        );
     }
 
     /// A ClientID the builder generates (no `client_id` set, Clean Start 0) is minted once and

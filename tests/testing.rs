@@ -1021,3 +1021,200 @@ async fn a_broker_within_the_receive_maximum_is_never_disconnected() {
     assert!(client.is_connected());
     assert_eq!(broker.connect_count(), 1, "no reconnect");
 }
+
+/// Retain Handling picks when retained messages come with a subscribe ([MQTT-3.3.1-9],
+/// [MQTT-3.3.1-11]; and per §3.3.1.3: with 1 only for a new subscription, Appendix B swaps
+/// that rule's cases). A marker published after the subscribe shows none came before it.
+#[tokio::test]
+async fn retain_handling_decides_which_subscribes_get_retained_messages() {
+    use mqtt_glide::RetainHandling;
+
+    let broker = TestBroker::start().await.expect("broker");
+    broker.publish(Publish::new("state/a", "kept").retain(true));
+    let (client, mut rx) = client(&broker.url(), "retained").await;
+    let mut subscribe_then_first = async |handling: RetainHandling| {
+        client
+            .subscribe([Subscription::new("state/#", QoS::AtMostOnce).retain_handling(handling)])
+            .await
+            .expect("subscribe");
+        broker.publish(Publish::new("state/marker", "m"));
+        let first = next(&mut rx).await;
+        if &*first.topic != "state/marker" {
+            assert_eq!(&*next(&mut rx).await.topic, "state/marker");
+        }
+        first.topic.to_string()
+    };
+    assert_eq!(
+        subscribe_then_first(RetainHandling::NoAtSubscribe).await,
+        "state/marker"
+    );
+    client.unsubscribe(["state/#"]).await.expect("unsubscribe");
+    assert_eq!(
+        subscribe_then_first(RetainHandling::AtSubscribeNew).await,
+        "state/a",
+        "new"
+    );
+    assert_eq!(
+        subscribe_then_first(RetainHandling::AtSubscribeNew).await,
+        "state/marker",
+        "exists already"
+    );
+    assert_eq!(subscribe_then_first(RetainHandling::AtSubscribe).await, "state/a");
+}
+
+/// Retain As Published keeps RETAIN on forwarded messages; without it they arrive with RETAIN 0
+/// ([MQTT-3.3.1-12], [MQTT-3.3.1-13]).
+#[tokio::test]
+async fn retain_as_published_keeps_the_retain_flag() {
+    let broker = TestBroker::start().await.expect("broker");
+    let (kept, mut kept_rx) = client(&broker.url(), "rap").await;
+    kept.subscribe([Subscription::new("live/#", QoS::AtMostOnce).retain_as_published(true)])
+        .await
+        .expect("subscribe");
+    let (plain, mut plain_rx) = client(&broker.url(), "plain").await;
+    plain.subscribe([("live/#", QoS::AtMostOnce)]).await.expect("subscribe");
+
+    broker.publish(Publish::new("live/a", "r").retain(true));
+    assert!(next(&mut kept_rx).await.retain);
+    assert!(!next(&mut plain_rx).await.retain);
+    broker.publish(Publish::new("live/b", "n"));
+    assert!(!next(&mut kept_rx).await.retain);
+    assert!(!next(&mut plain_rx).await.retain);
+}
+
+/// A broker that answers with Session Expiry 0 keeps no session, however long the client asked
+/// for; one that announces an interval keeps it.
+#[tokio::test]
+async fn the_broker_can_set_the_session_expiry() {
+    let broker = TestBroker::start().await.expect("broker");
+    broker.session_expiry(Some(Duration::ZERO));
+    let (short, _rx) = persistent_client(&broker.url(), "short").await;
+    short.shutdown().await.expect("shutdown");
+    broker.session_expiry(Some(Duration::from_secs(60)));
+    let (kept, _rx) = client(&broker.url(), "kept").await;
+    kept.shutdown().await.expect("shutdown");
+    tokio::time::timeout(WAIT, async {
+        while !broker.connected_clients().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both gone");
+    assert!(!broker.has_session("short"));
+    assert!(broker.has_session("kept"), "the broker's interval, not the client's 0");
+}
+
+/// A client without a Client Identifier keeps the one the broker assigned
+/// ([MQTT-3.1.3-6], [MQTT-3.1.3-7]): with Clean Start 0 its reconnect resumes that session and
+/// resends the unacknowledged publish with DUP, under the same id.
+#[tokio::test]
+async fn a_client_without_an_id_keeps_the_assigned_one_and_resumes_its_session() {
+    use mqtt_glide::{BrokerUrl, ConnectOptions, NoopLifecycle, SessionPhase};
+
+    let broker = TestBroker::start().await.expect("broker");
+    let options = ConnectOptions::new(BrokerUrl::parse(&broker.url()).expect("url"))
+        .clean_start(false)
+        .session_expiry(Some(Duration::from_secs(60)));
+    let (tx, _rx) = mpsc::channel(16);
+    let (client, connection, mut phase) = mqtt_glide::connect(
+        options,
+        mqtt_glide::AnonymousCredentials,
+        StandardReconnectPolicy::backoff(Duration::from_millis(20), Duration::from_millis(20)),
+        tx,
+        NoopLifecycle,
+    )
+    .expect("wiring");
+    let run = tokio::spawn(connection.run());
+    let connected = tokio::time::timeout(
+        WAIT,
+        phase.wait_for(|phase| matches!(phase, SessionPhase::Connected { .. })),
+    )
+    .await
+    .expect("connected")
+    .expect("phase")
+    .clone();
+    let SessionPhase::Connected { session: first, .. } = connected else {
+        unreachable!()
+    };
+    assert!(first.client_id.starts_with("test-broker-"), "{:?}", first.client_id);
+    assert!(!first.session_present);
+
+    broker.withhold_pubacks(true);
+    let publish = client
+        .start_publish(Publish::new("kept/a", "x").qos(QoS::AtLeastOnce))
+        .await
+        .expect("start");
+    broker.wait_for_publishes(1, WAIT).await;
+    broker.withhold_pubacks(false);
+    assert!(broker.drop_client(&first.client_id));
+
+    let resent = tokio::time::timeout(WAIT, publish.wait()).await.expect("answered");
+    assert!(resent.is_ok(), "{resent:?}");
+    let received = broker.received();
+    assert_eq!(received.len(), 2);
+    assert!(received[1].dup, "resent into the resumed session");
+    assert_eq!(received[1].client_id, &*first.client_id, "under the same id");
+    assert_eq!(broker.connect_count(), 2);
+    client.shutdown().await.expect("shutdown");
+    let _ = run.await;
+}
+
+/// The client keeps to the Session Expiry Interval the broker answers with (§3.2.2.3.2): one
+/// raised above the client's 0 makes a lost unacknowledged publish session state, resent with
+/// DUP after the reconnect ([MQTT-4.4.0-1]); one lowered to 0 makes it fail as lost.
+#[rstest::rstest]
+#[case::raised(None, Some(60), true)]
+#[case::lowered(Some(60), Some(0), false)]
+#[tokio::test]
+async fn the_session_expiry_from_the_connack_decides_the_resend(
+    #[case] asked: Option<u64>,
+    #[case] granted: Option<u64>,
+    #[case] resent: bool,
+) {
+    use mqtt_glide::SessionPhase;
+
+    let broker = TestBroker::start().await.expect("broker");
+    broker.session_expiry(granted.map(Duration::from_secs));
+    let (tx, _rx) = mpsc::channel(16);
+    let client = ClientBuilder::new(broker.url())
+        .expect("url")
+        .client_id("expiry")
+        .expect("client id")
+        .inbound_sink(tx)
+        .reconnect(StandardReconnectPolicy::backoff(
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        ))
+        .options(|options| {
+            options
+                .clean_start(false)
+                .session_expiry(asked.map(Duration::from_secs))
+        })
+        .connect()
+        .await
+        .expect("connect");
+    let phase = client.session_phase().borrow().clone();
+    let SessionPhase::Connected { session, .. } = phase else {
+        panic!("{phase:?}")
+    };
+    assert_eq!(session.session_expiry, Duration::from_secs(granted.unwrap_or(0)));
+
+    broker.withhold_pubacks(true);
+    let publish = client
+        .start_publish(Publish::new("expiry/a", "x").qos(QoS::AtLeastOnce))
+        .await
+        .expect("start");
+    broker.wait_for_publishes(1, WAIT).await;
+    broker.withhold_pubacks(false);
+    assert!(broker.drop_client("expiry"));
+    let outcome = tokio::time::timeout(WAIT, publish.wait()).await.expect("answered");
+    if resent {
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(broker.received()[1].dup);
+    } else {
+        let error = outcome.expect_err("lost");
+        assert_eq!(error.error, AppError::ConnectionLost);
+        assert!(broker.wait_for_connects(2, WAIT).await);
+        assert_eq!(broker.received().len(), 1, "nothing resent into a fresh session");
+    }
+}

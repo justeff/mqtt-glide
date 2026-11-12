@@ -17,8 +17,17 @@ use crate::options::ConnectOptions;
 pub struct SessionParams {
     /// `true` only when values came from a broker CONNACK (not a local placeholder).
     pub from_connack: bool,
+    /// The Client Identifier the session runs under: the configured one, or the one the broker
+    /// assigned to a client without one (§3.2.2.3.7), which the client keeps for its next
+    /// connections to that broker.
+    pub client_id: ByteString,
     /// Effective keep-alive after Server Keep Alive override (if any).
     pub keep_alive: Duration,
+    /// Session Expiry Interval in force: the broker's from CONNACK, else the one the client
+    /// asked for (§3.2.2.3.2). Zero: the session ends with the connection; `u32::MAX` seconds:
+    /// it never expires. Unacknowledged QoS 1 publishes are resent after a reconnect only when
+    /// it is above zero and Clean Start is 0.
+    pub session_expiry: Duration,
     /// Broker Shared Subscription Available flag from CONNACK.
     pub shared_subscription_available: bool,
     /// Broker Wildcard Subscription Available flag from CONNACK (`true` when the property is
@@ -230,7 +239,12 @@ fn keep_alive_secs(keep_alive: Duration) -> u16 {
 }
 
 /// Applies CONNACK properties onto local session parameters.
-pub(crate) fn apply_connack(client_keep_alive: Duration, ack: &ConnectAck) -> Result<SessionParams, ConnectionOutcome> {
+pub(crate) fn apply_connack(
+    client_keep_alive: Duration,
+    client_session_expiry: u32,
+    client_id: &str,
+    ack: &ConnectAck,
+) -> Result<SessionParams, ConnectionOutcome> {
     // Ping on the interval the broker was told, not the unrounded option: 1.9 s goes out as
     // 1 s, and pinging every 1.9 s would let the broker drop an idle client.
     let client_keep_alive = Duration::from_secs(u64::from(keep_alive_secs(client_keep_alive)));
@@ -247,8 +261,28 @@ pub(crate) fn apply_connack(client_keep_alive: Duration, ack: &ConnectAck) -> Re
         .map(|secs| Duration::from_secs(u64::from(secs)))
         .unwrap_or(client_keep_alive);
 
+    // The property is for a client that sent none (§3.2.2.3.7); one that sent an id keeps it.
+    let client_id = match ack.assigned_client_id.as_ref() {
+        Some(assigned) if !assigned.is_empty() && client_id.is_empty() => assigned.clone(),
+        Some(assigned) if !assigned.is_empty() => {
+            let assigned = crate::util::printable(assigned, super::BROKER_TEXT_MAX);
+            tracing::debug!(%assigned, "broker assigned a Client Identifier though one was sent");
+            ByteString::from(client_id)
+        }
+        _ => ByteString::from(client_id),
+    };
+    let session_expiry = ack.session_expiry_interval.unwrap_or(client_session_expiry);
+    if session_expiry != client_session_expiry {
+        tracing::debug!(
+            asked = client_session_expiry,
+            granted = session_expiry,
+            "broker set its own Session Expiry Interval"
+        );
+    }
     Ok(SessionParams {
         from_connack: true,
+        client_id,
+        session_expiry: Duration::from_secs(u64::from(session_expiry)),
         keep_alive,
         shared_subscription_available: ack.shared_subscription_available,
         wildcard_subscription_available: ack.wildcard_subscription_available,
@@ -309,27 +343,6 @@ pub(crate) fn session_expiry_secs(expiry: Option<Duration>) -> u32 {
         .unwrap_or(0)
 }
 
-/// Resolves the CONNECT client identifier string from options (empty if unset).
-pub(crate) fn resolve_client_id_str(options: &ConnectOptions) -> String {
-    options
-        .client_id
-        .as_ref()
-        .map(|client_id| client_id.as_str().to_owned())
-        .unwrap_or_default()
-}
-
-/// Builds the distinct [`crate::codec::V5Codec`] instances for each `Framed` half after
-/// `TcpStream::into_split()` — never a shared `Arc`.
-///
-/// `inbound_max` is the client Maximum Packet Size from CONNECT (0 = unlimited).
-/// The write half starts with unlimited outbound until CONNACK applies the broker limit.
-pub(crate) fn distinct_v5_codecs_for_framed_halves(inbound_max: u32) -> (crate::codec::V5Codec, crate::codec::V5Codec) {
-    (
-        crate::codec::V5Codec::new(inbound_max, 0),
-        crate::codec::V5Codec::new(0, 0),
-    )
-}
-
 /// Auth path: invalidate credentials (and the authenticator's material) on broker rejection only.
 pub(crate) async fn on_auth_failure(
     credentials: &crate::client::SharedCredentials,
@@ -349,6 +362,27 @@ pub(crate) async fn on_auth_failure(
 mod tests {
     use std::time::Duration;
 
+    use bytes::Bytes;
+    use nonzero_ext::nonzero;
+
+    use rstest::rstest;
+
+    use super::*;
+    use crate::codec::{ConnectAck, ConnectAckReason, QoS, RECEIVE_MAX_DEFAULT, WillMessage};
+    use crate::error::AppError;
+    use crate::options::{ConnectOptions, DEFAULT_RECEIVE_MAXIMUM};
+    use crate::tls::TlsConfig;
+    use crate::util::{BrokerUrl, ClientId};
+
+    /// The CONNECT client identifier from the options (empty if unset).
+    fn resolve_client_id_str(options: &ConnectOptions) -> String {
+        options
+            .client_id
+            .as_ref()
+            .map(|client_id| client_id.as_str().to_owned())
+            .unwrap_or_default()
+    }
+
     /// Every CONNACK refusal maps to the outcome of its kind: an authentication failure, or the
     /// refusal with its reason.
     #[test]
@@ -367,18 +401,6 @@ mod tests {
             assert_eq!(connack_failure_outcome(reason, None, None), expected, "{code:#x}");
         }
     }
-
-    use bytes::Bytes;
-    use nonzero_ext::nonzero;
-
-    use rstest::rstest;
-
-    use super::*;
-    use crate::codec::{ConnectAck, ConnectAckReason, QoS, RECEIVE_MAX_DEFAULT, WillMessage};
-    use crate::error::AppError;
-    use crate::options::{ConnectOptions, DEFAULT_RECEIVE_MAXIMUM};
-    use crate::tls::TlsConfig;
-    use crate::util::{BrokerUrl, ClientId};
 
     // ── CONNECT from ConnectOptions + credentials ─────────────────────────────
 
@@ -629,7 +651,7 @@ mod tests {
     fn apply_connack_server_keep_alive_overrides_client() {
         let client_keep_alive = Duration::from_secs(60);
         let ack = sample_connack();
-        let session = apply_connack(client_keep_alive, &ack).expect("success CONNACK");
+        let session = apply_connack(client_keep_alive, 0, "", &ack).expect("success CONNACK");
 
         assert!(session.from_connack);
         assert_eq!(
@@ -643,7 +665,7 @@ mod tests {
     #[test]
     fn apply_connack_captures_broker_limits() {
         let ack = sample_connack();
-        let session = apply_connack(Duration::from_secs(60), &ack).expect("success CONNACK");
+        let session = apply_connack(Duration::from_secs(60), 0, "", &ack).expect("success CONNACK");
 
         assert!(!session.shared_subscription_available);
         assert_eq!(session.max_packet_size, Some(1_048_576));
@@ -656,7 +678,7 @@ mod tests {
             response_info: Some("replies/c1".into()),
             ..sample_connack()
         };
-        let session = apply_connack(Duration::from_secs(60), &ack).expect("success CONNACK");
+        let session = apply_connack(Duration::from_secs(60), 0, "", &ack).expect("success CONNACK");
         assert_eq!(session.response_information.as_deref(), Some("replies/c1"));
     }
 
@@ -669,7 +691,7 @@ mod tests {
             (Duration::from_millis(500), Duration::ZERO),
             (Duration::from_secs(100_000), Duration::from_secs(u64::from(u16::MAX))),
         ] {
-            let session = apply_connack(configured, &ack).expect("success CONNACK");
+            let session = apply_connack(configured, 0, "", &ack).expect("success CONNACK");
             assert_eq!(session.keep_alive, effective, "keep_alive({configured:?})");
         }
     }
@@ -678,8 +700,22 @@ mod tests {
     fn apply_connack_keeps_client_keep_alive_when_server_absent() {
         let mut ack = sample_connack();
         ack.server_keep_alive = None;
-        let session = apply_connack(Duration::from_secs(60), &ack).expect("success CONNACK");
+        let session = apply_connack(Duration::from_secs(60), 0, "", &ack).expect("success CONNACK");
         assert_eq!(session.keep_alive, Duration::from_secs(60));
+    }
+
+    /// The id the client sent stays the session's, whatever a broker assigns besides; one it
+    /// assigns to a client without one is the session's.
+    #[test]
+    fn an_assigned_client_id_counts_only_for_a_client_without_one() {
+        let ack = ConnectAck {
+            assigned_client_id: Some("assigned".into()),
+            ..ConnectAck::default()
+        };
+        let session = apply_connack(Duration::from_secs(60), 0, "mine", &ack).expect("success CONNACK");
+        assert_eq!(session.client_id, "mine");
+        let session = apply_connack(Duration::from_secs(60), 0, "", &ack).expect("success CONNACK");
+        assert_eq!(session.client_id, "assigned");
     }
 
     // ── Auth classification ─────────────────────────────────────────────────

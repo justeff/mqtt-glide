@@ -104,6 +104,118 @@ async fn connack_redirect_is_followed_at_once() {
     target.abort();
 }
 
+/// A Client Identifier one server assigned belongs to that server: after a redirect the client
+/// asks the other server for its own instead of presenting a foreign one.
+#[tokio::test]
+async fn an_assigned_client_id_is_not_taken_to_the_redirect_target() {
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let (target_port, target) = spawn_peer_broker(move |broker| async move {
+        let mut session = broker.accept_session().await;
+        let connect = session.expect_connect().await;
+        let _ = seen_tx.send(connect.client_id.to_string());
+        session.send_connack_success().await;
+        session.hold().await;
+    })
+    .await;
+    let (port, origin) = spawn_peer_broker(move |broker| async move {
+        let mut session = broker.accept_session().await;
+        session.expect_connect().await;
+        session
+            .send_connack(ConnectAck {
+                assigned_client_id: Some("origin-assigned".into()),
+                ..ConnectAck::default()
+            })
+            .await;
+        disconnect_with_redirect(
+            &mut session,
+            DisconnectReasonCode::UseAnotherServer,
+            format!("127.0.0.1:{target_port}"),
+        )
+        .await;
+    })
+    .await;
+
+    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
+    let options = ConnectOptions::new(url)
+        .connect_timeout(Duration::from_secs(1))
+        .follow_server_redirects(true);
+    let (tx, _rx) = mpsc::channel::<InboundMessage>(4);
+    let (client, connection, _phase) =
+        connect(options, static_credentials(), NoReconnect, tx, NoopLifecycle).expect("wiring");
+    let run = tokio::spawn(connection.run());
+
+    let client_id = timeout(Duration::from_secs(5), seen_rx)
+        .await
+        .expect("CONNECT to the target in time")
+        .expect("target alive");
+    assert_eq!(client_id, "", "the origin's assigned id stays with the origin");
+
+    client.shutdown().await.expect("shutdown");
+    let _ = timeout(Duration::from_secs(5), run).await.expect("run join");
+    join_peer(origin).await;
+    target.abort();
+}
+
+/// A one-off redirect (0x9C) leaves the origin the client's server: the next connection to the
+/// origin presents the id it assigned, so the session there is resumed rather than abandoned.
+#[tokio::test]
+async fn a_temporary_redirect_keeps_the_origins_assigned_id_for_the_way_back() {
+    let (target_port, target) = spawn_peer_broker(move |broker| async move {
+        let mut session = broker.accept_session().await;
+        session.expect_connect().await;
+        session
+            .send_connack(ConnectAck {
+                reason_code: ConnectAckReason::ServerUnavailable,
+                ..ConnectAck::default()
+            })
+            .await;
+    })
+    .await;
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let (port, origin) = spawn_peer_broker(move |broker| async move {
+        let mut session = broker.accept_session().await;
+        session.expect_connect().await;
+        session
+            .send_connack(ConnectAck {
+                assigned_client_id: Some("origin-assigned".into()),
+                ..ConnectAck::default()
+            })
+            .await;
+        disconnect_with_redirect(
+            &mut session,
+            DisconnectReasonCode::UseAnotherServer,
+            format!("127.0.0.1:{target_port}"),
+        )
+        .await;
+        let mut back = broker.accept_session().await;
+        let connect = back.expect_connect().await;
+        let _ = seen_tx.send(connect.client_id.to_string());
+        back.send_connack_success().await;
+        back.hold().await;
+    })
+    .await;
+
+    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
+    let options = ConnectOptions::new(url)
+        .connect_timeout(Duration::from_secs(1))
+        .follow_server_redirects(true);
+    let (tx, _rx) = mpsc::channel::<InboundMessage>(4);
+    let (client, connection, _phase) =
+        connect(options, static_credentials(), Immediately, tx, NoopLifecycle).expect("wiring");
+    let run = tokio::spawn(connection.run());
+
+    let client_id = timeout(Duration::from_secs(5), seen_rx)
+        .await
+        .expect("CONNECT back to the origin in time")
+        .expect("origin alive");
+    assert_eq!(client_id, "origin-assigned");
+
+    client.shutdown().await;
+    let _ = timeout(Duration::from_secs(5), run).await.expect("run join");
+    origin.abort();
+    join_peer(target).await;
+}
+
 /// `ClientBuilder::connect` waits for the redirect target: the redirecting CONNACK of the
 /// first connection is no failed connect when it is followed.
 #[tokio::test]
