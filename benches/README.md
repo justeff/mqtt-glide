@@ -5,7 +5,7 @@ The two benchmark documents split like this:
 - [`BENCHMARKS.md`](../BENCHMARKS.md) — the published numbers, what each scenario measures, and the fairness rules for reading them.
 - **This file** — how to run the harness yourself: env knobs, broker backends, client caps, and the fairness constraints it enforces.
 
-Rebuild the generated blocks of [`BENCHMARKS.md`](../BENCHMARKS.md) and the detail pages in [`results/`](results/) with `python3 benches/render_benchmarks.py` (reads `target/bench-results/<run>/`; `--results`, `--out`, `--detail` override the paths). The run names and the full refresh command are listed under [Reproduce](../BENCHMARKS.md#reproduce).
+Rebuild the generated blocks of [`BENCHMARKS.md`](../BENCHMARKS.md) and the detail pages in [`results/`](results/) with `python3 benches/render_benchmarks.py` (reads `target/bench-results/<run>/`; `--results`, `--out`, `--detail` override the paths). [`run_all.sh`](run_all.sh) produces every run the page publishes; the run names and their settings are listed under [Reproduce](../BENCHMARKS.md#reproduce).
 
 The host, pinning and toolchain of the published numbers are in [Setup](../BENCHMARKS.md#setup).
 

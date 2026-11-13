@@ -240,36 +240,22 @@ The core cells on native Linux x86: Intel Core Ultra 7 258V, Fedora 44 (kernel 7
 
 ## Reproduce
 
-All published numbers come from one script run inside a Podman pod on the [host above](#host). The pod shares network and PID namespaces between the Mosquitto containers and the bench container, so the bench can pin the broker with `taskset` and connect over loopback.
+All published numbers come from [`benches/run_all.sh`](benches/run_all.sh) on the [host above](#host). It starts a Podman pod with tuned (1883) and stock (1884) Mosquitto and a Rust container that shares the pod's network and PID namespaces, so the bench can pin the broker with `taskset` and connect over loopback; it needs 12 CPUs (client 0-3, broker 4-7, publisher 8-11). Next to the results it writes `host.txt` (commit, toolchain, kernel, CPUs) and `run.log`, and packs them into `target/bench-results.tar.gz`.
 
 ```shell
-# pod with tuned (1883) and stock (1884) Mosquitto
-podman pod create --name glidebench --share net,ipc,uts,pid
-podman run -d --pod glidebench --name mosq \
-  -v ./benches/mosquitto/tuned.conf:/mosquitto/config/mosquitto.conf:ro eclipse-mosquitto:2.1.2-alpine
-podman run -d --pod glidebench --name mosqstock \
-  -v ./benches/mosquitto/stock.conf:/mosquitto/config/mosquitto.conf:ro eclipse-mosquitto:2.1.2-alpine
-
-# inside a Rust container in the same pod (--cap-add SYS_NICE), repository at /src
-taskset -a -p -c 4-7 $(pgrep -x mosquitto)
-cargo bench --no-run --features __bench,stats,flume,async-channel --bench mqtt_compare --bench ingress_fanin
-
-# one run, e.g. the peer comparison on the mock broker
-TOKIO_WORKER_THREADS=4 MQTT_COMPARE_BROKER=mock MQTT_COMPARE_QOS=0,1 MQTT_COMPARE_LOAD_MSGS=1000000 \
-MQTT_COMPARE_BROKER_CPUS=4-7 MQTT_COMPARE_PUBLISHER_CPUS=8-11 \
-MQTT_COMPARE_OUT=target/bench-results/peers-mock \
-  taskset -c 0-3 cargo bench --features __bench,stats --bench mqtt_compare
-
-python3 benches/render_benchmarks.py   # rewrites the blocks above and benches/results/*.md
+benches/run_all.sh                    # every run below; or name some: benches/run_all.sh peers-mock fanin
+python3 benches/render_benchmarks.py  # rewrites the blocks above and benches/results/*.md
 ```
 
-| Run (`target/bench-results/…`) | Settings on top of the line above |
+Every run uses 4 Tokio workers, QoS 0 and 1 and 1 000 000 messages unless noted:
+
+| Run (`target/bench-results/…`) | Settings |
 |---|---|
-| `peers-mock` | as shown |
-| `peers-mosquitto` | `MQTT_COMPARE_BROKER=external MQTT_COMPARE_BROKER_PORT=1883`, 200 000 messages |
-| `peers-mosquitto-stock` | `MQTT_COMPARE_BROKER=external MQTT_COMPARE_BROKER_PORT=1884`, 200 000 messages |
+| `peers-mock` | mock broker |
+| `peers-mosquitto` | tuned Mosquitto (`MQTT_COMPARE_BROKER=external MQTT_COMPARE_BROKER_PORT=1883`), 200 000 messages |
+| `peers-mosquitto-stock` | stock Mosquitto (port 1884), 200 000 messages |
 | `capped-mock` | QoS 1, `MQTT_COMPARE_MOCK_DELIVERY_INFLIGHT=32`, `MQTT_COMPARE_SCENARIOS=ingress_load,ingress_rate` |
 | `payload` | 500 000 messages, `MQTT_COMPARE_SCENARIOS=ingress_load,outbound_pipelined`, `MQTT_COMPARE_PAYLOADS=16,1024,16384` |
-| `fanin` | `cargo bench --features __bench,stats,flume,async-channel --bench ingress_fanin`, QoS 0 and 1, default matrix |
+| `fanin` | `ingress_fanin`, default matrix |
 
 The Mosquitto configs are [`benches/mosquitto/tuned.conf`](benches/mosquitto/tuned.conf) and [`benches/mosquitto/stock.conf`](benches/mosquitto/stock.conf); the stock one only drops the two flow-control lines, so it falls back to Mosquitto's defaults (inflight 20, 1000 queued).

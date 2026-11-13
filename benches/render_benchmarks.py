@@ -2,7 +2,7 @@
 """Render the generated parts of BENCHMARKS.md and the detail pages in benches/results/.
 
 Input is one results directory (default `target/bench-results`) with one subdirectory per
-bench run, named as in the refresh script in BENCHMARKS.md:
+bench run, named as in benches/run_all.sh:
 
   peers-mock, peers-mosquitto, peers-mosquitto-stock   mqtt_compare, all clients
   capped-mock                                          mqtt_compare, mock capping deliveries at 32
