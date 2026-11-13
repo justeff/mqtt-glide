@@ -8,7 +8,6 @@ license = "MIT OR Apache-2.0"
 readme = "README.md"
 description = "High-throughput MQTT 5 Tokio client with enqueue-before-ack and no app event loop"
 repository = "https://github.com/justeff/mqtt-glide"
-homepage = "https://github.com/justeff/mqtt-glide"
 documentation = "https://docs.rs/mqtt-glide"
 keywords = ["mqtt", "mqtt5", "tokio", "async", "client"]
 categories = ["network-programming", "asynchronous"]
