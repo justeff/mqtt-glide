@@ -52,6 +52,10 @@ pub enum BrokerUrlError {
     /// A `scheme://` other than `mqtt`, `mqtts`, `ssl`, `ws` or `wss`.
     #[error("mqtt broker URL scheme must be mqtt://, mqtts://, ssl://, ws:// or wss://")]
     UnsupportedScheme,
+    // New variants go last: the discriminants of the others are part of the public API.
+    /// A proxy URL with a path, query or fragment: it is `http://[user:password@]host[:port]`.
+    #[error("proxy URL must be http://[user:password@]host[:port], without a path, query or fragment")]
+    InvalidProxyUrl,
 }
 
 impl BrokerUrl {

@@ -44,7 +44,9 @@ impl HttpProxy {
     }
 
     /// Parses `http://[user:password@]host[:port]` (port defaults to 80; percent-escapes in
-    /// user and password are decoded). Only `http://` proxies are supported.
+    /// user and password are decoded). Only `http://` proxies are supported. A path, query or
+    /// fragment is refused ([`BrokerUrlError::InvalidProxyUrl`]; trailing `/`s are ignored), so
+    /// `/`, `?`, `#` and `\` in the user or password must be percent-encoded, as URLs require.
     pub fn parse(url: &str) -> Result<Self, BrokerUrlError> {
         // Schemes are case-insensitive (RFC 3986 §3.1), as in `BrokerUrl::parse`.
         let rest = url
@@ -53,6 +55,12 @@ impl HttpProxy {
             .map(|(_, rest)| rest)
             .ok_or(BrokerUrlError::UnsupportedProxyScheme)?;
         let rest = rest.trim_end_matches('/');
+        // The authority ends at the first `/`, `?` or `#` (RFC 3986 §3.2), and HTTP URL parsers
+        // treat `\` as `/` (WHATWG URL); a proxy URL has no path. Looking for the `@` past one
+        // would make whatever follows the host, and send the credentials there.
+        if rest.contains(['/', '?', '#', '\\']) {
+            return Err(BrokerUrlError::InvalidProxyUrl);
+        }
         let (userinfo, host_port) = match rest.rsplit_once('@') {
             Some((userinfo, host_port)) => (Some(userinfo), host_port),
             None => (None, rest),
@@ -163,6 +171,29 @@ mod tests {
             HttpProxy::parse("http://proxy:x").unwrap_err(),
             BrokerUrlError::InvalidPort
         );
+    }
+
+    /// The authority ends at the first `/`, `?` or `#` (RFC 3986 §3.2): an `@` after it must
+    /// not turn the rest into the host, which would send the credentials there. A proxy URL
+    /// has no path, so one is refused.
+    #[test]
+    fn credentials_never_go_to_a_host_after_the_path() {
+        for url in [
+            "http://u:pw@proxy/x@evil",
+            "http://u:pw@proxy:3128/x@evil:80",
+            "http://u:pw@proxy?x@evil",
+            "http://u:pw@proxy#x@evil",
+            "http://u:pw@proxy\\x@evil",
+            "http://proxy/x",
+        ] {
+            assert_eq!(
+                HttpProxy::parse(url).map(|proxy| proxy.host().to_owned()),
+                Err(BrokerUrlError::InvalidProxyUrl),
+                "{url}"
+            );
+        }
+        let trailing = HttpProxy::parse("http://u:pw@proxy:3128/").expect("trailing slash");
+        assert_eq!((trailing.host(), trailing.port()), ("proxy", 3128));
     }
 
     #[test]
