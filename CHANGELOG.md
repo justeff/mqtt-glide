@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-11-30
+
+### Added
+
+- `BrokerUrlError::InvalidProxyUrl`
+
+### Fixed
+
+- Closing a TLS or WebSocket transport after a protocol DISCONNECT is bounded, so a peer that stopped reading no longer keeps the driver from ending (after `shutdown()` too)
+- `subscribe()` answers a wildcard or shared filter the broker's CONNACK does not offer (Wildcard or Shared Subscription Available 0) with the reason code the broker would give (0xA2, 0x9E) in its place in the list and sends only the other filters, as the restore after a reconnect already did; before, the broker ended the whole connection over it. When no filter is left to send, there is no SUBACK, so the response has no Reason String or User Properties. A filter longer than 65 535 bytes still fails the whole call with `InvalidRequest`, even when it is one of those
+
+### Security
+
+- `HttpProxy::parse` refuses a path, query or fragment (`BrokerUrlError::InvalidProxyUrl`; trailing `/`s are still ignored): it took the last `@` anywhere in the URL, so `http://user:pw@proxy/x@evil` made `evil` the proxy and sent it the Basic credentials. A `/`, `?`, `#` or `\` in the user or password must be percent-encoded
+
 ## [0.5.2] - 2026-11-13
 
 ### Added
