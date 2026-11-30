@@ -4,6 +4,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Bench peer clients are exact-pinned on purpose: bumping one needs a full compare re-bench
+      # (see the dev-dependencies in Cargo.toml).
+      - dependency-name: mqtt5
+      - dependency-name: rumqttc-v5-next
     groups:
       cargo:
         patterns: ["*"]
@@ -11,6 +16,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # The ref names the Rust toolchain (stable, nightly, 1.88.0 for MSRV), not an action version.
+      - dependency-name: dtolnay/rust-toolchain
     groups:
       actions:
         patterns: ["*"]
