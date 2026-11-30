@@ -1,8 +1,17 @@
-# mqtt-glide
+<p align="center">
+  <img src="https://raw.githubusercontent.com/justeff/mqtt-glide/main/assets/banner.jpg" alt="mqtt-glide: the smooth, lightweight and reliable MQTT client" width="800">
+</p>
 
-[![crates.io](https://img.shields.io/crates/v/mqtt-glide.svg)](https://crates.io/crates/mqtt-glide)
-[![docs.rs](https://docs.rs/mqtt-glide/badge.svg)](https://docs.rs/mqtt-glide)
-[![license: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+<p align="center">
+  <a href="https://crates.io/crates/mqtt-glide"><img src="https://img.shields.io/crates/v/mqtt-glide.svg" alt="crates.io"></a>
+  <a href="https://docs.rs/mqtt-glide"><img src="https://docs.rs/mqtt-glide/badge.svg" alt="docs.rs"></a>
+  <a href="https://github.com/justeff/mqtt-glide/actions/workflows/ci.yml"><img src="https://github.com/justeff/mqtt-glide/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/crates/msrv/mqtt-glide.svg" alt="MSRV">
+  <a href="#license"><img src="https://img.shields.io/crates/l/mqtt-glide.svg" alt="license: MIT OR Apache-2.0"></a>
+  <a href="https://github.com/justeff/mqtt-glide/commits/main"><img src="https://img.shields.io/github/commit-activity/m/justeff/mqtt-glide.svg" alt="commit activity"></a>
+</p>
+
+# mqtt-glide
 
 An MQTT 5 client for Tokio. You connect once, get a cloneable handle, and publish and receive from your own tasks. There is no event loop your application has to poll.
 

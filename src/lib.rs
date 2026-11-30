@@ -38,6 +38,10 @@
 //!
 //! Crate overview: see the [repository README](https://github.com/justeff/mqtt-glide).
 //! Spec coverage: `CONFORMANCE.md` in the repository.
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/justeff/mqtt-glide/main/assets/icon.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/justeff/mqtt-glide/main/assets/icon.svg"
+)]
 
 #[cfg(not(any(feature = "tls-rustls-aws-lc", feature = "tls-rustls-ring")))]
 compile_error!("enable `tls-rustls-aws-lc` or `tls-rustls-ring`");

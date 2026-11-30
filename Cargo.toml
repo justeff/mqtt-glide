@@ -16,6 +16,7 @@ categories = ["network-programming", "asynchronous"]
 exclude = [
     "/.github/",
     "/.githooks/",
+    "/assets/",
     "/CHANGELOG.md",
     "/.gitignore",
     "/benches/",

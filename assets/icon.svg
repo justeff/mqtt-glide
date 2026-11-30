@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="mqtt-glide">
+  <rect width="64" height="64" rx="14" fill="#0E1A24"/>
+  <g fill="none" stroke="#22D3EE" stroke-linecap="round" stroke-width="5">
+    <path d="M10 22 C20 12 28 30 39 27.5"/>
+    <path d="M8 34 C18 24 27 40 38 34"/>
+    <path d="M12 46 C22 38 30 50 40 41.5"/>
+  </g>
+  <circle cx="49" cy="33" r="7" fill="#FB923C"/>
+</svg>
