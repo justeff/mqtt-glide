@@ -415,6 +415,10 @@ fn completed(
 /// [`Publish`]; [`MqttClient::publish_window`] pipelines bursts.
 ///
 /// Created by [`connect`], or by [`ClientBuilder`], which applies defaults and spawns the driver.
+///
+/// Dropping every clone does not request a shutdown: the driver keeps the connection (and
+/// reconnects, as its policy says) until [`MqttClient::shutdown`], a fatal error, or a policy
+/// that gives up. Call [`MqttClient::shutdown`] to end it gracefully.
 #[derive(Debug, Clone)]
 pub struct MqttClient {
     /// Shared sender replaced by the driver on each reconnect session (lock-free load).
@@ -1049,6 +1053,8 @@ impl MqttClient {
     /// Returns once shutdown is requested, not when the driver finished; await the
     /// [`Connection::run`] handle (or watch the session phase) for that. Connect / backoff
     /// phases stop at once.
+    ///
+    /// Dropping every clone of the client does not request it: the driver keeps running.
     pub async fn shutdown(&self) -> Result<(), AppError> {
         // Signalled via tokens, not the command channel, so a full channel cannot delay it.
         self.shutting_down.store(true, Ordering::Release);
