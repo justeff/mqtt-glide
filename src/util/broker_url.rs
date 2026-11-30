@@ -45,6 +45,9 @@ pub enum BrokerUrlError {
     /// authentication cannot tell from the separator, or one that is not UTF-8.
     #[error("proxy URL user name must be UTF-8 without ':'")]
     InvalidProxyCredentials,
+    /// A proxy URL with a path, query or fragment: it is `http://[user:password@]host[:port]`.
+    #[error("proxy URL must be http://[user:password@]host[:port], without a path, query or fragment")]
+    InvalidProxyUrl,
     /// A `ws://` / `wss://` path with characters an HTTP request target cannot carry
     /// (whitespace, control characters, non-ASCII) or a `#fragment`; percent-encode them.
     #[error("WebSocket path must be ASCII without spaces, control characters or a fragment")]
