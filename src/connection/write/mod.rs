@@ -1002,7 +1002,9 @@ where
                         );
                         // Close the Network Connection immediately ([MQTT-3.14.4-2]) before waiting
                         // for supervisor cancel (so typed read ProtocolError still wins).
-                        let _ = framed.close().await;
+                        // Bounded: a TLS or WebSocket close waits for a peer that may have stopped
+                        // reading, and the supervisor and `shutdown()` wait for this task.
+                        let _ = tokio::time::timeout(io::PENDING_DISCONNECT_BUDGET, framed.close()).await;
                         drop(framed);
                         cancel.cancelled().await;
                         return WriteOutcome::Cancelled;

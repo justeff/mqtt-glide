@@ -1214,6 +1214,70 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
     }
 }
 
+/// A transport whose close never completes (a TLS or WebSocket peer that stopped reading).
+struct StalledClose<W>(W);
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for StalledClose<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// Closing the transport after a protocol DISCONNECT is bounded: a close that never completes
+/// must not keep the write task (and with it the supervisor and `shutdown()`) waiting.
+#[tokio::test]
+async fn protocol_disconnect_does_not_wait_for_a_stalled_close() {
+    let (task_end, mut peer_end) = tokio::io::duplex(DUPLEX_BUFFER);
+    let framed = FramedWrite::new(StalledClose(task_end), V5Codec::with_max_packet_size(0));
+    let (sent_tx, sent_rx) = oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let mut first = [0u8; 1];
+        let _ = tokio::io::AsyncReadExt::read_exact(&mut peer_end, &mut first).await;
+        let _ = sent_tx.send(first[0]);
+        let mut rest = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut peer_end, &mut rest).await;
+    });
+    let harness = spawn_write_task(framed, WriteSessionOverrides::default());
+
+    harness
+        .control_tx
+        .send(ControlMessage::ProtocolDisconnect(DisconnectReasonCode::ProtocolError))
+        .await
+        .expect("protocol disconnect");
+    let first = timeout(Duration::from_secs(2), sent_rx)
+        .await
+        .expect("DISCONNECT on the wire")
+        .expect("peer alive");
+    assert_eq!(first >> 4, 14, "the DISCONNECT went out before the close");
+    // Let the write task reach the close before the supervisor cancels.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.cancel.cancel();
+    let outcome = timeout(Duration::from_secs(3), harness.join)
+        .await
+        .expect("the write task must give up on a close that never completes")
+        .expect("write join");
+    assert_eq!(outcome, WriteOutcome::Cancelled);
+    peer.abort();
+}
+
 /// PUBACKs that are already queued are all taken before the publishes parked behind the
 /// broker's Receive Maximum go out, so the freed slots share one write instead of one each.
 #[tokio::test]

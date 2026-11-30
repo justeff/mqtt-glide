@@ -346,8 +346,9 @@ where
 }
 
 /// Time allowed for a DISCONNECT the read task asked for when the session is already being
-/// torn down; the supervisor is waiting for this task.
-const PENDING_DISCONNECT_BUDGET: Duration = Duration::from_secs(1);
+/// torn down, and for closing the transport after a protocol DISCONNECT; the supervisor is
+/// waiting for this task.
+pub(super) const PENDING_DISCONNECT_BUDGET: Duration = Duration::from_secs(1);
 
 /// Best-effort DISCONNECT with `reason` at the end of a session: 0x82 for a
 /// [`WriteOutcome::BrokerViolation`] (§4.13), or the reason the read task queued for a packet it
@@ -576,7 +577,8 @@ where
             if let Err(outcome) = send_packet(framed, Packet::Disconnect(Disconnect::new(reason)), flush_abort).await {
                 return Some(outcome);
             }
-            let _ = framed.close().await;
+            // Bounded: a TLS or WebSocket close waits for a peer that may have stopped reading.
+            let _ = tokio::time::timeout(PENDING_DISCONNECT_BUDGET, framed.close()).await;
             if let FlushAbort::Hot { cancel, .. } = flush_abort {
                 cancel.cancelled().await;
             }
