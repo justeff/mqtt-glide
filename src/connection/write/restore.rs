@@ -115,6 +115,7 @@ impl RestoreRetry {
                     reply: None,
                     filters: filters.clone(),
                     id,
+                    refused_locally: Vec::new(),
                 },
             );
             let packet = Packet::Subscribe(Subscribe {

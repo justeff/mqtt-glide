@@ -8,8 +8,8 @@ use tokio_util::codec::FramedWrite;
 
 use crate::ack::PublishResponse;
 use crate::codec::{
-    EncodeError, Packet, PublishDelivery, PublishMessage, QoS, Subscribe, SubscriptionOptions, Unsubscribe, V5Codec,
-    topic_filter_bytes_invalid,
+    EncodeError, Packet, PublishDelivery, PublishMessage, QoS, Subscribe, SubscribeAckReason, SubscriptionOptions,
+    Unsubscribe, V5Codec, topic_filter_bytes_invalid,
 };
 use crate::connection::io_batch::MAX_IO_BATCH;
 use crate::connection::packet_id::InflightPots;
@@ -42,6 +42,8 @@ where
     pub(super) flush_abort: FlushAbort<'a>,
     /// CONNACK Subscription Identifiers Available.
     pub(super) subscription_identifiers_available: bool,
+    /// CONNACK Wildcard and Shared Subscription Available.
+    pub(super) filter_support: crate::connection::subscriptions::FilterSupport,
 }
 
 /// Result of [`dispatch_client_command`].
@@ -157,6 +159,7 @@ where
                         // One filter: the tests answer with a single reason code.
                         filters: vec![(ByteString::from_static("test/waiter"), SubscriptionOptions::default())],
                         id: None,
+                        refused_locally: Vec::new(),
                     },
                 );
             }
@@ -187,7 +190,12 @@ where
                 ctx.framed,
                 ctx.inflight,
                 ctx.waiters,
-                SubscribeRequest { filters, id, reply },
+                SubscribeRequest {
+                    filters,
+                    id,
+                    reply,
+                    filter_support: ctx.filter_support,
+                },
                 ctx.flush_abort,
             )
             .await?;
@@ -519,6 +527,31 @@ pub(super) struct SubscribeRequest {
     pub(super) filters: Vec<(ByteString, SubscriptionOptions)>,
     pub(super) id: Option<std::num::NonZeroU32>,
     pub(super) reply: SubscribeReply,
+    /// CONNACK Wildcard and Shared Subscription Available.
+    pub(super) filter_support: crate::connection::subscriptions::FilterSupport,
+}
+
+/// A subscribe request's filters with their options.
+type Filters = Vec<(ByteString, SubscriptionOptions)>;
+
+/// Splits off the filters `support` says the broker does not accept, with the reason code it
+/// would give and their position in `filters`.
+fn without_unoffered(
+    filters: Filters,
+    support: crate::connection::subscriptions::FilterSupport,
+) -> (Filters, Vec<(usize, SubscribeAckReason)>) {
+    if support == Default::default() {
+        return (filters, Vec::new());
+    }
+    let mut kept = Vec::with_capacity(filters.len());
+    let mut refused = Vec::new();
+    for (index, (filter, options)) in filters.into_iter().enumerate() {
+        match support.refusal(&filter) {
+            Some(reason) => refused.push((index, reason)),
+            None => kept.push((filter, options)),
+        }
+    }
+    (kept, refused)
 }
 
 pub(super) async fn handle_subscribe<W>(
@@ -531,12 +564,29 @@ pub(super) async fn handle_subscribe<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let SubscribeRequest { filters, id, reply } = request;
+    let SubscribeRequest {
+        filters,
+        id,
+        reply,
+        filter_support,
+    } = request;
     if reply.is_closed() {
         return Ok(());
     }
     if let Err(error) = validate_subscribe_request(&filters) {
         let _ = reply.send(Err(error));
+        return Ok(());
+    }
+    // A filter the broker said it does not offer would end the connection (DISCONNECT 0xA2,
+    // 0x9E): answer it here with the reason code the broker would give, as the restore does.
+    let (filters, refused_locally) = without_unoffered(filters, filter_support);
+    if filters.is_empty() {
+        // No SUBACK, so no broker Reason String or User Properties either.
+        let _ = reply.send(Ok(crate::ack::SubscribeResponse {
+            reasons: refused_locally.into_iter().map(|(_, reason)| reason).collect(),
+            reason_string: None,
+            user_properties: Default::default(),
+        }));
         return Ok(());
     }
 
@@ -554,6 +604,7 @@ where
             reply: Some(reply),
             filters: filters.clone(),
             id,
+            refused_locally,
         },
     );
 
@@ -588,6 +639,13 @@ pub(super) fn validate_subscribe_request(filters: &[(ByteString, SubscriptionOpt
         if filter.is_empty() {
             return Err(AppError::InvalidRequest(
                 "topic filter must be at least one character".into(),
+            ));
+        }
+        // A UTF-8 Encoded String carries at most 65 535 bytes (§1.5.4); checked here, not
+        // only by the encoder, so a filter answered locally cannot hide it.
+        if filter.len() > usize::from(u16::MAX) {
+            return Err(AppError::InvalidRequest(
+                "topic filter is longer than 65 535 bytes".into(),
             ));
         }
         if topic_filter_bytes_invalid(filter.as_bytes()) {

@@ -18,7 +18,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use mqtt_glide::Password;
 use mqtt_glide::codec::{
-    Connect, ConnectAck, DecodedFrame, Disconnect, Packet, PublishAck, PublishDelivery, PublishMessage, QoS,
+    Connect, ConnectAck, DecodedFrame, Disconnect, Packet, PublishAck, PublishDelivery, PublishMessage, QoS, Subscribe,
     SubscribeAck, V5Codec, encode_publish,
 };
 use mqtt_glide::{
@@ -295,6 +295,60 @@ impl PeerSession {
             reason_string: None,
         });
         let _ = self.write.send(ack).await;
+    }
+
+    /// The next SUBSCRIBE, skipping other packets; `None` once the connection ends.
+    pub async fn next_subscribe(&mut self) -> Option<Subscribe> {
+        loop {
+            match self.read.next().await? {
+                Ok((DecodedFrame::Control(Packet::Subscribe(subscribe)), _)) => return Some(subscribe),
+                Ok(_) => {}
+                Err(error) => panic!("peer read failed: {error:?}"),
+            }
+        }
+    }
+
+    /// Grants every filter of `subscribe` at QoS 1.
+    pub async fn grant_qos1(&mut self, subscribe: &Subscribe) {
+        self.write
+            .send(Packet::SubscribeAck(SubscribeAck {
+                packet_id: subscribe.packet_id,
+                status: vec![SubscribeAckReason::GrantedQos1; subscribe.topic_filters.len()],
+                properties: Default::default(),
+                reason_string: None,
+            }))
+            .await
+            .expect("peer send SUBACK");
+    }
+
+    /// Sends a QoS 1 PUBLISH on `topic` and reads up to its PUBACK, handing every SUBSCRIBE
+    /// read on the way to `on_subscribe`. The client reads in order, so the PUBACK proves it
+    /// has handled everything the peer sent before.
+    pub async fn publish_qos1_barrier(&mut self, topic: &str, packet_id: u16, mut on_subscribe: impl FnMut(Subscribe)) {
+        let delivery = PublishDelivery {
+            dup: false,
+            retain: false,
+            qos: QoS::AtLeastOnce,
+            packet_id: NonZeroU16::new(packet_id),
+        };
+        encode_publish(
+            &PublishMessage::new(topic.to_owned(), "barrier"),
+            delivery,
+            0,
+            self.write.write_buffer_mut(),
+        )
+        .expect("encode PUBLISH");
+        self.write.flush().await.expect("flush");
+        loop {
+            match self.read.next().await {
+                Some(Ok((DecodedFrame::Control(Packet::PublishAck(ack)), _))) if ack.packet_id.get() == packet_id => {
+                    return;
+                }
+                Some(Ok((DecodedFrame::Control(Packet::Subscribe(subscribe)), _))) => on_subscribe(subscribe),
+                Some(Ok(_)) => {}
+                other => panic!("peer expected PUBACK {packet_id}, got {other:?}"),
+            }
+        }
     }
 
     /// Keep the TCP session open until the test aborts the peer task.

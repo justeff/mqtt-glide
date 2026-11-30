@@ -328,6 +328,7 @@ async fn shutdown_fail_all_waiters_releases_subscribe_unsubscribe_and_publish() 
             reply: Some(subscribe_tx),
             filters: vec![(filter(), SubscriptionOptions::default())],
             id: None,
+            refused_locally: Vec::new(),
         },
     );
     let retry_id = inflight.alloc_subscribe().expect("alloc restore retry");
@@ -337,6 +338,7 @@ async fn shutdown_fail_all_waiters_releases_subscribe_unsubscribe_and_publish() 
             reply: None,
             filters: vec![(filter(), SubscriptionOptions::default())],
             id: None,
+            refused_locally: Vec::new(),
         },
     );
     let unsubscribe_id = inflight.alloc_subscribe().expect("alloc unsubscribe");
@@ -394,6 +396,19 @@ fn validate_subscribe_request_rejects_no_local_on_shared_filter() {
     )];
     let err = validate_subscribe_request(&filters).expect_err("no_local on $share must fail");
     assert!(matches!(err, AppError::InvalidRequest(_)));
+}
+
+/// A filter over the 65 535 bytes of a UTF-8 Encoded String fails the whole request before any
+/// filter is answered locally, so a wildcard on a broker without wildcard support cannot hide it.
+#[test]
+fn validate_subscribe_request_rejects_an_oversized_filter() {
+    let long = ByteString::from(format!("{}/#", "a".repeat(usize::from(u16::MAX))));
+    let filters = vec![
+        (ByteString::from_static("ok"), SubscriptionOptions::default()),
+        (long, SubscriptionOptions::default()),
+    ];
+    let err = validate_subscribe_request(&filters).expect_err("oversized filter must fail");
+    assert!(matches!(err, AppError::InvalidRequest(_)), "{err:?}");
 }
 
 /// QoS 2 subscriptions would let the broker deliver QoS 2 PUBLISHes, which the read task

@@ -235,7 +235,10 @@ macro_rules! ack_response {
 }
 
 ack_response!(
-    /// Result of [`MqttClient::subscribe`](crate::MqttClient::subscribe): the SUBACK.
+    /// Result of [`MqttClient::subscribe`](crate::MqttClient::subscribe): one reason code per
+    /// filter, from the broker's SUBACK or, for a filter the CONNACK says the broker does not
+    /// accept, given by the client without asking. The Reason String and User Properties are
+    /// the SUBACK's, so they are absent when no filter was sent.
     SubscribeResponse,
     SubscribeAckReason
 );

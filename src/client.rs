@@ -925,12 +925,19 @@ impl MqttClient {
         pipe.drain().await
     }
 
-    /// Subscribes to one or more topic filters and returns the SUBACK: **per-filter** reason
-    /// codes plus the broker's Reason String and User Properties
+    /// Subscribes to one or more topic filters and returns **per-filter** reason codes plus
+    /// the broker's Reason String and User Properties from its SUBACK
     /// ([`SubscribeResponse`](crate::SubscribeResponse), which reads like the reason list).
     ///
     /// Reason codes are not collapsed to a single bool — callers must inspect each entry
     /// (e.g. [`SubscribeAckReason::NotAuthorized`](crate::SubscribeAckReason::NotAuthorized) vs granted QoS).
+    ///
+    /// A filter the broker's CONNACK says it does not accept (Wildcard or Shared Subscription
+    /// Available 0) is not sent: the broker would end the connection over it. It gets the
+    /// reason code the broker would give
+    /// ([`WildcardSubscriptionsNotSupported`](crate::SubscribeAckReason::WildcardSubscriptionsNotSupported),
+    /// [`SharedSubscriptionNotSupported`](crate::SubscribeAckReason::SharedSubscriptionNotSupported))
+    /// in its place in the list, and the other filters go out as usual.
     ///
     /// Accepts any [`IntoIterator`] of values convertible to [`Subscription`] — for example
     /// `[("topic", QoS::AtLeastOnce)]`, `[Subscription::new(...)]`, or a `Vec`.

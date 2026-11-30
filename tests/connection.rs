@@ -15,7 +15,7 @@ use std::num::NonZeroU16;
 
 use futures_util::{SinkExt, StreamExt};
 use mqtt_glide::Password;
-use mqtt_glide::codec::{ConnectAck, DecodedFrame, Packet, PublishDelivery, encode_publish};
+use mqtt_glide::codec::{ConnectAck, DecodedFrame, Packet, PublishDelivery, SubscribeAckReason, encode_publish};
 use mqtt_glide::{
     AuthError, ClientId, ConnectAckReason, ConnectOptions, ConnectionOutcome, DEFAULT_MAX_PACKET_SIZE,
     DisconnectReasonCode, InboundMessage, NoopLifecycle, ProtocolError, Publish, PublishMessage, QoS, SessionPhase,
@@ -405,6 +405,86 @@ async fn lost_session_resubscribes_on_reconnect() {
 
     started.shutdown().await;
     peer.abort();
+}
+
+/// A broker that does not offer wildcard (or shared) subscriptions in its CONNACK treats such a
+/// SUBSCRIBE as a protocol error and ends the connection. `subscribe()` answers those filters
+/// itself with the reason code the broker would give, as the restore does, sends only the
+/// others, and the connection stays up.
+#[tokio::test]
+async fn subscribe_refuses_filters_the_broker_does_not_offer() {
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let (port, peer) = spawn_peer_broker(move |broker| async move {
+        let mut session = broker.accept_session().await;
+        session.expect_connect().await;
+        session
+            .send_connack(ConnectAck {
+                wildcard_subscription_available: false,
+                shared_subscription_available: false,
+                ..ConnectAck::default()
+            })
+            .await;
+        let subscribe = session.next_subscribe().await.expect("SUBSCRIBE");
+        session.grant_qos1(&subscribe).await;
+        let sent: Vec<String> = subscribe.topic_filters.iter().map(|(f, _)| f.to_string()).collect();
+        let _ = sent_tx.send(sent);
+        // The call with only refused filters sends nothing: the next packet is the DISCONNECT
+        // of the shutdown at the end of the test.
+        session
+            .expect_disconnect(DisconnectReasonCode::NormalDisconnection)
+            .await;
+    })
+    .await;
+
+    let (tx, _rx) = mpsc::channel(4);
+    let started = TestClient::connected(
+        local_options(port, "no-wildcards"),
+        static_credentials(),
+        quick_retry(),
+        tx,
+    )
+    .await;
+    let response = started
+        .client
+        .subscribe([
+            ("sensors/+/temp", QoS::AtLeastOnce),
+            ("sensors/1/temp", QoS::AtLeastOnce),
+            ("$share/group/jobs", QoS::AtLeastOnce),
+        ])
+        .await
+        .expect("subscribe");
+    assert_eq!(
+        response.reasons,
+        [
+            SubscribeAckReason::WildcardSubscriptionsNotSupported,
+            SubscribeAckReason::GrantedQos1,
+            SubscribeAckReason::SharedSubscriptionNotSupported,
+        ]
+    );
+    let sent = timeout(Duration::from_secs(2), sent_rx)
+        .await
+        .expect("in time")
+        .expect("peer alive");
+    assert_eq!(sent, ["sensors/1/temp"], "only the offered filter goes to the broker");
+
+    // A call with only refused filters sends nothing at all.
+    let response = started
+        .client
+        .subscribe([("sensors/#", QoS::AtMostOnce)])
+        .await
+        .expect("subscribe");
+    assert_eq!(
+        response.reasons,
+        [SubscribeAckReason::WildcardSubscriptionsNotSupported]
+    );
+    assert_eq!(response.reason_string, None, "no SUBACK, so no broker Reason String");
+    assert!(started.client.is_connected(), "the connection stays up");
+
+    started.shutdown().await;
+    timeout(Duration::from_secs(3), peer)
+        .await
+        .expect("peer done")
+        .expect("nothing but the DISCONNECT followed the one SUBSCRIBE");
 }
 
 /// A QoS 1 publish the broker answers with a DISCONNECT each time (an ACL refusal) is given up

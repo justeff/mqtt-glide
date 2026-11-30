@@ -112,12 +112,33 @@ pub(super) fn complete_subscribe_ack(
     if let Ok(mut registry) = subscription_registry.write() {
         apply_subscribe_ack_to_registry(&mut registry, &pending.filters, pending.id, &ack.status);
     }
+    let reasons = merge_local_refusals(ack.status, pending.refused_locally);
     let _ = reply.send(Ok(crate::ack::SubscribeResponse {
-        reasons: ack.status,
+        reasons,
         reason_string: ack.reason_string,
         user_properties: ack.properties,
     }));
     Ok(())
+}
+
+/// Puts the filters answered without the broker back where the caller listed them, in one pass.
+fn merge_local_refusals(
+    broker: Vec<crate::codec::SubscribeAckReason>,
+    local: Vec<(usize, crate::codec::SubscribeAckReason)>,
+) -> Vec<crate::codec::SubscribeAckReason> {
+    if local.is_empty() {
+        return broker;
+    }
+    let mut merged = Vec::with_capacity(broker.len() + local.len());
+    let mut broker = broker.into_iter();
+    let mut local = local.into_iter().peekable();
+    while let Some(next) = match local.next_if(|(index, _)| *index == merged.len()) {
+        Some((_, reason)) => Some(reason),
+        None => broker.next().or_else(|| local.next().map(|(_, reason)| reason)),
+    } {
+        merged.push(next);
+    }
+    merged
 }
 
 /// Completes an outbound unsubscribe waiter when `ack_generation` matches the write task generation.
@@ -270,5 +291,30 @@ pub(super) fn app_error_from_write_outcome(outcome: &WriteOutcome) -> AppError {
         WriteOutcome::Cancelled | WriteOutcome::Shutdown => AppError::ConnectionLost,
         #[cfg(test)]
         WriteOutcome::StubExit => AppError::CommandChannelClosed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_local_refusals;
+    use crate::codec::SubscribeAckReason::{
+        GrantedQos0 as G0, GrantedQos1 as G1, SharedSubscriptionNotSupported as Shared,
+        WildcardSubscriptionsNotSupported as Wild,
+    };
+
+    /// Local refusals land at the positions the caller listed them, before, between and after
+    /// the broker's answers.
+    #[test]
+    fn local_refusals_keep_the_callers_order() {
+        assert_eq!(merge_local_refusals(vec![G0, G1], Vec::new()), [G0, G1]);
+        assert_eq!(
+            merge_local_refusals(vec![G1], vec![(0, Wild), (2, Shared)]),
+            [Wild, G1, Shared]
+        );
+        assert_eq!(
+            merge_local_refusals(vec![G0, G1], vec![(1, Wild), (2, Wild)]),
+            [G0, Wild, Wild, G1]
+        );
+        assert_eq!(merge_local_refusals(vec![G0], vec![(1, Shared)]), [G0, Shared]);
     }
 }
