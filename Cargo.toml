@@ -17,6 +17,8 @@ exclude = [
     "/.github/",
     "/.githooks/",
     "/assets/",
+    "/deny.toml",
+    "/SECURITY.md",
     "/CHANGELOG.md",
     "/.gitignore",
     "/benches/",
