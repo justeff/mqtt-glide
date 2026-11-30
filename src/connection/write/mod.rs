@@ -284,6 +284,9 @@ pub(super) struct PendingSubscribe {
     pub(super) filters: Vec<(ByteString, SubscriptionOptions)>,
     /// Subscription Identifier the SUBSCRIBE carried (kept in the registry for resubscribe).
     pub(super) id: Option<std::num::NonZeroU32>,
+    /// Filters of the caller's list answered without the broker: (position, reason); merged
+    /// into the SUBACK's reason codes for the reply.
+    pub(super) refused_locally: Vec<(usize, crate::codec::SubscribeAckReason)>,
 }
 
 pub(super) struct PendingUnsubscribe {
@@ -648,6 +651,7 @@ where
     let read_stop = session.read_stop;
     let pending_acks = shared.pending_acks();
     let subscription_identifiers_available = session.subscription_identifiers_available;
+    let session_filter_support = session.filter_support;
     let mut restore = restore::RestoreRetry::new(&subscription_registry, session.ack_timeout, session.filter_support);
     let mut awaiting_pingresp = false;
     let generation = session.generation;
@@ -1299,6 +1303,7 @@ where
                         publish_limits,
                         flush_abort,
                         subscription_identifiers_available,
+                        filter_support: session_filter_support,
                     },
                     true, // primary recv path coalesces ready PUBLISHes
                 )
