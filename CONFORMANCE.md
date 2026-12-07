@@ -413,7 +413,7 @@ covered by the statement that binds the client.
 | Statement | Status | Evidence |
 |---|---|---|
 | **[MQTT-6.0.0-1]** MQTT Control Packets MUST be sent in WebSocket binary data frames. If any other type of data frame is received the recipient MUST close the Network Connection. | ✅ tested | `text_frame_is_a_protocol_error` (src/connection/websocket.rs)<br>`writes_go_out_as_one_binary_frame_per_flush` (src/connection/websocket.rs) |
-| **[MQTT-6.0.0-2]** A single WebSocket data frame can contain multiple or partial MQTT Control Packets. The receiver MUST NOT assume that MQTT Control Packets are aligned on WebSocket frame boundaries. | ✅ tested | `frames_read_as_one_byte_stream` (src/connection/websocket.rs) |
+| **[MQTT-6.0.0-2]** A single WebSocket data frame can contain multiple or partial MQTT Control Packets. The receiver MUST NOT assume that MQTT Control Packets are aligned on WebSocket frame boundaries. | ✅ tested | `a_large_write_is_split_into_frames_of_the_limit` (src/connection/websocket.rs)<br>`frames_read_as_one_byte_stream` (src/connection/websocket.rs) |
 | **[MQTT-6.0.0-3]** The Client MUST include “mqtt” in the list of WebSocket Sub Protocols it offers. | ✅ tested | `frames_read_as_one_byte_stream` (src/connection/websocket.rs)<br>`server_without_mqtt_subprotocol_is_refused` (src/connection/websocket.rs) |
 | **[MQTT-6.0.0-4]** The WebSocket Subprotocol name selected and returned by the Server MUST be “mqtt”. | — server obligation | src/connection/websocket.rs |
 

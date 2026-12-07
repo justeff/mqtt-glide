@@ -5,7 +5,7 @@
 //!   one ([MQTT-6.0.0-2]). Any other data frame is a protocol error ([MQTT-6.0.0-1]);
 //!   a Close frame reads as end of stream.
 //! - Writes are collected and go out as **one binary frame per flush**, so the write task's
-//!   batching carries over to the WebSocket layer.
+//!   batching carries over to the WebSocket layer; a frame carries at most 64 KiB.
 //! - The client offers the `mqtt` subprotocol and requires the server to select it
 //!   ([MQTT-6.0.0-3], [MQTT-6.0.0-4]).
 
@@ -29,8 +29,8 @@ use crate::options::ConnectOptions;
 /// WebSocket subprotocol for MQTT ([MQTT-6.0.0-3]).
 const SUBPROTOCOL: &str = "mqtt";
 
-/// Collected writes are flushed early once this many bytes are pending, so a long burst
-/// does not build one huge frame.
+/// The most a frame carries: collected writes go out early once this many bytes are
+/// pending, so neither a long burst nor one large packet builds a huge frame.
 const MAX_PENDING_WRITE: usize = 64 * 1024;
 
 /// The URI of the upgrade request, which also gives its `Host` header. Over TLS with
@@ -178,8 +178,10 @@ where
         if this.write.len() >= MAX_PENDING_WRITE {
             ready!(this.poll_send_pending(cx))?;
         }
-        this.write.extend_from_slice(buf);
-        Poll::Ready(Ok(buf.len()))
+        // At most up to the limit: the caller writes the rest after the next frame went out.
+        let taken = buf.len().min(MAX_PENDING_WRITE - this.write.len());
+        this.write.extend_from_slice(&buf[..taken]);
+        Poll::Ready(Ok(taken))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -346,7 +348,47 @@ mod tests {
         let Message::Binary(frame) = frame else {
             panic!("expected a binary frame, got {frame:?}");
         };
-        assert_eq!(frame.len(), 80 * 1024, "the bytes pending when the limit was reached");
+        assert_eq!(
+            frame.len(),
+            MAX_PENDING_WRITE,
+            "the bytes pending when the limit was reached"
+        );
+    }
+
+    /// One write larger than the limit (a big PUBLISH) goes out as frames of at most 64 KiB,
+    /// which together carry the bytes in order ([MQTT-6.0.0-2]).
+    #[tokio::test]
+    async fn a_large_write_is_split_into_frames_of_the_limit() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let port = server(Some("mqtt"), move |mut ws| {
+            Box::pin(async move {
+                let mut frames = Vec::new();
+                let mut total = 0;
+                while total < 200 * 1024 {
+                    let Some(Ok(Message::Binary(frame))) = ws.next().await else {
+                        break;
+                    };
+                    total += frame.len();
+                    frames.push(frame);
+                }
+                let _ = tx.send(frames);
+            })
+        })
+        .await;
+        let mut stream = connect(port).await.expect("handshake");
+        let payload: Vec<u8> = (0..200 * 1024).map(|i| (i % 251) as u8).collect();
+        stream.write_all(&payload).await.expect("write");
+        stream.flush().await.expect("flush");
+        let frames = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("server saw the frames")
+            .expect("server result");
+        assert!(
+            frames.iter().all(|frame| frame.len() <= MAX_PENDING_WRITE),
+            "frame sizes: {:?}",
+            frames.iter().map(Bytes::len).collect::<Vec<_>>()
+        );
+        assert_eq!(frames.concat(), payload);
     }
 
     /// Shutdown sends what is still pending, then closes the WebSocket with a Close frame.

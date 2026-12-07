@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A successful CONNACK with Authentication Data to a client that sent no Authentication Method is a protocol error (DISCONNECT 0x82), like one naming a method ([MQTT-4.12.0-6])
 - `connect` refuses a Will whose User Properties make it longer than a CONNECT can carry (`InvalidRequest`) instead of failing every attempt with a protocol error; a CONNECT that cannot be encoded stops the driver instead of being retried
 - An outbound Topic Alias holds its own copy of the topic: a bridge that republishes inbound messages no longer keeps each inbound PUBLISH (payload included) in memory for as long as its topic stays bound
+- Over WebSocket a large packet goes out in frames of at most 64 KiB, as the burst limit already promised, instead of one frame as large as the packet that a server's frame limit could refuse
 
 ## [0.5.3] - 2026-11-30
 
