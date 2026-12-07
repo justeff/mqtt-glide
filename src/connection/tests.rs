@@ -1925,13 +1925,7 @@ async fn session_start_sets_watch_connected_and_allows_qos0() {
     let run = tokio::spawn(connection.run());
 
     await_connected(&mut phase).await;
-    assert!(matches!(
-        *phase.borrow(),
-        SessionPhase::Connected {
-            session: SessionParams { from_connack: true, .. },
-            ..
-        }
-    ));
+    assert!(matches!(*phase.borrow(), SessionPhase::Connected { .. }));
 
     let published = timeout(
         Duration::from_secs(3),

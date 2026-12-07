@@ -15,8 +15,6 @@ use crate::options::ConnectOptions;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SessionParams {
-    /// `true` only when values came from a broker CONNACK (not a local placeholder).
-    pub from_connack: bool,
     /// The Client Identifier the session runs under: the configured one, or the one the broker
     /// assigned to a client without one (§3.2.2.3.7), which the client keeps for its next
     /// connections to that broker.
@@ -280,7 +278,6 @@ pub(crate) fn apply_connack(
         );
     }
     Ok(SessionParams {
-        from_connack: true,
         client_id,
         session_expiry: Duration::from_secs(u64::from(session_expiry)),
         keep_alive,
@@ -653,7 +650,6 @@ mod tests {
         let ack = sample_connack();
         let session = apply_connack(client_keep_alive, 0, "", &ack).expect("success CONNACK");
 
-        assert!(session.from_connack);
         assert_eq!(
             session.keep_alive,
             Duration::from_secs(30),

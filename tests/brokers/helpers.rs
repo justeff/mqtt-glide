@@ -61,13 +61,7 @@ pub async fn connected(
     let run = tokio::spawn(connection.run());
     let SessionPhase::Connected { generation, session } =
         crate::common::wait_for_phase(&mut phase, Duration::from_secs(15), |p| {
-            matches!(
-                p,
-                SessionPhase::Connected {
-                    session: SessionParams { from_connack: true, .. },
-                    ..
-                }
-            )
+            matches!(p, SessionPhase::Connected { .. })
         })
         .await
     else {

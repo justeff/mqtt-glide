@@ -25,8 +25,7 @@ use common::{NoReconnect, wait_for_phase};
 use mqtt_glide::Password;
 use mqtt_glide::{
     AuthError, ClientId, ConnectOptions, ConnectionOutcome, CredentialsProvider, InboundMessage, NoopLifecycle,
-    Publish, QoS, ReconnectPolicy, SessionParams, SessionPhase, SubscribeAckReason, Subscription, connect,
-    shared_filter,
+    Publish, QoS, ReconnectPolicy, SessionPhase, SubscribeAckReason, Subscription, connect, shared_filter,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -296,13 +295,7 @@ async fn mosquitto_broker_kill_reconnects_and_emits_connected() {
     };
 
     let second = wait_for_phase(&mut c.phase, Duration::from_secs(20), |e| {
-        matches!(
-            e,
-            SessionPhase::Connected {
-                session: SessionParams { from_connack: true, .. },
-                ..
-            }
-        )
+        matches!(e, SessionPhase::Connected { .. })
     })
     .await;
     let SessionPhase::Connected { generation: gen2, .. } = second else {
@@ -392,13 +385,7 @@ async fn mosquitto_auth_fail_stops_without_endless_reconnect() {
     );
 
     // No successful session after Auth stop.
-    if matches!(
-        *phase.borrow(),
-        SessionPhase::Connected {
-            session: SessionParams { from_connack: true, .. },
-            ..
-        }
-    ) {
+    if matches!(*phase.borrow(), SessionPhase::Connected { .. }) {
         panic!("Auth fail must not leave phase Connected after Stopped");
     }
 }
@@ -599,13 +586,7 @@ async fn mosquitto_resubscribes_after_reconnect() {
         return;
     };
     wait_for_phase(&mut c.phase, Duration::from_secs(20), |e| {
-        matches!(
-            e,
-            SessionPhase::Connected {
-                session: SessionParams { from_connack: true, .. },
-                ..
-            }
-        )
+        matches!(e, SessionPhase::Connected { .. })
     })
     .await;
 

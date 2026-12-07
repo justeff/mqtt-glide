@@ -58,7 +58,7 @@ use crate::client::{
     AnonymousCredentials, CredentialsProvider, MqttClient, ReconnectPolicy, SharedCredentials, connect_with_shared,
 };
 use crate::codec::{InboundMessage, QoS};
-use crate::connection::{LifecycleHook, NoopLifecycle, SessionParams, SessionPhase};
+use crate::connection::{LifecycleHook, NoopLifecycle, SessionPhase};
 use crate::error::{AppError, ConnectError, ConnectionOutcome, TransportError};
 use crate::inbound_sink::{InboundSink, OnInboundSink};
 use crate::options::ConnectOptions;
@@ -355,22 +355,11 @@ async fn wait_until_connected(
     phase: &mut tokio::sync::watch::Receiver<SessionPhase>,
     deadline: Duration,
 ) -> Result<(), ConnectError> {
-    let wait = phase.wait_for(|p| {
-        matches!(
-            p,
-            SessionPhase::Connected {
-                session: SessionParams { from_connack: true, .. },
-                ..
-            } | SessionPhase::Disconnected(_)
-        )
-    });
+    let wait = phase.wait_for(|p| matches!(p, SessionPhase::Connected { .. } | SessionPhase::Disconnected(_)));
 
     match timeout(deadline, wait).await {
         Ok(Ok(guard)) => match &*guard {
-            SessionPhase::Connected {
-                session: SessionParams { from_connack: true, .. },
-                ..
-            } => Ok(()),
+            SessionPhase::Connected { .. } => Ok(()),
             SessionPhase::Disconnected(outcome) => Err(ConnectError::from(outcome.clone())),
             other => Err(ConnectError::Application(AppError::Internal(format!(
                 "unexpected session phase while waiting for Connected: {other:?}"

@@ -314,15 +314,7 @@ async fn start_session<H: InboundSink>(port: u16, index: usize, qos: BenchQos, s
     let run = tokio::spawn(connection.run());
     tokio::time::timeout(
         Duration::from_secs(30),
-        phase.wait_for(|p| {
-            matches!(
-                p,
-                SessionPhase::Connected {
-                    session: SessionParams { from_connack: true, .. },
-                    ..
-                }
-            )
-        }),
+        phase.wait_for(|p| matches!(p, SessionPhase::Connected { .. })),
     )
     .await
     .expect("glide Connected timeout")

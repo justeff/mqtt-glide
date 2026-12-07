@@ -34,7 +34,7 @@ pub enum SessionPhase {
     Connected {
         /// Connection generation for this session.
         generation: u64,
-        /// CONNACK-derived session parameters (`from_connack` is true after a real broker handshake).
+        /// CONNACK-derived session parameters.
         session: SessionParams,
     },
     /// A session ended with this outcome.

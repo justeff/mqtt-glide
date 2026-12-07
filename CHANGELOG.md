@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - `StandardReconnectPolicy::mark_live` (the driver now sees how long a session lasted), `record_subscribe_auth_failure`, `consecutive_auth_failures`, `with_auth_failure_threshold`, `auth_failure_threshold`, `DEFAULT_AUTH_FAILURE_THRESHOLD` and `DEFAULT_MAX_AUTH_BACKOFF`
+- `SessionParams::from_connack`: it was `true` on every session, so it told nothing. Migration: drop `from_connack: true` from `SessionParams` patterns
+- The module paths `mqtt_glide::shared_filter::…` (and the other helper modules) that leaked next to the crate-root items: `mqtt_glide::shared_filter::ShareNameError` is `mqtt_glide::ShareNameError`
 
 ### Added
 

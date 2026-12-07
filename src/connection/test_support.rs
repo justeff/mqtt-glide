@@ -14,7 +14,7 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 
 use crate::client::{ReconnectPolicy, StaticCredentials, connect};
 use crate::codec::{ConnectAck, DecodedFrame, InboundMessage, Packet, PublishMessage, V5Codec};
-use crate::connection::{Connection, NoopLifecycle, SessionParams, SessionPhase};
+use crate::connection::{Connection, NoopLifecycle, SessionPhase};
 use crate::error::ConnectionOutcome;
 use crate::options::ConnectOptions;
 use crate::util::BrokerUrl;
@@ -310,26 +310,12 @@ pub(crate) async fn test_connect() -> (
 pub(crate) async fn await_connected(phase: &mut watch::Receiver<SessionPhase>) {
     let guard = timeout(
         Duration::from_secs(5),
-        phase.wait_for(|p| {
-            matches!(
-                p,
-                SessionPhase::Connected {
-                    session: SessionParams { from_connack: true, .. },
-                    ..
-                }
-            )
-        }),
+        phase.wait_for(|p| matches!(p, SessionPhase::Connected { .. })),
     )
     .await
     .expect("Connected timeout")
     .expect("phase watch closed");
-    assert!(matches!(
-        *guard,
-        SessionPhase::Connected {
-            session: SessionParams { from_connack: true, .. },
-            ..
-        }
-    ));
+    assert!(matches!(*guard, SessionPhase::Connected { .. }));
 }
 
 /// Wait until the phase watch reports Disconnected; returns the observed phase.

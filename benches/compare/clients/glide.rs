@@ -11,8 +11,7 @@ use bytestring::ByteString;
 use mqtt_glide::Password;
 use mqtt_glide::{
     AuthError, BrokerUrl, ClientId as GlideClientId, ConnectOptions, ConnectionOutcome, CredentialsProvider,
-    InboundMessage, MqttClient, NoopLifecycle, Publish, PublishMessage, QoS, ReconnectPolicy, SessionParams,
-    SessionPhase, connect,
+    InboundMessage, MqttClient, NoopLifecycle, Publish, PublishMessage, QoS, ReconnectPolicy, SessionPhase, connect,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -143,15 +142,7 @@ async fn setup_outbound(cfg: &SessionCfg) -> GlideOutbound {
 async fn wait_connected(phase: &mut tokio::sync::watch::Receiver<SessionPhase>) {
     let _ = tokio::time::timeout(
         Duration::from_secs(30),
-        phase.wait_for(|p| {
-            matches!(
-                p,
-                SessionPhase::Connected {
-                    session: SessionParams { from_connack: true, .. },
-                    ..
-                }
-            )
-        }),
+        phase.wait_for(|p| matches!(p, SessionPhase::Connected { .. })),
     )
     .await
     .expect("glide Connected timeout")

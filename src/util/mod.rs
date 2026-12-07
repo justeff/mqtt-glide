@@ -1,10 +1,10 @@
 //! Shared helpers (client ID generation, broker URL and proxy parsing, shared filters).
 
-pub mod broker_url;
-pub mod client_id;
-pub mod proxy;
-pub mod shared_filter;
-pub mod topic_match;
+pub(crate) mod broker_url;
+pub(crate) mod client_id;
+pub(crate) mod proxy;
+pub(crate) mod shared_filter;
+pub(crate) mod topic_match;
 
 pub use broker_url::{BrokerUrl, BrokerUrlError};
 pub use client_id::{ClientId, ClientIdError};

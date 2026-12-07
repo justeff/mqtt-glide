@@ -118,6 +118,19 @@ pub use util::{
 #[doc = include_str!("../README.md")]
 mod readme_doctests {}
 
+/// Paths that must stay closed: the helpers' modules are internal, only the items are re-exported
+/// at the crate root.
+///
+/// ```compile_fail
+/// use mqtt_glide::shared_filter::ShareNameError;
+/// ```
+///
+/// ```
+/// use mqtt_glide::{ShareNameError, shared_filter};
+/// ```
+#[cfg(doctest)]
+pub struct ClosedPaths;
+
 // The public handles stay unwind-safe (0.5.1 shipped them so). Checked by CI only: a dependency
 // graph that enables tokio's `parking_lot` (ours with dev-dependencies, or a user's) takes it
 // away, which must not fail anyone's build.
