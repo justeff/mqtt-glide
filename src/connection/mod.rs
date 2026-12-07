@@ -85,6 +85,10 @@ pub(crate) struct ConnectionChannels<H: InboundSink> {
     pub lifecycle: Arc<dyn LifecycleHook>,
     /// Shared with [`crate::MqttClient::is_connected`]; true between Connected and Disconnected.
     pub connected: Arc<std::sync::atomic::AtomicBool>,
+    /// True from a connection's CONNACK until it ends, also while subscriptions are still
+    /// restored (before Connected): commands go out at once then. Behind
+    /// [`crate::ConnectOptions::fail_fast_when_disconnected`].
+    pub link_up: Arc<std::sync::atomic::AtomicBool>,
     /// Routes request/response replies to waiting [`crate::Requester`] requests.
     pub response_router: Arc<crate::request::ResponseRouter>,
     /// Re-authentication requests for the read tasks; `None` without an authenticator.
@@ -652,7 +656,7 @@ impl<H: InboundSink> Connection<H> {
     /// Post-handshake session: resubscribe, spawn read/write tasks, supervise until exit.
     async fn run_supervised_session<R, W>(
         &mut self,
-        mut framed_read: FramedRead<R, V5Codec>,
+        framed_read: FramedRead<R, V5Codec>,
         mut framed_write: FramedWrite<W, V5Codec>,
         session: SessionParams,
         link: LinkActivity,
@@ -674,7 +678,7 @@ impl<H: InboundSink> Connection<H> {
             shared: session.shared_subscription_available,
         };
         // Topic Aliases are per network connection ([MQTT-3.3.2-7]): fresh maps every time.
-        let mut inbound_topic_aliases = topic_alias::InboundTopicAliases::new(self.options.topic_alias_maximum);
+        let inbound_topic_aliases = topic_alias::InboundTopicAliases::new(self.options.topic_alias_maximum);
         let outbound_topic_aliases = self
             .options
             .outbound_topic_aliases
@@ -683,11 +687,6 @@ impl<H: InboundSink> Connection<H> {
         let broker_max_packet_size = session.max_packet_size;
         let retain_available = session.retain_available;
         self.inflight.set_publish_capacity(session.server_receive_maximum);
-
-        let pending = match subscriptions::snapshot_for_resubscribe(&self.subscription_registry) {
-            Ok(filters) => filters,
-            Err(outcome) => return self.finish_session(outcome).await,
-        };
 
         // Session Present = 1 after Clean Start = 1 is a broker bug. Reconnecting into the same
         // claim would loop, so this stops (Application → no retry). Prefer a Protocol Error
@@ -711,45 +710,21 @@ impl<H: InboundSink> Connection<H> {
         }
 
         // Clean Start discards broker-side state; a broker answering `session_present = false`
-        // to a resume attempt proves it holds none — rebuild the subscriptions in both cases.
-        if subscriptions::needs_resubscribe(self.options.clean_start, session.session_present)
-            && !pending.is_empty()
-            && let Err(failure) = subscriptions::resubscribe_pending(
-                &mut framed_read,
-                &mut framed_write,
-                &mut self.inflight,
-                &self.subscription_registry,
-                pending,
-                self.options.ack_timeout,
-                &self.cancel,
-                subscriptions::ResubscribeInbound {
-                    handoff: &self.channels.handoff,
-                    topic_aliases: &mut inbound_topic_aliases,
-                    subscription_identifiers_available,
-                    filter_support,
-                    response_router: &self.channels.response_router,
-                    stats: &self.channels.stats,
-                    keep_alive,
-                },
-            )
-            .await
-        {
-            // `shutdown()` while subscriptions were being restored: the session is up since the
-            // CONNACK, so end it with a Normal Disconnection, or the broker publishes the Will.
-            if matches!(failure.outcome, ConnectionOutcome::Shutdown(_)) {
-                self.disconnect_normally(&mut framed_write).await;
+        // to a resume attempt proves it holds none. Every remembered subscription then waits
+        // for this broker's answer, which the write task asks for.
+        let fresh = subscriptions::needs_resubscribe(self.options.clean_start, session.session_present);
+        let begun = self
+            .subscription_registry
+            .write()
+            .map(|mut registry| registry.begin_session(fresh))
+            .ok();
+        let restoring = match begun {
+            Some(restoring) => restoring,
+            None => {
+                let poisoned = AppError::Internal("subscription registry lock poisoned".into());
+                return self.finish_session(ConnectionOutcome::Application(poisoned)).await;
             }
-            // Close the connection now, not after the reconnect delay.
-            drop((framed_read, framed_write));
-            // The broker refused the client after its CONNACK (DISCONNECT 0x87): the
-            // cached credentials go, as for the same DISCONNECT in a running session.
-            if matches!(failure.outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized)) {
-                self.invalidate_auth().await;
-            }
-            return self
-                .finish_session_or_redirect(failure.outcome, false, failure.redirect)
-                .await;
-        }
+        };
 
         // Not tied to the driver cancel: `MqttClient::shutdown` cancels that too, but an
         // active session must stay up to drain. The write task sees `shutdown_notify`, drains
@@ -776,11 +751,19 @@ impl<H: InboundSink> Connection<H> {
             packet_id::InflightPots::new(self.options.receive_maximum),
         );
 
-        // Connected is published on the watch (never dropped for readiness) before
-        // read/write spawn so session start cannot stall on a consumer.
-        self.notify_connected(self.generation.0, session);
-        self.channels.stats.session_up();
-        self.session_up_since = Some(Instant::now());
+        // Without subscriptions to restore, Connected is published on the watch (never dropped
+        // for readiness) before read/write spawn so session start cannot stall on a consumer.
+        // Otherwise once the write task reports every one of them answered.
+        // The link is up before anyone can see Connected: a fail-fast command issued on it
+        // must be taken.
+        let link_up = LinkUp::new(&self.channels.link_up);
+        let (restore_ready, unannounced, mut announced) = if restoring {
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            (Some(ready_tx), Some((ready_rx, session)), false)
+        } else {
+            let announced = self.announce(session);
+            (None, None, announced)
+        };
         if self.cancel.is_cancelled() {
             // `shutdown()` raced the CONNACK: the session is up, so end it with a Normal
             // Disconnection, or the broker publishes the Will.
@@ -789,7 +772,6 @@ impl<H: InboundSink> Connection<H> {
                 .finish_session(ConnectionOutcome::Shutdown(ShutdownError::Cancelled))
                 .await;
         }
-        self.state = ConnectionState::Connected;
 
         // Read-join before DISCONNECT: write waits for this oneshot (fired when read drops).
         let (read_done_tx, read_done_rx) = tokio::sync::oneshot::channel();
@@ -866,6 +848,7 @@ impl<H: InboundSink> Connection<H> {
                 .will_message
                 .is_some()
                 .then(|| Arc::clone(&self.channels.handles_dropped)),
+            restore_ready,
         };
         // The task hands the command receiver back with its outcome.
         let write_handle = tokio::spawn(async move {
@@ -887,17 +870,50 @@ impl<H: InboundSink> Connection<H> {
         // (a caller of `connect` aborting the driver): connected, sending, with the publishes
         // in flight never answered. Cancelling them on drop ends the session with it.
         let _end_session_on_drop = CancelOnDrop([read_cancel.clone(), write_cancel.clone()]);
-        let (outcome, redirect, broker_reason) = Self::supervise_tasks(
-            read_handle,
-            write_handle,
-            read_cancel,
-            write_cancel,
-            &mut self.channels.command_rx,
-        )
-        .await;
+        let mut command_rx = None;
+        let (outcome, redirect, broker_reason) = {
+            let supervise =
+                Self::supervise_tasks(read_handle, write_handle, read_cancel, write_cancel, &mut command_rx);
+            tokio::pin!(supervise);
+            match unannounced {
+                // A session that ends first never reports Connected: a sender dropped with the
+                // write task disables the arm.
+                Some((mut ready_rx, session)) => tokio::select! {
+                    biased;
+                    ended = &mut supervise => ended,
+                    Ok(()) = &mut ready_rx => {
+                        announced = self.announce(session);
+                        supervise.await
+                    }
+                },
+                None => supervise.await,
+            }
+        };
+        self.channels.command_rx = command_rx;
+        // Down before the session's end is reported: a fail-fast command then sees it.
+        drop(link_up);
         self.channels.stats.outbound_window(0, 0);
         self.count_broker_refusal(&outcome, broker_reason);
-        self.finish_session_or_redirect(outcome, true, redirect).await
+        // The broker refused the client after its CONNACK (DISCONNECT 0x87) while subscriptions
+        // were being restored: the cached credentials go, as in a running session.
+        if !announced && matches!(outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized)) {
+            self.invalidate_auth().await;
+        }
+        self.finish_session_or_redirect(outcome, announced, redirect).await
+    }
+
+    /// The session is up: `Connected` on the phase watch and to the lifecycle hook, and the
+    /// session counted and timed from here. Not once `shutdown()` was asked for: that session
+    /// only drains. Returns whether it was announced.
+    fn announce(&mut self, session: SessionParams) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        self.notify_connected(self.generation.0, session);
+        self.channels.stats.session_up();
+        self.session_up_since = Some(Instant::now());
+        self.state = ConnectionState::Connected;
+        true
     }
 
     /// Like [`Self::finish_session`], but a broker redirect that is followed starts the next
@@ -1315,6 +1331,23 @@ struct FailRequestsOnDrop(Arc<crate::request::ResponseRouter>);
 impl Drop for FailRequestsOnDrop {
     fn drop(&mut self) {
         self.0.fail_all();
+    }
+}
+
+/// Marks the link up while alive ([`ConnectionChannels::link_up`]); dropped when the session
+/// ends, also when the driver is dropped.
+struct LinkUp(Arc<std::sync::atomic::AtomicBool>);
+
+impl LinkUp {
+    fn new(link_up: &Arc<std::sync::atomic::AtomicBool>) -> Self {
+        link_up.store(true, std::sync::atomic::Ordering::Release);
+        Self(Arc::clone(link_up))
+    }
+}
+
+impl Drop for LinkUp {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 

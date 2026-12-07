@@ -921,82 +921,6 @@ async fn resubscribe_held_by_a_full_sink_keeps_pinging() {
     peer.abort();
 }
 
-/// A slow consumer that takes each retained QoS 0 message just under the Keep Alive apart
-/// never fills the wait for one message to a full Keep Alive, and QoS 0 needs no PUBACK: the
-/// restore still sends PINGREQs, or the broker closes the silent client ([MQTT-3.1.2-22]).
-#[tokio::test]
-async fn resubscribe_with_a_slow_consumer_of_qos0_messages_keeps_pinging() {
-    const MESSAGES: usize = 6;
-    let (pings_tx, pings_rx) = tokio::sync::oneshot::channel();
-    let (port, peer) = spawn_peer_broker(move |broker| async move {
-        let mut session = broker.accept_connected().await;
-        session.expect_subscribe_grant_qos0().await;
-        session.expect_subscribe_grant_qos0().await;
-        drop(session);
-
-        let mut session = broker.accept_connected().await;
-        let ids = session.expect_subscribe_ids(2).await;
-        session.send_suback_qos0(ids[0], 1).await;
-        for index in 0..MESSAGES {
-            session.feed_publish("a/retained", format!("r{index}"), true);
-        }
-        session.write.flush().await.expect("flush");
-        let mut pings = 0;
-        let listen = tokio::time::sleep(Duration::from_millis(3000));
-        tokio::pin!(listen);
-        loop {
-            tokio::select! {
-                () = &mut listen => break,
-                frame = session.read.next() => match frame {
-                    Some(Ok((DecodedFrame::Control(Packet::PingRequest), _))) => {
-                        pings += 1;
-                        session.write.send(Packet::PingResponse).await.expect("PINGRESP");
-                    }
-                    Some(Ok(_)) => {}
-                    _ => break,
-                },
-            }
-        }
-        let _ = pings_tx.send(pings);
-        session.send_suback_qos0(ids[1], 1).await;
-        session.hold().await;
-    })
-    .await;
-
-    let options = local_options(port, "slow-restore")
-        .keep_alive(Duration::from_secs(1))
-        .ack_timeout(Duration::from_secs(1));
-    let (tx, mut rx) = mpsc::channel(1);
-    let started = TestClient::connected(options, static_credentials(), quick_retry(), tx).await;
-    for filter in ["a/#", "b/#"] {
-        started
-            .client
-            .subscribe([(filter, QoS::AtMostOnce)])
-            .await
-            .expect("subscribe");
-    }
-    // Each message waits 600 ms in the one-slot sink: under the Keep Alive every time.
-    let consumer = tokio::spawn(async move {
-        for _ in 0..MESSAGES {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            rx.recv().await.expect("open");
-        }
-    });
-
-    let pings = timeout(Duration::from_secs(10), pings_rx)
-        .await
-        .expect("in time")
-        .expect("peer alive");
-    assert!(pings >= 2, "{pings} PINGREQs in 3 s of restore at a 1 s Keep Alive");
-    timeout(Duration::from_secs(10), consumer)
-        .await
-        .expect("in time")
-        .expect("consumer");
-
-    started.shutdown().await;
-    peer.abort();
-}
-
 /// A credentials provider that never answers fails the connect within `connect_timeout`
 /// instead of keeping the driver connecting for good.
 #[tokio::test]
@@ -1075,9 +999,9 @@ async fn credentials_the_connect_cannot_carry_fail_as_a_provider_error(
     assert!(peer.await.expect("peer").is_empty(), "nothing may reach the broker");
 }
 
-/// `shutdown()` while subscriptions are being restored ends the session with a Normal
-/// Disconnection: the session is up since the CONNACK, and a dropped connection would make the
-/// broker publish the Will.
+/// `shutdown()` while subscriptions are being restored ends the session with one Normal
+/// Disconnection, the last packet: the session is up since the CONNACK, and a dropped
+/// connection would make the broker publish the Will.
 #[tokio::test]
 async fn shutdown_during_resubscribe_sends_disconnect() {
     let (in_resubscribe_tx, in_resubscribe_rx) = tokio::sync::oneshot::channel();
@@ -1093,6 +1017,12 @@ async fn shutdown_during_resubscribe_sends_disconnect() {
         )
         .await
         .expect("DISCONNECT in time");
+        // The one DISCONNECT is the last packet ([MQTT-3.14.4-1]).
+        let after = timeout(Duration::from_secs(3), session.read.next()).await;
+        assert!(
+            matches!(after, Ok(None | Some(Err(_)))),
+            "only the close may follow the DISCONNECT: {after:?}"
+        );
     })
     .await;
 
@@ -1604,5 +1534,112 @@ async fn a_broker_that_drops_a_request_is_left_after_the_ack_stall_timeout(#[cas
         ),
         "{ended:?}"
     );
+    peer.abort();
+}
+
+/// A connection lost while it restored subscriptions leaves the broker's new session without
+/// the filters it had not answered yet. The next connection resumes that session (Session
+/// Present = 1) and subscribes to exactly those again, and `Connected` waits for their answer.
+///
+/// No step waits on time: a QoS 1 PUBLISH behind each SUBACK is the barrier. The client reads
+/// in order, so its PUBACK proves it has applied the SUBACK.
+#[tokio::test]
+async fn interrupted_restore_is_finished_on_a_resumed_session() {
+    let (restored_tx, restored_rx) = tokio::sync::oneshot::channel();
+    // Connection 3: the broker holds its SUBACK until the test saw the client not Connected.
+    let (asked_tx, asked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (checked_tx, checked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (port, peer) = spawn_peer_broker(move |broker| async move {
+        // Two SUBSCRIBEs, granted.
+        let mut session = broker.accept_connected().await;
+        for _ in 0..2 {
+            let subscribe = session.next_subscribe().await.expect("SUBSCRIBE");
+            session.grant_qos1(&subscribe).await;
+        }
+        session.send_disconnect(DisconnectReasonCode::ServerShuttingDown).await;
+        drop(session);
+
+        // Session lost (Session Present = 0): the client restores both, the broker grants the
+        // first and the link drops before it answers the second.
+        let mut session = broker.accept_connected().await;
+        let first = session.next_subscribe().await.expect("first restore SUBSCRIBE");
+        let _second = session.next_subscribe().await.expect("second restore SUBSCRIBE");
+        session.grant_qos1(&first).await;
+        let granted: Vec<String> = first.topic_filters.iter().map(|(f, _)| f.to_string()).collect();
+        session.publish_qos1_barrier(&granted[0], 9, |_| {}).await;
+        drop(session);
+
+        // The broker kept the session this restore created: Session Present = 1.
+        let mut session = broker.accept_session().await;
+        session.expect_connect().await;
+        session
+            .send_connack(ConnectAck {
+                session_present: true,
+                ..ConnectAck::default()
+            })
+            .await;
+        let mut restored = Vec::new();
+        if let Ok(Some(subscribe)) = timeout(Duration::from_secs(5), session.next_subscribe()).await {
+            restored.extend(subscribe.topic_filters.iter().map(|(f, _)| f.to_string()));
+            let _ = asked_tx.send(());
+            let _ = checked_rx.await;
+            session.grant_qos1(&subscribe).await;
+            let mut more = Vec::new();
+            session
+                .publish_qos1_barrier(&granted[0], 11, |subscribe| more.push(subscribe))
+                .await;
+            for subscribe in more {
+                restored.extend(subscribe.topic_filters.iter().map(|(f, _)| f.to_string()));
+                session.grant_qos1(&subscribe).await;
+            }
+        }
+        let _ = restored_tx.send((granted, restored));
+        session.hold().await;
+    })
+    .await;
+
+    let options = local_options(port, "half-restored")
+        .clean_start(false)
+        .session_expiry(Some(Duration::from_secs(60)))
+        .connect_timeout(Duration::from_secs(1));
+    let (tx, _rx) = mpsc::channel(4);
+    let started = TestClient::connected(options, static_credentials(), quick_retry(), tx).await;
+    for filter in ["restore/a", "restore/b"] {
+        started
+            .client
+            .subscribe([(filter, QoS::AtLeastOnce)])
+            .await
+            .expect("subscribe");
+    }
+
+    timeout(Duration::from_secs(10), asked_rx)
+        .await
+        .expect("third connection in time")
+        .expect("peer alive");
+    assert!(
+        !started.client.is_connected(),
+        "Connected waits for the answer to the resumed restore"
+    );
+    let _ = checked_tx.send(());
+    let (granted, restored) = timeout(Duration::from_secs(10), restored_rx)
+        .await
+        .expect("third connection in time")
+        .expect("peer alive");
+    let missing: Vec<String> = ["restore/a", "restore/b"]
+        .into_iter()
+        .filter(|filter| !granted.iter().any(|g| g == filter))
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        restored, missing,
+        "only the filter the interrupted restore never got back is subscribed again"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !started.client.is_connected() {
+        assert!(tokio::time::Instant::now() < deadline, "Connected after the answer");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    started.shutdown().await;
     peer.abort();
 }

@@ -6,23 +6,18 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 use bytestring::ByteString;
-use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncRead, AsyncWrite};
+use futures_util::SinkExt;
+use tokio::io::AsyncWrite;
 use tokio::sync::watch;
 use tokio::time::timeout;
-use tokio_util::codec::{FramedRead, FramedWrite};
-use tokio_util::sync::CancellationToken;
+use tokio_util::codec::FramedWrite;
 
-use super::packet_id::InflightPots;
 use crate::ack::RefusedSubscription;
-use crate::codec::v5::ToReasonCode;
 use crate::codec::{
-    DecodedFrame, Disconnect, DisconnectReasonCode, Packet, Subscribe, SubscribeAck, SubscribeAckReason,
-    SubscriptionOptions, UnsubscribeAckReason, V5Codec, encode_publish_ack,
+    Disconnect, DisconnectReasonCode, Packet, Subscribe, SubscribeAckReason, SubscriptionOptions, UnsubscribeAckReason,
+    V5Codec,
 };
-use crate::connection::session_policy::inbound_publish_policy;
-use crate::error::{AppError, ConnectionOutcome, ProtocolError, ShutdownError, TransportError};
-use crate::inbound_sink::InboundSink;
+use crate::error::ConnectionOutcome;
 use crate::util::is_shared_subscription_filter;
 
 /// Active topic filters + options remembered across reconnects (lives on [`super::Connection`]).
@@ -35,6 +30,8 @@ pub(crate) struct SubscriptionRegistry {
     refused_tx: watch::Sender<Vec<RefusedSubscription>>,
     /// Numbers the SUBSCRIBEs whose grants are recorded, in order.
     next_batch: u64,
+    /// Entries with `refused` set.
+    refused: usize,
 }
 
 #[derive(Debug)]
@@ -45,6 +42,11 @@ struct Entry {
     batch: u64,
     /// Last refusal while restoring it; retried until granted or unsubscribed.
     refused: Option<(SubscribeAckReason, Option<ByteString>)>,
+    /// The broker of the current session has not answered it yet: set for every entry when a
+    /// session starts without the broker's state, cleared by its answer (a grant, a refusal,
+    /// one ruled locally, or the application's own SUBSCRIBE or UNSUBSCRIBE). Kept apart from
+    /// `refused` so a refusal stays listed until the new broker answers.
+    unanswered: bool,
 }
 
 impl Default for SubscriptionRegistry {
@@ -64,6 +66,7 @@ impl SubscriptionRegistry {
             entries: HashMap::new(),
             refused_tx,
             next_batch: 0,
+            refused: 0,
         }
     }
 
@@ -81,26 +84,57 @@ impl SubscriptionRegistry {
     ) {
         let batch = self.next_batch;
         self.next_batch += 1;
+        let mut changed = false;
         for (filter, options) in filters {
-            self.entries.insert(
+            let replaced = self.entries.insert(
                 filter,
                 Entry {
                     options,
                     id,
                     batch,
                     refused: None,
+                    unanswered: false,
                 },
             );
+            changed |= self.forget(replaced);
         }
-        self.publish_refused();
+        if changed {
+            self.publish_refused();
+        }
     }
 
     /// Removes filters after a successful UNSUBSCRIBE.
     pub(crate) fn remove(&mut self, filters: impl IntoIterator<Item = ByteString>) {
+        let mut changed = false;
         for filter in filters {
-            self.entries.remove(&filter);
+            let removed = self.entries.remove(&filter);
+            changed |= self.forget(removed);
         }
-        self.publish_refused();
+        if changed {
+            self.publish_refused();
+        }
+    }
+
+    /// Takes an entry that left the registry out of the counts; `true` if it was refused.
+    fn forget(&mut self, entry: Option<Entry>) -> bool {
+        let Some(entry) = entry else {
+            return false;
+        };
+        self.refused -= usize::from(entry.refused.is_some());
+        entry.refused.is_some()
+    }
+
+    /// A new session's broker: without its state (`fresh`), every entry waits for its answer
+    /// again. A resumed session keeps what the broker's session never answered: a connection
+    /// lost while restoring left those filters out of the session it resumes. Returns whether
+    /// any entry waits for an answer.
+    pub(crate) fn begin_session(&mut self, fresh: bool) -> bool {
+        if fresh {
+            for entry in self.entries.values_mut() {
+                entry.unanswered = true;
+            }
+        }
+        self.has_unanswered()
     }
 
     /// Flat snapshot (filter + options), for tests.
@@ -113,17 +147,37 @@ impl SubscriptionRegistry {
     }
 
     /// Snapshot grouped by the SUBSCRIBE that granted them, in the order they were granted.
+    #[cfg(test)]
     pub(crate) fn snapshot_grouped(&self) -> Vec<ResubscribeGroup> {
         self.grouped(|_| true)
     }
 
-    /// Like [`Self::snapshot_grouped`], only the filters the broker refused to restore.
+    /// Like [`Self::snapshot_grouped`], only the filters the broker refused to restore and
+    /// that wait for no other answer.
     pub(crate) fn refused_grouped(&self) -> Vec<ResubscribeGroup> {
-        self.grouped(|entry| entry.refused.is_some())
+        self.grouped(|entry| entry.refused.is_some() && !entry.unanswered)
+    }
+
+    /// Like [`Self::snapshot_grouped`], only the filters this session's broker has not
+    /// answered.
+    pub(crate) fn unanswered_grouped(&self) -> Vec<ResubscribeGroup> {
+        self.grouped(|entry| entry.unanswered)
+    }
+
+    fn has_unanswered(&self) -> bool {
+        self.entries.values().any(|entry| entry.unanswered)
     }
 
     pub(crate) fn has_refused(&self) -> bool {
-        self.entries.values().any(|entry| entry.refused.is_some())
+        self.refused > 0
+    }
+
+    /// Whether the driver must still ask the broker for `filter`: remembered, and refused or
+    /// not answered by this session's broker.
+    pub(crate) fn needs_asking(&self, filter: &str) -> bool {
+        self.entries
+            .get(filter)
+            .is_some_and(|entry| entry.unanswered || entry.refused.is_some())
     }
 
     fn grouped(&self, keep: impl Fn(&Entry) -> bool) -> Vec<ResubscribeGroup> {
@@ -141,27 +195,29 @@ impl SubscriptionRegistry {
     /// Records the broker's answer to restoring `filters`: granted ones are active again,
     /// refused ones stay registered and are retried.
     ///
-    /// `retry` (a SUBSCRIBE sent while the application could subscribe and unsubscribe too)
-    /// only touches filters still waiting for a retry: one the application unsubscribed, or
-    /// subscribed again with its own answer, is left as the application made it.
+    /// Only filters the driver still had to ask for are touched: one the application
+    /// unsubscribed, or subscribed again with its own answer, is left as the application made
+    /// it.
     pub(crate) fn apply_restore_ack(
         &mut self,
         filters: &[(ByteString, SubscriptionOptions)],
         reasons: &[SubscribeAckReason],
         reason_string: Option<&ByteString>,
-        retry: bool,
     ) {
+        let mut changed = false;
         for ((filter, _), reason) in filters.iter().zip(reasons) {
             let Some(entry) = self.entries.get_mut(filter) else {
                 continue;
             };
-            if retry && entry.refused.is_none() {
+            if !entry.unanswered && entry.refused.is_none() {
                 continue;
             }
-            if subscribe_reason_granted(*reason) {
-                if entry.refused.take().is_some() {
+            entry.unanswered = false;
+            let refused = if subscribe_reason_granted(*reason) {
+                if entry.refused.is_some() {
                     tracing::info!(filter = %filter, "broker granted the refused subscription");
                 }
+                None
             } else {
                 tracing::warn!(
                     filter = %filter,
@@ -169,10 +225,13 @@ impl SubscriptionRegistry {
                     reason_string = reason_string.map(|text| &**text),
                     "broker refused to restore a subscription; retrying on this connection"
                 );
-                entry.refused = Some((*reason, reason_string.cloned()));
-            }
+                Some((*reason, reason_string.cloned()))
+            };
+            changed |= set_refused(&mut self.refused, entry, refused);
         }
-        self.publish_refused();
+        if changed {
+            self.publish_refused();
+        }
     }
 
     /// Marks `filters` refused without asking the broker, with the reason it would give and
@@ -181,15 +240,19 @@ impl SubscriptionRegistry {
         let mut changed = false;
         for (filter, reason) in filters {
             if let Some(entry) = self.entries.get_mut(filter) {
+                // Ruled out by this connection: that is this broker's answer for now.
+                entry.unanswered = false;
                 let refused = Some((*reason, Some(ByteString::from_static(why))));
-                changed |= entry.refused != refused;
-                entry.refused = refused;
+                changed |= set_refused(&mut self.refused, entry, refused);
             }
         }
-        self.publish_refused();
+        if changed {
+            self.publish_refused();
+        }
         changed
     }
 
+    /// Republishes the refused list; called only when an entry's refusal changed.
     fn publish_refused(&self) {
         let mut refused: Vec<RefusedSubscription> = self
             .entries
@@ -204,14 +267,22 @@ impl SubscriptionRegistry {
             })
             .collect();
         refused.sort_by(|a, b| a.filter.cmp(&b.filter));
-        self.refused_tx.send_if_modified(|current| {
-            let changed = *current != refused;
-            if changed {
-                *current = refused;
-            }
-            changed
-        });
+        self.refused_tx.send_replace(refused);
     }
+}
+
+/// Sets `entry.refused`, keeping `count` (entries refused) in step; `true` if it changed.
+fn set_refused(
+    count: &mut usize,
+    entry: &mut Entry,
+    refused: Option<(SubscribeAckReason, Option<ByteString>)>,
+) -> bool {
+    if entry.refused == refused {
+        return false;
+    }
+    *count = *count + usize::from(refused.is_some()) - usize::from(entry.refused.is_some());
+    entry.refused = refused;
+    true
 }
 
 /// First wait before asking again for refused subscriptions; doubles per attempt.
@@ -245,18 +316,6 @@ pub(crate) fn subscribe_reason_granted(reason: SubscribeAckReason) -> bool {
         reason,
         SubscribeAckReason::GrantedQos0 | SubscribeAckReason::GrantedQos1
     )
-}
-
-/// Snapshot filters for Clean Start resubscribe.
-///
-/// RwLock poison must surface as an error — never as an empty subscription list.
-pub(crate) fn snapshot_for_resubscribe(
-    registry: &RwLock<SubscriptionRegistry>,
-) -> Result<Vec<ResubscribeGroup>, ConnectionOutcome> {
-    registry
-        .read()
-        .map(|guard| guard.snapshot_grouped())
-        .map_err(|_| ConnectionOutcome::Application(AppError::Internal("subscription registry lock poisoned".into())))
 }
 
 /// Applies per-filter SUBACK results to the registry (app-initiated subscribe only).
@@ -390,49 +449,54 @@ pub(crate) fn without_unsupported(
     groups
 }
 
-/// SUBSCRIBEs a resubscribe keeps waiting for their SUBACK at once.
-const RESUBSCRIBE_WINDOW: usize = 10;
-
 /// Splits restore SUBSCRIBEs so each fits the broker's Maximum Packet Size ([MQTT-3.2.2-15]),
 /// which may be smaller than on the connection that granted them. A filter too long to fit
-/// even alone cannot be restored on this connection: it is forgotten with a warning, so the
-/// restore does not fail (and reconnect) over it again and again.
+/// even alone cannot be restored on this connection: it is listed as refused with a warning,
+/// so the restore does not fail (and reconnect) over it again and again.
 pub(crate) fn fit_to_packet_size(
     groups: Vec<ResubscribeGroup>,
     codec: &V5Codec,
     subscription_identifiers_available: bool,
     registry: &RwLock<SubscriptionRegistry>,
 ) -> Vec<ResubscribeGroup> {
-    let fits = |id: Option<NonZeroU32>, filters: &[(ByteString, SubscriptionOptions)]| {
-        codec.fits_outbound(&Packet::Subscribe(Subscribe {
+    // Body size of a SUBSCRIBE without filters; each filter adds its length prefix, its bytes
+    // and its options byte. Summed as the split goes, not re-encoded per filter.
+    let empty_len = |id: Option<NonZeroU32>| {
+        Packet::Subscribe(Subscribe {
             packet_id: NonZeroU16::MAX,
             id: id.filter(|_| subscription_identifiers_available),
             user_properties: Vec::new(),
-            topic_filters: filters.to_vec(),
-        }))
+            topic_filters: Vec::new(),
+        })
+        .encoded_body_len(0)
+        .unwrap_or(usize::MAX)
     };
+    let filter_len = |(filter, _): &(ByteString, SubscriptionOptions)| filter.len().saturating_add(3);
     let mut fitted = Vec::with_capacity(groups.len());
     let mut unsendable = Vec::new();
     for (id, filters) in groups {
-        if fits(id, &filters) {
+        let empty = empty_len(id);
+        let whole = filters
+            .iter()
+            .fold(empty, |len, filter| len.saturating_add(filter_len(filter)));
+        if codec.fits_outbound_body(whole) {
             fitted.push((id, filters));
             continue;
         }
         let mut part = Vec::new();
+        let mut part_len = empty;
         for filter in filters {
-            part.push(filter);
-            if fits(id, &part) {
+            let len = filter_len(&filter);
+            if !codec.fits_outbound_body(empty.saturating_add(len)) {
+                unsendable.push(filter.0);
                 continue;
             }
-            let filter = part.pop().expect("just pushed");
-            if !part.is_empty() {
+            if !codec.fits_outbound_body(part_len + len) {
                 fitted.push((id, std::mem::take(&mut part)));
+                part_len = empty;
             }
-            if fits(id, std::slice::from_ref(&filter)) {
-                part.push(filter);
-            } else {
-                unsendable.push(filter.0);
-            }
+            part_len += len;
+            part.push(filter);
         }
         if !part.is_empty() {
             fitted.push((id, part));
@@ -455,138 +519,6 @@ pub(crate) fn fit_to_packet_size(
         );
     }
     fitted
-}
-
-/// Re-issues prior SUBSCRIBE filters on a fresh session before read/write tasks start.
-///
-/// One SUBSCRIBE per earlier one (split where it no longer fits, see
-/// [`fit_to_packet_size`]), up to [`RESUBSCRIBE_WINDOW`] unanswered at a time.
-/// `cancel` must abort the wait. Inbound PUBLISH during the wait is delivered to `handoff`
-/// (enqueue-before-ack PUBACK on the wire for QoS 1). A filter the broker refuses stays in
-/// `registry` as refused, and the write task asks for it again; only a SUBACK that does not
-/// answer the request (wrong reason count, none within `deadline` of the last one) ends the
-/// connection.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn resubscribe_pending<H: InboundSink, R, W>(
-    framed_read: &mut FramedRead<R, V5Codec>,
-    framed_write: &mut FramedWrite<W, V5Codec>,
-    inflight: &mut InflightPots,
-    registry: &RwLock<SubscriptionRegistry>,
-    groups: Vec<ResubscribeGroup>,
-    deadline: Duration,
-    cancel: &CancellationToken,
-    mut inbound: ResubscribeInbound<'_, H>,
-) -> Result<(), ResubscribeFailure>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    if groups.iter().any(|(id, _)| id.is_some()) && !inbound.subscription_identifiers_available {
-        // A broker that stopped offering identifiers must not get one (§3.2.2.3.12);
-        // the subscription itself still matters more than the routing hint.
-        tracing::warn!("broker no longer supports Subscription Identifiers; restoring without");
-    }
-    let groups = without_unsupported(groups, inbound.filter_support, registry, true);
-    let groups = fit_to_packet_size(
-        groups,
-        framed_write.encoder(),
-        inbound.subscription_identifiers_available,
-        registry,
-    );
-    let mut groups = groups.into_iter();
-    let mut waiting: HashMap<NonZeroU16, Vec<(ByteString, SubscriptionOptions)>> = HashMap::new();
-    let mut ping = RestorePing::new(inbound.keep_alive);
-    let result = async {
-        loop {
-            while waiting.len() < RESUBSCRIBE_WINDOW
-                && let Some((id, filters)) = groups.next()
-            {
-                let packet_id = inflight.alloc_subscribe().map_err(|_| {
-                    ConnectionOutcome::Protocol(ProtocolError::Violation("resubscribe packet id exhausted".into()))
-                })?;
-                waiting.insert(packet_id, filters.clone());
-                let packet = Packet::Subscribe(Subscribe {
-                    packet_id,
-                    id: id.filter(|_| inbound.subscription_identifiers_available),
-                    user_properties: Vec::new(),
-                    topic_filters: filters,
-                });
-                // Open to shutdown too.
-                tokio::select! {
-                    () = cancel.cancelled() => {
-                        return Err(ConnectionOutcome::Shutdown(ShutdownError::Cancelled).into());
-                    }
-                    sent = bounded_write(deadline, "SUBSCRIBE", framed_write.send(packet)) => {
-                        sent?;
-                        ping.wrote();
-                    }
-                }
-            }
-            if waiting.is_empty() {
-                return Ok(());
-            }
-            let ack = tokio::select! {
-                () = cancel.cancelled() => return Err(ConnectionOutcome::Shutdown(ShutdownError::Cancelled).into()),
-                result = read_suback(framed_read, framed_write, &waiting, &mut inbound, &mut ping, deadline) => result?,
-            };
-            let filters = waiting
-                .remove(&ack.packet_id)
-                .expect("read_suback returns a waiting id");
-            inflight.release_subscribe(ack.packet_id);
-            if let Err(outcome) = validate_resubscribe_ack(&ack, filters.len()) {
-                return Err(
-                    refuse_packet(framed_write, DisconnectReasonCode::ProtocolError, outcome)
-                        .await
-                        .into(),
-                );
-            }
-            registry
-                .write()
-                .map_err(|_| {
-                    ConnectionOutcome::Application(AppError::Internal("subscription registry lock poisoned".into()))
-                })?
-                .apply_restore_ack(&filters, &ack.status, ack.reason_string.as_ref(), false);
-        }
-    }
-    .await;
-    for packet_id in waiting.into_keys() {
-        inflight.release_subscribe(packet_id);
-    }
-    result
-}
-
-/// Why [`resubscribe_pending`] ended the connection.
-#[derive(Debug)]
-pub(crate) struct ResubscribeFailure {
-    pub(crate) outcome: ConnectionOutcome,
-    /// The broker ended it with a DISCONNECT, which may point at another server (§4.11).
-    pub(crate) redirect: Option<super::redirect::ServerRedirect>,
-}
-
-impl From<ConnectionOutcome> for ResubscribeFailure {
-    fn from(outcome: ConnectionOutcome) -> Self {
-        Self {
-            outcome,
-            redirect: None,
-        }
-    }
-}
-
-/// Where PUBLISHes that arrive during the resubscribe wait go: the application sink, after
-/// resolving Topic Aliases with the connection's alias state.
-pub(crate) struct ResubscribeInbound<'a, H> {
-    pub(crate) handoff: &'a H,
-    /// Counters behind [`crate::MqttClient::stats`].
-    pub(crate) stats: &'a crate::stats::Stats,
-    pub(crate) topic_aliases: &'a mut super::topic_alias::InboundTopicAliases,
-    /// CONNACK Subscription Identifiers Available.
-    pub(crate) subscription_identifiers_available: bool,
-    /// CONNACK Wildcard and Shared Subscription Available.
-    pub(crate) filter_support: FilterSupport,
-    /// Request/response routing (responses bypass the inbound sink).
-    pub(crate) response_router: &'a crate::request::ResponseRouter,
-    /// The connection's Keep Alive (zero: off); see [`RestorePing`].
-    pub(crate) keep_alive: Duration,
 }
 
 /// Whether prior filters must be re-issued on a fresh session.
@@ -612,105 +544,6 @@ pub(crate) fn session_resume_consistent(clean_start: bool, session_present: bool
     !(clean_start && session_present)
 }
 
-/// Rejects an auto-resubscribe SUBACK that does not answer every filter.
-///
-/// [MQTT-3.8.4-6]: the SUBACK must carry one reason code per sent filter; an empty or
-/// short status list is a protocol violation, not an implicit success. A refusal is an
-/// answer: [`SubscriptionRegistry::apply_restore_ack`] keeps the filter for a retry.
-fn validate_resubscribe_ack(ack: &SubscribeAck, expected_filters: usize) -> Result<(), ConnectionOutcome> {
-    if ack.status.len() == expected_filters {
-        Ok(())
-    } else {
-        Err(ConnectionOutcome::Protocol(ProtocolError::Violation(
-            "auto-resubscribe SUBACK reason count did not match filters".into(),
-        )))
-    }
-}
-
-/// Reads until a SUBACK for one of the `waiting` SUBSCRIBEs arrives, within `deadline`. A
-/// packet that is broken or has no place here ends the connection with the matching
-/// DISCONNECT reason (§4.13); a broker DISCONNECT ends it as it would a running session.
-///
-/// Time spent waiting for room in a full inbound sink does not count against `deadline`: that
-/// is the application's backpressure, not a broker that does not answer, and the read task
-/// exempts it from its watchdog for the same reason.
-async fn read_suback<H: InboundSink, R, W, V>(
-    framed_read: &mut FramedRead<R, V5Codec>,
-    framed_write: &mut FramedWrite<W, V5Codec>,
-    waiting: &HashMap<NonZeroU16, V>,
-    inbound: &mut ResubscribeInbound<'_, H>,
-    ping: &mut RestorePing,
-    deadline: Duration,
-) -> Result<SubscribeAck, ResubscribeFailure>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let timer = tokio::time::sleep_until(crate::util::deadline_after(deadline));
-    tokio::pin!(timer);
-    loop {
-        // `FramedRead::next` is cancel-safe: a frame half read stays buffered.
-        let frame = tokio::select! {
-            frame = framed_read.next() => frame,
-            () = timer.as_mut() => {
-                return Err(ConnectionOutcome::Protocol(ProtocolError::Violation(
-                    "resubscribe SUBACK timeout".into(),
-                ))
-                .into());
-            }
-            () = tokio::time::sleep_until(ping.due), if ping.enabled() => {
-                ping.send(framed_write).await?;
-                continue;
-            }
-        };
-        let (reason, outcome) = match frame {
-            Some(Ok((DecodedFrame::Control(Packet::SubscribeAck(ack)), _))) if waiting.contains_key(&ack.packet_id) => {
-                return Ok(ack);
-            }
-            Some(Ok((DecodedFrame::Control(Packet::SubscribeAck(_)), _))) => continue,
-            // The answer to a PINGREQ sent while a full sink held the restore.
-            Some(Ok((DecodedFrame::Control(Packet::PingResponse), _))) => continue,
-            Some(Ok((DecodedFrame::Publish(packet), _))) => {
-                let started = tokio::time::Instant::now();
-                deliver_publish_during_resubscribe(framed_write, inbound, ping, deadline, packet).await?;
-                let extended = crate::util::extend_deadline(timer.deadline(), started.elapsed());
-                timer.as_mut().reset(extended);
-                continue;
-            }
-            // The broker ends the connection: no DISCONNECT back ([MQTT-3.14.4-1] binds the
-            // sender), and its reason decides the reconnect as in a running session (a session
-            // taken over waits longer, a refusal is an auth failure, a redirect is followed).
-            Some(Ok((DecodedFrame::Control(Packet::Disconnect(disconnect)), _))) => {
-                return Err(ResubscribeFailure {
-                    redirect: super::redirect::ServerRedirect::from_disconnect(&disconnect),
-                    outcome: super::map_broker_disconnect_outcome(&disconnect),
-                });
-            }
-            Some(Ok((DecodedFrame::Control(other), _))) => (
-                DisconnectReasonCode::ProtocolError,
-                ConnectionOutcome::Protocol(ProtocolError::Violation(format!(
-                    "expected SUBACK during resubscribe, got {:?}",
-                    other.packet_type()
-                ))),
-            ),
-            Some(Err(crate::codec::DecodeError::Io(message))) => {
-                return Err(ConnectionOutcome::Transport(TransportError::Connection(message.to_string())).into());
-            }
-            Some(Err(error)) => (
-                error.to_reason_code(),
-                ConnectionOutcome::Protocol(ProtocolError::Decode(error.to_string())),
-            ),
-            None => {
-                return Err(ConnectionOutcome::Transport(TransportError::Connection(
-                    "connection closed before resubscribe SUBACK".into(),
-                ))
-                .into());
-            }
-        };
-        return Err(refuse_packet(framed_write, reason, outcome).await.into());
-    }
-}
-
 /// Tells the broker why a packet it sent before the session runs ends the connection (§4.13:
 /// the client SHOULD send DISCONNECT with the reason), then hands back `outcome`.
 pub(crate) async fn refuse_packet<W>(
@@ -729,130 +562,8 @@ where
 /// Time a [`refuse_packet`] DISCONNECT may take; the connection is being dropped anyway.
 const REFUSE_DISCONNECT_BUDGET: Duration = Duration::from_secs(1);
 
-/// Delivers an inbound PUBLISH that arrives while waiting for auto-resubscribe SUBACK.
-///
-/// Shares [`inbound_publish_policy`] with the read task (alias / QoS 2 rejection). PUBACK is
-/// written inline on the wire because `resubscribe_pending` runs before read/write tasks
-/// start — there is no write task to consume `AckInboundPublish`.
-async fn deliver_publish_during_resubscribe<H: InboundSink, W>(
-    framed_write: &mut FramedWrite<W, V5Codec>,
-    inbound: &mut ResubscribeInbound<'_, H>,
-    ping: &mut RestorePing,
-    write_budget: Duration,
-    mut packet: crate::codec::PublishPacket,
-) -> Result<(), ConnectionOutcome>
-where
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    if let Err(error) = inbound.topic_aliases.resolve(&mut packet) {
-        let reason = super::topic_alias::disconnect_reason(&error);
-        let outcome = ConnectionOutcome::Protocol(error);
-        return Err(refuse_packet(framed_write, reason, outcome).await);
-    }
-    let puback_id = match inbound_publish_policy(&packet) {
-        Ok(puback_id) => puback_id,
-        Err(error) => {
-            let outcome = ConnectionOutcome::Protocol(error);
-            return Err(refuse_packet(framed_write, DisconnectReasonCode::ProtocolError, outcome).await);
-        }
-    };
-    inbound.stats.publish_received(packet.meta.qos, packet.meta.dup);
-    if let Some(message) = inbound
-        .response_router
-        .route(crate::codec::InboundMessage::from(packet))
-    {
-        let handed_off = inbound.handoff.send(message);
-        tokio::pin!(handed_off);
-        loop {
-            tokio::select! {
-                sent = &mut handed_off => {
-                    if sent.is_err() {
-                        return Err(ConnectionOutcome::Application(AppError::InboundSinkClosed));
-                    }
-                    break;
-                }
-                () = tokio::time::sleep_until(ping.due), if ping.enabled() => {
-                    ping.send(framed_write).await?;
-                }
-            }
-        }
-    }
-    // PUBACK only after successful handoff accept (enqueue-before-ack).
-    if let Some(packet_id) = puback_id {
-        let max_out = framed_write.encoder().max_outbound_size();
-        encode_publish_ack(packet_id, max_out, framed_write.write_buffer_mut()).map_err(map_resubscribe_send_error)?;
-        bounded_write(write_budget, "PUBACK", framed_write.flush()).await?;
-        ping.wrote();
-    }
-    Ok(())
-}
-
-/// Keep Alive while subscriptions are restored, before the write task runs: one PINGREQ
-/// when nothing was written for `keep_alive` ([MQTT-3.1.2-22]), across the whole restore. A
-/// timer per delivered message would never fire while a slow sink takes QoS 0 messages
-/// just under `keep_alive` apart, and the broker would close the silent client.
-struct RestorePing {
-    keep_alive: Duration,
-    due: tokio::time::Instant,
-}
-
-impl RestorePing {
-    fn new(keep_alive: Duration) -> Self {
-        Self {
-            keep_alive,
-            due: crate::util::deadline_after(keep_alive),
-        }
-    }
-
-    /// Zero Keep Alive turns the mechanism off.
-    fn enabled(&self) -> bool {
-        !self.keep_alive.is_zero()
-    }
-
-    /// Something went out: the next PINGREQ is due a Keep Alive from now.
-    fn wrote(&mut self) {
-        self.due = crate::util::deadline_after(self.keep_alive);
-    }
-
-    async fn send<W>(&mut self, framed_write: &mut FramedWrite<W, V5Codec>) -> Result<(), ConnectionOutcome>
-    where
-        W: AsyncWrite + Unpin,
-    {
-        bounded_write(self.keep_alive, "PINGREQ", framed_write.send(Packet::PingRequest)).await?;
-        self.wrote();
-        Ok(())
-    }
-}
-
-/// A write while subscriptions are restored, bounded by `budget`: a broker that stops reading
-/// must not hold the connect for good.
-async fn bounded_write(
-    budget: Duration,
-    what: &str,
-    write: impl Future<Output = Result<(), crate::codec::EncodeError>>,
-) -> Result<(), ConnectionOutcome> {
-    timeout(budget, write)
-        .await
-        .map_err(|_elapsed| {
-            ConnectionOutcome::Transport(TransportError::Connection(format!(
-                "resubscribe {what} not written within {budget:?}"
-            )))
-        })?
-        .map_err(map_resubscribe_send_error)
-}
-
-fn map_resubscribe_send_error(error: crate::codec::EncodeError) -> ConnectionOutcome {
-    match error {
-        crate::codec::EncodeError::Io(message) => {
-            ConnectionOutcome::Transport(TransportError::Connection(message.to_string()))
-        }
-        other => ConnectionOutcome::Protocol(ProtocolError::Violation(other.to_string())),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use rstest::rstest;
 
@@ -909,13 +620,13 @@ mod tests {
             (ByteString::from_static("denied"), opts),
         ];
         registry.upsert(filters.clone());
+        registry.begin_session(true);
 
         let reason_string = ByteString::from_static("ACL");
         registry.apply_restore_ack(
             &filters,
             &[SubscribeAckReason::GrantedQos0, SubscribeAckReason::NotAuthorized],
             Some(&reason_string),
-            false,
         );
         assert_eq!(registry.snapshot().len(), 2, "a refused filter stays registered");
         assert_eq!(
@@ -930,7 +641,7 @@ mod tests {
         assert_eq!(retry.len(), 1);
         assert_eq!(&*retry[0].1[0].0, "denied", "only the refused filter is retried");
 
-        registry.apply_restore_ack(&filters[1..], &[SubscribeAckReason::GrantedQos0], None, true);
+        registry.apply_restore_ack(&filters[1..], &[SubscribeAckReason::GrantedQos0], None);
         assert!(rx.borrow().is_empty());
         assert!(!registry.has_refused());
     }
@@ -947,8 +658,9 @@ mod tests {
             (ByteString::from_static("again"), opts),
         ];
         registry.upsert(filters.clone());
+        registry.begin_session(true);
         let refused = [SubscribeAckReason::NotAuthorized, SubscribeAckReason::NotAuthorized];
-        registry.apply_restore_ack(&filters, &refused, None, false);
+        registry.apply_restore_ack(&filters, &refused, None);
         assert_eq!(rx.borrow().len(), 2);
 
         registry.remove([ByteString::from_static("gone")]);
@@ -958,7 +670,7 @@ mod tests {
             "unsubscribe and a granted subscribe clear the list"
         );
 
-        registry.apply_restore_ack(&filters, &refused, None, true);
+        registry.apply_restore_ack(&filters, &refused, None);
         assert!(rx.borrow().is_empty(), "the late retry answer changes nothing");
         assert_eq!(registry.snapshot().len(), 1, "the unsubscribed filter is not re-added");
     }
@@ -1074,12 +786,8 @@ mod tests {
             "other subscribes and unsubscribes, and refused ones, must not discard the subscription"
         );
 
-        registry.apply_restore_ack(
-            &[(keep.clone(), opts)],
-            &[SubscribeAckReason::NotAuthorized],
-            None,
-            false,
-        );
+        registry.begin_session(true);
+        registry.apply_restore_ack(&[(keep.clone(), opts)], &[SubscribeAckReason::NotAuthorized], None);
         assert_eq!(
             registry.snapshot_grouped(),
             kept(),
@@ -1092,31 +800,6 @@ mod tests {
             &[UnsubscribeAckReason::Success],
         );
         assert!(registry.snapshot_grouped().is_empty());
-    }
-
-    /// Auto-resubscribe SUBACK must carry one granted reason per sent filter
-    /// ([MQTT-3.8.4-6]); empty or short status lists are protocol violations.
-    #[rstest]
-    #[case::all_granted(vec![SubscribeAckReason::GrantedQos1], 1, true)]
-    #[case::empty_status(vec![], 1, false)]
-    #[case::short_status(vec![SubscribeAckReason::GrantedQos0], 2, false)]
-    #[case::extra_reasons(vec![SubscribeAckReason::GrantedQos0, SubscribeAckReason::GrantedQos1], 1, false)]
-    #[case::not_authorized(vec![SubscribeAckReason::NotAuthorized], 1, true)]
-    fn resubscribe_ack_validation(
-        #[case] status: Vec<SubscribeAckReason>,
-        #[case] expected_filters: usize,
-        #[case] expect_ok: bool,
-    ) {
-        use crate::codec::SubscribeAck;
-        use std::num::NonZeroU16;
-
-        let ack = SubscribeAck {
-            packet_id: NonZeroU16::new(1).unwrap(),
-            properties: Vec::new(),
-            reason_string: None,
-            status,
-        };
-        assert_eq!(validate_resubscribe_ack(&ack, expected_filters).is_ok(), expect_ok);
     }
 
     /// `clean_start = false` with `session_present = false` must resubscribe — the broker
@@ -1141,104 +824,88 @@ mod tests {
         assert_eq!(session_resume_consistent(clean_start, session_present), expected);
     }
 
-    /// registry poison must not silently become "no subscriptions".
-    #[test]
-    fn registry_poison_does_not_yield_empty_snapshot() {
-        let registry = RwLock::new(SubscriptionRegistry::default());
-        {
-            let mut guard = registry.write().expect("write");
-            guard.upsert([(
-                ByteString::from_static("poison/topic"),
-                SubscriptionOptions {
-                    qos: QoS::AtLeastOnce,
-                    ..SubscriptionOptions::default()
-                },
-            )]);
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = registry.write().expect("write for poison");
-            panic!("poison registry");
-        }));
-        assert!(registry.read().is_err(), "precondition: registry lock is poisoned");
-
-        let result = snapshot_for_resubscribe(&registry);
-        assert!(
-            matches!(
-                result,
-                Err(ConnectionOutcome::Application(AppError::Internal(ref message)))
-                    if message.contains("poisoned")
-            ),
-            "poisoned registry must surface as AppError::Internal, not TaskJoin/empty; got {result:?}"
-        );
-    }
-
-    /// Restoring many subscriptions keeps at most [`RESUBSCRIBE_WINDOW`] SUBSCRIBEs waiting
-    /// for their SUBACK; the rest wait for an answer.
-    #[tokio::test]
-    async fn resubscribe_keeps_at_most_a_window_of_subscribes_unanswered() {
-        let (client_end, broker_end) = tokio::io::duplex(64 * 1024);
-        let (read_half, write_half) = tokio::io::split(client_end);
-        let mut framed_read = FramedRead::new(read_half, V5Codec::with_max_packet_size(0));
-        let mut framed_write = FramedWrite::new(write_half, V5Codec::with_max_packet_size(0));
-        let mut inflight = InflightPots::new(NonZeroU16::new(8).expect("nz"));
-        let registry = RwLock::new(SubscriptionRegistry::default());
-        let groups: Vec<ResubscribeGroup> = (0..RESUBSCRIBE_WINDOW + 2)
-            .map(|i| {
-                (
-                    None,
-                    vec![(ByteString::from(format!("f/{i}")), SubscriptionOptions::default())],
-                )
-            })
-            .collect();
-        let (handoff, _handoff_rx) = flume::bounded::<crate::codec::InboundMessage>(1);
-        let stats = crate::stats::Stats::default();
-        let mut topic_aliases = super::super::topic_alias::InboundTopicAliases::new(0);
-        let response_router = crate::request::ResponseRouter::default();
-
-        // The broker never answers, so the wait times out once the window is full.
-        let result = resubscribe_pending(
-            &mut framed_read,
-            &mut framed_write,
-            &mut inflight,
-            &registry,
-            groups,
-            Duration::from_millis(50),
-            &CancellationToken::new(),
-            ResubscribeInbound {
-                handoff: &handoff,
-                stats: &stats,
-                topic_aliases: &mut topic_aliases,
-                subscription_identifiers_available: false,
-                filter_support: FilterSupport::default(),
-                response_router: &response_router,
-                keep_alive: Duration::ZERO,
-            },
-        )
-        .await;
-        assert!(
-            matches!(
-                result,
-                Err(ResubscribeFailure {
-                    outcome: ConnectionOutcome::Protocol(_),
-                    ..
-                })
-            ),
-            "{result:?}"
-        );
-        drop((framed_read, framed_write));
-
-        let mut broker = FramedRead::new(broker_end, V5Codec::with_max_packet_size(0));
-        let mut subscribes = 0;
-        while let Some(Ok((frame, _))) = broker.next().await {
-            if matches!(frame, DecodedFrame::Control(Packet::Subscribe(_))) {
-                subscribes += 1;
-            }
-        }
-        assert_eq!(subscribes, RESUBSCRIBE_WINDOW);
-    }
-
     fn filter(name: &str) -> (ByteString, SubscriptionOptions) {
         (ByteString::from(name), SubscriptionOptions::default())
+    }
+
+    /// A session without the broker's state marks every entry unanswered; any answer clears
+    /// it: a grant, a refusal (which stays listed meanwhile), a local refusal, the application's
+    /// SUBSCRIBE or UNSUBSCRIBE. A resumed session marks nothing.
+    #[test]
+    fn every_answer_clears_an_unanswered_entry() {
+        let (refused_tx, refused_rx) = watch::channel(Vec::new());
+        let mut registry = SubscriptionRegistry::new(refused_tx);
+        let all = vec![
+            filter("grant"),
+            filter("refuse"),
+            filter("local"),
+            filter("again"),
+            filter("gone"),
+        ];
+        registry.upsert(all.clone());
+        registry.begin_session(true);
+        registry.apply_restore_ack(&all[1..2], &[SubscribeAckReason::NotAuthorized], None);
+        assert_eq!(refused_rx.borrow().len(), 1);
+
+        assert!(registry.begin_session(true), "a fresh session waits for every entry");
+        assert_eq!(registry.unanswered_grouped().len(), 1, "one SUBSCRIBE granted them");
+        assert!(registry.refused_grouped().is_empty(), "the restore asks, not the retry");
+        assert_eq!(refused_rx.borrow().len(), 1, "the refusal stays listed until answered");
+        assert!(all.iter().all(|(name, _)| registry.needs_asking(name)));
+
+        registry.apply_restore_ack(&all[..1], &[SubscribeAckReason::GrantedQos0], None);
+        registry.apply_restore_ack(&all[1..2], &[SubscribeAckReason::NotAuthorized], None);
+        registry.refuse_locally(
+            &[(all[2].0.clone(), SubscribeAckReason::WildcardSubscriptionsNotSupported)],
+            NOT_OFFERED,
+        );
+        registry.upsert(vec![all[3].clone()]);
+        registry.remove(vec![all[4].0.clone()]);
+        assert!(!registry.has_unanswered());
+        assert!(!registry.needs_asking("grant"));
+        assert!(registry.needs_asking("refuse"), "refused: the retry asks");
+        assert_eq!(registry.refused_grouped().len(), 1, "one SUBSCRIBE granted them");
+
+        assert!(!registry.begin_session(false), "a resumed session waits for none");
+        registry.begin_session(true);
+        assert!(
+            registry.begin_session(false),
+            "a resumed session waits for what the last one left unanswered"
+        );
+        assert_eq!(registry.unanswered_grouped().len(), 2, "two SUBSCRIBEs granted them");
+    }
+
+    /// The refused count follows every way an entry gains or loses its refusal, and the refused
+    /// list is republished only when it changed.
+    #[test]
+    fn the_refused_count_and_list_follow_the_entries() {
+        let (refused_tx, mut refused_rx) = watch::channel(Vec::new());
+        let mut registry = SubscriptionRegistry::new(refused_tx);
+        let filters = vec![filter("a"), filter("b"), filter("c")];
+        registry.upsert(filters.clone());
+        registry.begin_session(true);
+        let granted = [SubscribeAckReason::GrantedQos0; 3];
+        registry.apply_restore_ack(&filters, &granted, None);
+        assert!(!registry.has_refused());
+        registry.begin_session(true);
+        assert!(!refused_rx.has_changed().unwrap(), "nothing refused: not republished");
+
+        let refused = [SubscribeAckReason::NotAuthorized; 3];
+        registry.apply_restore_ack(&filters, &refused, None);
+        assert_eq!(registry.refused, 3);
+        assert_eq!(refused_rx.borrow_and_update().len(), 3);
+        registry.apply_restore_ack(&filters, &refused, None);
+        assert!(
+            !refused_rx.has_changed().unwrap(),
+            "the same refusal again: not republished"
+        );
+
+        registry.upsert(vec![filters[0].clone()]);
+        registry.remove(vec![filters[1].0.clone()]);
+        registry.apply_restore_ack(&filters[2..], &granted[..1], None);
+        assert_eq!(registry.refused, 0);
+        assert!(!registry.has_refused());
+        assert!(refused_rx.borrow_and_update().is_empty());
     }
 
     /// A restore SUBSCRIBE over the broker's (now smaller) Maximum Packet Size is split, in
@@ -1286,67 +953,49 @@ mod tests {
         assert_eq!(fit_to_packet_size(whole.clone(), &roomy, true, &registry), whole);
     }
 
-    /// End to end: the split SUBSCRIBEs each fit, and the restore succeeds.
-    #[tokio::test]
-    async fn resubscribe_sends_split_subscribes_that_fit() {
-        let (client_end, broker_end) = tokio::io::duplex(64 * 1024);
-        let (read_half, write_half) = tokio::io::split(client_end);
-        let mut framed_read = FramedRead::new(read_half, V5Codec::with_max_packet_size(0));
-        let mut framed_write = FramedWrite::new(write_half, V5Codec::new(0, 30));
-        let mut inflight = InflightPots::new(NonZeroU16::new(8).expect("nz"));
-        let filters = vec![filter("f/aaaaaaaaaaaaaa"), filter("f/bbbbbbbbbbbbbb")];
+    /// The running size of the split agrees with encoding each SUBSCRIBE: every part fits, and
+    /// the next filter of the same group would not have, for limits around the filter sizes.
+    #[test]
+    fn the_split_agrees_with_the_encoded_size() {
+        let filters: Vec<_> = (1..40).map(|n| filter(&"x".repeat(n * 7 % 23 + 1))).collect();
         let registry = RwLock::new(SubscriptionRegistry::default());
         registry.write().unwrap().upsert(filters.clone());
-
-        let broker = tokio::spawn(async move {
-            let (read_half, write_half) = tokio::io::split(broker_end);
-            let mut broker_read = FramedRead::new(read_half, V5Codec::with_max_packet_size(0));
-            let mut broker_write = FramedWrite::new(write_half, V5Codec::with_max_packet_size(0));
-            let mut sizes = Vec::new();
-            while sizes.len() < 2 {
-                let Some(Ok((DecodedFrame::Control(Packet::Subscribe(sub)), remaining_length))) =
-                    broker_read.next().await
-                else {
-                    continue;
+        for (id, ids_available) in [(None, false), (NonZeroU32::new(300), true)] {
+            for limit in 20..140 {
+                let codec = V5Codec::new(0, limit);
+                let fitted = fit_to_packet_size(vec![(id, filters.clone())], &codec, ids_available, &registry);
+                let subscribe = |part: &[(ByteString, SubscriptionOptions)]| {
+                    Packet::Subscribe(Subscribe {
+                        packet_id: NonZeroU16::MAX,
+                        id: id.filter(|_| ids_available),
+                        user_properties: Vec::new(),
+                        topic_filters: part.to_vec(),
+                    })
                 };
-                // Type byte and a one-byte Remaining Length in front of the body.
-                sizes.push(2 + remaining_length);
-                let ack = SubscribeAck {
-                    packet_id: sub.packet_id,
-                    properties: Vec::new(),
-                    reason_string: None,
-                    status: vec![SubscribeAckReason::GrantedQos1; sub.topic_filters.len()],
-                };
-                broker_write.send(Packet::SubscribeAck(ack)).await.expect("suback");
+                for (n, (_, part)) in fitted.iter().enumerate() {
+                    assert!(
+                        codec.fits_outbound(&subscribe(part)),
+                        "limit {limit}: part {n} too large"
+                    );
+                    if let Some((_, next)) = fitted.get(n + 1) {
+                        let mut grown = part.clone();
+                        grown.push(next[0].clone());
+                        assert!(
+                            !codec.fits_outbound(&subscribe(&grown)),
+                            "limit {limit}: part {n} split early"
+                        );
+                    }
+                }
+                let sent = fitted.iter().map(|(_, part)| part.len()).sum::<usize>();
+                let alone = filters
+                    .iter()
+                    .filter(|f| codec.fits_outbound(&subscribe(std::slice::from_ref(f))));
+                assert_eq!(
+                    sent,
+                    alone.count(),
+                    "limit {limit}: every filter that fits alone is sent"
+                );
             }
-            sizes
-        });
-
-        let (handoff, _handoff_rx) = flume::bounded::<crate::codec::InboundMessage>(1);
-        let stats = crate::stats::Stats::default();
-        let mut topic_aliases = super::super::topic_alias::InboundTopicAliases::new(0);
-        let response_router = crate::request::ResponseRouter::default();
-        resubscribe_pending(
-            &mut framed_read,
-            &mut framed_write,
-            &mut inflight,
-            &registry,
-            vec![(None, filters)],
-            Duration::from_secs(5),
-            &CancellationToken::new(),
-            ResubscribeInbound {
-                handoff: &handoff,
-                stats: &stats,
-                topic_aliases: &mut topic_aliases,
-                subscription_identifiers_available: false,
-                filter_support: FilterSupport::default(),
-                response_router: &response_router,
-                keep_alive: Duration::ZERO,
-            },
-        )
-        .await
-        .expect("restored");
-        let sizes = broker.await.expect("broker");
-        assert!(sizes.iter().all(|&size| size <= 30), "{sizes:?}");
+        }
     }
 }

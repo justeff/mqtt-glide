@@ -88,7 +88,7 @@ pub(super) fn complete_subscribe_ack(
         return Ok(());
     }
     let packet_id = ack.packet_id;
-    let Some(pending) = waiters.subscribe.remove(&packet_id) else {
+    let Some(pending) = waiters.remove_subscribe(packet_id) else {
         // Unknown / duplicate SUBACK (wrong pot or already completed) — ignore.
         return Ok(());
     };
@@ -106,7 +106,7 @@ pub(super) fn complete_subscribe_ack(
     let Some(reply) = pending.reply else {
         // The driver's retry of a refused restore: no caller, only the registry to update.
         if let Ok(mut registry) = subscription_registry.write() {
-            registry.apply_restore_ack(&pending.filters, &ack.status, ack.reason_string.as_ref(), true);
+            registry.apply_restore_ack(&pending.filters, &ack.status, ack.reason_string.as_ref());
         }
         return Ok(());
     };
@@ -160,7 +160,7 @@ pub(super) fn complete_unsubscribe_ack(
         return Ok(());
     }
     let packet_id = ack.packet_id;
-    let Some(pending) = waiters.unsubscribe.remove(&packet_id) else {
+    let Some(pending) = waiters.remove_unsubscribe(packet_id) else {
         // Unknown / duplicate UNSUBACK (wrong pot or already completed) — ignore.
         return Ok(());
     };

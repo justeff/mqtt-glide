@@ -583,7 +583,7 @@ where
 
     let result = send_request(framed, packet, flush_abort).await;
     if let Some(error) = request_error(&result)
-        && let Some(pending) = waiters.subscribe.remove(&packet_id)
+        && let Some(pending) = waiters.remove_subscribe(packet_id)
     {
         inflight.release_subscribe(packet_id);
         if let Some(reply) = pending.reply {
@@ -718,7 +718,7 @@ where
 
     let result = send_request(framed, packet, flush_abort).await;
     if let Some(error) = request_error(&result)
-        && let Some(pending) = waiters.unsubscribe.remove(&packet_id)
+        && let Some(pending) = waiters.remove_unsubscribe(packet_id)
     {
         inflight.release_subscribe(packet_id);
         let _ = pending.reply.send(Err(error));

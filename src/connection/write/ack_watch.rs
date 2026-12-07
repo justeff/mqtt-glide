@@ -27,12 +27,35 @@ pub(super) struct AckWatch {
     counted: u32,
     /// Send order of the oldest in-flight publish, and the counted look that first saw it.
     head: Option<(u64, u32)>,
+    hold_up: HoldUp,
+}
+
+/// Tells whether the client itself was the bottleneck between two looks, so that a request
+/// it kept from being answered (an answer unread in the socket) is not blamed on the broker.
+#[derive(Default)]
+pub(super) struct HoldUp {
     /// [`HandoffStall::events`] at the previous look.
     seen_handoff: u32,
     /// The write task's blocked-flush progress counter at the previous look.
     seen_progress: u32,
     /// [`HandoffStall::reading_state`]'s drain count at the previous look.
     seen_drained: u32,
+}
+
+impl HoldUp {
+    /// Whether the client was the bottleneck since the previous look: the read task waited on
+    /// a full inbound handoff, a flush waited on a full socket and then moved, or the read task
+    /// was busy without once reading the socket dry.
+    pub(super) fn since_last_look(&mut self, handoff: &HandoffStall, blocked_progress: &AtomicU32) -> bool {
+        let events = handoff.events();
+        let handoff_waited = std::mem::replace(&mut self.seen_handoff, events) != events;
+        let flush_waited = super::peer_drained_socket(blocked_progress, &mut self.seen_progress);
+        // Busy the whole interval without once reading the socket dry (an inline handler that
+        // blocks, a long backlog): an answer may sit unread in it.
+        let (reading_idle, drained) = handoff.reading_state();
+        let read_busy = std::mem::replace(&mut self.seen_drained, drained) == drained && !reading_idle;
+        handoff.is_stalled() || handoff_waited || flush_waited || read_busy
+    }
 }
 
 impl AckWatch {
@@ -42,9 +65,7 @@ impl AckWatch {
             limit,
             counted: 0,
             head: None,
-            seen_handoff: 0,
-            seen_progress: 0,
-            seen_drained: 0,
+            hold_up: HoldUp::default(),
         })
     }
 
@@ -59,14 +80,7 @@ impl AckWatch {
 
     /// Whether the client was the bottleneck since the previous look.
     pub(super) fn client_held_up(&mut self, handoff: &HandoffStall, blocked_progress: &AtomicU32) -> bool {
-        let events = handoff.events();
-        let handoff_waited = std::mem::replace(&mut self.seen_handoff, events) != events;
-        let flush_waited = super::peer_drained_socket(blocked_progress, &mut self.seen_progress);
-        // Busy the whole interval without once reading the socket dry (an inline handler that
-        // blocks, a long backlog): an answer may sit unread in it.
-        let (reading_idle, drained) = handoff.reading_state();
-        let read_busy = std::mem::replace(&mut self.seen_drained, drained) == drained && !reading_idle;
-        handoff.is_stalled() || handoff_waited || flush_waited || read_busy
+        self.hold_up.since_last_look(handoff, blocked_progress)
     }
 
     /// One look. `head` is the send order of the oldest in-flight publish; `requests` the

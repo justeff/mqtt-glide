@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `publish().await`, `subscribe` and `unsubscribe` are bounded by one `ack_timeout` for the wait for room in the command channel and the wait for the acknowledgement together, instead of up to twice it; a publish's own `ack_timeout` (also `None`) now bounds its wait for room too
 - TLS without certificate files keeps its configuration across reconnects: the OS trust store is loaded once (and again after a failed handshake), and reconnects resume the TLS session. Certificate files are still read on every connect, now once more after a short pause on any read error, not only for a key that does not fit its chain
 - A client without a Client Identifier keeps the one the broker assigned for its reconnects instead of asking for a new one each time, and after a redirect asks the other server; `connect` accepts `clean_start(false)` without a client id, so such a session is resumed on reconnects
+- Subscriptions are restored after a reconnect by the running session: inbound messages, publishes and requests flow while the SUBSCRIBEs wait for their answers, and `Connected` follows once the broker answered all of them. Before, everything waited for the restore, and an application that took the next message only after its own publish completed stalled it until the reconnect. A session that ends before the restore was answered counts as a failed connect, as before. `fail_fast_when_disconnected` takes commands from the CONNACK on, also while `is_connected()` is still `false` during the restore
+- Restore SUBSCRIBEs are split to the broker's Maximum Packet Size in linear time, without encoding each part again per filter
 
 ### Removed
 
@@ -60,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `reauthenticate()` call queued just as its connection ended fails as `AppError::ConnectionLost` instead of running an exchange on the next connection
 - At most one DISCONNECT goes out, also when the `shutdown()` budget runs out while the drain's DISCONNECT waits for the socket ([MQTT-3.14.4-1]); a `shutdown()` that cuts short the flush in front of a protocol-error DISCONNECT still sends it with its reason (so the broker publishes the Will) instead of none or a Normal Disconnection
 - A broker DISCONNECT that the client read before its own write failed on the closing socket decides the outcome (a session takeover backs off longer, 0x87 drops the cached credentials) instead of the write error
+- A refused subscription is not asked for again while an UNSUBSCRIBE or SUBSCRIBE of the application for the same filter waits for its answer: sent behind it, the retry undid the application's request on the broker. Retries go out at most ten at a time
+- A retry whose SUBACK waits unread behind messages the application is slow to take no longer ends the connection after `ack_timeout`: as for the ack watchdog, time in which the client held the answer up does not count
+- A connection lost while it restored subscriptions no longer loses the filters the broker had not answered yet: the next connection asks for them also when it resumes the session the restore created (Session Present = 1), and `Connected` waits for their answer
 - An outbound Topic Alias holds its own copy of the topic: a bridge that republishes inbound messages no longer keeps each inbound PUBLISH (payload included) in memory for as long as its topic stays bound
 - Over WebSocket a large packet goes out in frames of at most 64 KiB, as the burst limit already promised, instead of one frame as large as the packet that a server's frame limit could refuse
 

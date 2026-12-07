@@ -62,6 +62,15 @@ struct WriteSessionOverrides {
     inflight_capacity: NonZeroU16,
     session_carry: Option<SessionCarry>,
     keep_alive: Duration,
+    /// Remembered subscriptions, each granted by its own SUBSCRIBE, that this fresh session
+    /// restores.
+    restore: Vec<String>,
+    /// The driver's `Connected` signal (see [`WriteSession::restore_ready`]).
+    restore_ready: Option<oneshot::Sender<()>>,
+    /// The read task's stall state, which the watchdogs read.
+    handoff_stalled: Arc<crate::connection::read::HandoffStall>,
+    /// How long a SUBACK, PUBACK or UNSUBACK may take.
+    ack_timeout: Duration,
 }
 
 impl Default for WriteSessionOverrides {
@@ -72,6 +81,10 @@ impl Default for WriteSessionOverrides {
             inflight_capacity: nonzero!(4u16),
             session_carry: None,
             keep_alive: Duration::from_secs(3600),
+            restore: Vec::new(),
+            restore_ready: None,
+            handoff_stalled: Arc::default(),
+            ack_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -101,6 +114,13 @@ where
     let (read_done_tx, read_done_rx) = oneshot::channel();
     let _ = read_done_tx.send(());
     let subscription_registry = Arc::new(RwLock::new(SubscriptionRegistry::default()));
+    if !overrides.restore.is_empty() {
+        let mut registry = subscription_registry.write().expect("registry");
+        for filter in overrides.restore {
+            registry.upsert(vec![(ByteString::from(filter), SubscriptionOptions::default())]);
+        }
+        registry.begin_session(true);
+    }
 
     let writer = SharedWriter::new(framed);
     let queue_writer = writer.clone();
@@ -119,7 +139,7 @@ where
         graceful_disconnect_timeout: Duration::from_secs(2),
         max_qos: overrides.max_qos,
         retain_available: overrides.retain_available,
-        handoff_stalled: Arc::default(),
+        handoff_stalled: overrides.handoff_stalled,
         inbound_activity: Arc::new(AtomicBool::new(false)),
         bench_inbound_publish_ack_counter: None,
         resumable: overrides.session_carry.is_some(),
@@ -130,9 +150,10 @@ where
         filter_support: Default::default(),
         socket_written: None,
         stats: Default::default(),
-        ack_timeout: Duration::from_secs(30),
+        ack_timeout: overrides.ack_timeout,
         ack_stall_timeout: None,
         will_on_drop: None,
+        restore_ready: overrides.restore_ready,
     };
     let join = tokio::spawn(async move {
         let mut command_rx = command_rx;
@@ -291,10 +312,7 @@ fn app_error_from_write_outcome_mapping() {
 /// never as channel-closed.
 #[tokio::test]
 async fn fail_waiters_for_outcome_maps_transport_not_command_channel_closed() {
-    let mut waiters = SubUnsubWaiters {
-        subscribe: PacketIdMap::default(),
-        unsubscribe: PacketIdMap::default(),
-    };
+    let mut waiters = SubUnsubWaiters::new();
     let mut publish_waiters = PublishWaiters::new();
     let mut inflight = InflightPots::new(nonzero!(4u16));
     let id = inflight.alloc_publish().expect("alloc");
@@ -678,6 +696,173 @@ async fn shutdown_during_a_blocked_protocol_disconnect_sends_nothing_after_it() 
         .expect("write task ends")
         .expect("join");
     assert_eq!(outcome, WriteOutcome::Shutdown);
+}
+
+/// Ten restore SUBSCRIBEs, together larger than the pipe a broker that stopped reading leaves.
+fn blocking_restore() -> Vec<String> {
+    (0..10)
+        .map(|index| format!("restore/{index}/{}", "x".repeat(500)))
+        .collect()
+}
+
+/// A restore window of 8 to 16 KiB on a socket that does not drain, as a broker that stopped
+/// reading leaves it: `shutdown()` still ends the write task. The SUBSCRIBEs past
+/// `FramedWrite`'s 8 KiB boundary must not flush inside the feed, where nothing stops it.
+#[tokio::test(start_paused = true)]
+async fn shutdown_ends_a_restore_window_past_the_feed_boundary() {
+    let (framed, _peer_end) = duplex_framed_write();
+    let restore = (0..10)
+        .map(|index| format!("restore/{index}/{}", "x".repeat(1400)))
+        .collect();
+    let harness = spawn_write_task(
+        framed,
+        WriteSessionOverrides {
+            restore,
+            ..WriteSessionOverrides::default()
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.shutdown_notify.cancel();
+    let outcome = timeout(Duration::from_secs(5), harness.join)
+        .await
+        .expect("the write task ends")
+        .expect("join");
+    assert_eq!(outcome, WriteOutcome::Shutdown);
+}
+
+/// The restore SUBSCRIBE waits behind a backlog that takes longer than `ack_timeout` to leave
+/// a slow uplink: its SUBACK deadline counts from when it left, so the SUBACK that follows
+/// in time completes the restore instead of the connection ending over a missing answer.
+#[tokio::test(start_paused = true)]
+async fn a_restore_slow_to_leave_gets_its_whole_ack_timeout() {
+    use crate::codec::{DecodedFrame, Packet};
+    use tokio_util::codec::Decoder;
+
+    let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = OpensLater {
+        open_at: Box::pin(tokio::time::sleep(Duration::from_secs(10))),
+        written: Arc::clone(&written),
+    };
+    let mut framed = FramedWrite::new(writer, V5Codec::with_max_packet_size(0));
+    framed.write_buffer_mut().extend_from_slice(&[0xC0, 0x00]); // a PINGREQ not yet written
+    let (ready_tx, mut ready_rx) = oneshot::channel();
+    // The read task waits on an empty socket: no SUBACK sits unread in it.
+    let handoff_stalled: Arc<crate::connection::read::HandoffStall> = Arc::default();
+    handoff_stalled.socket_drained();
+    let harness = spawn_write_task(
+        framed,
+        WriteSessionOverrides {
+            restore: vec!["restore/a".to_owned()],
+            restore_ready: Some(ready_tx),
+            ack_timeout: Duration::from_secs(5),
+            handoff_stalled,
+            ..WriteSessionOverrides::default()
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
+    assert!(
+        !harness.join.is_finished(),
+        "the connection ended before the broker could answer"
+    );
+    let mut codec = V5Codec::with_max_packet_size(0);
+    let mut bytes = BytesMut::from(&written.lock().expect("written")[..]);
+    let mut subscribe_id = None;
+    while let Ok(Some((frame, _))) = codec.decode(&mut bytes) {
+        if let DecodedFrame::Control(Packet::Subscribe(subscribe)) = frame {
+            subscribe_id = Some(subscribe.packet_id);
+        }
+    }
+    harness
+        .control_tx
+        .try_send(subscribe_ack(subscribe_id.expect("the restore SUBSCRIBE went out")))
+        .expect("suback");
+    timeout(Duration::from_secs(1), &mut ready_rx)
+        .await
+        .expect("Connected after the SUBACK")
+        .expect("ready");
+    harness.cancel.cancel();
+}
+
+/// `shutdown()` while the restore SUBSCRIBEs wait for a full socket: once the broker reads
+/// again it gets them and one Normal DISCONNECT, the last packet; `Connected` never fires.
+#[tokio::test]
+async fn shutdown_while_the_restore_waits_for_the_socket_sends_one_disconnect_last() {
+    use crate::codec::{DecodedFrame, Packet};
+
+    let (framed, peer_end) = duplex_framed_write();
+    let (ready_tx, mut ready_rx) = oneshot::channel();
+    let harness = spawn_write_task(
+        framed,
+        WriteSessionOverrides {
+            restore: blocking_restore(),
+            restore_ready: Some(ready_tx),
+            ..WriteSessionOverrides::default()
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.shutdown_notify.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut peer = FramedRead::new(peer_end, V5Codec::with_max_packet_size(0));
+    let mut frames = Vec::new();
+    while let Ok(Some(Ok((frame, _)))) = timeout(Duration::from_secs(3), peer.next()).await {
+        frames.push(match frame {
+            DecodedFrame::Control(Packet::Disconnect(d)) => format!("DISCONNECT({:?})", d.reason_code),
+            DecodedFrame::Control(other) => format!("{:?}", other.packet_type()),
+            DecodedFrame::Publish(_) => "PUBLISH".to_owned(),
+        });
+    }
+    let disconnects: Vec<_> = frames.iter().filter(|f| f.starts_with("DISCONNECT")).collect();
+    assert_eq!(disconnects, ["DISCONNECT(NormalDisconnection)"], "{frames:?}");
+    assert_eq!(
+        frames.last().map(String::as_str),
+        Some("DISCONNECT(NormalDisconnection)")
+    );
+    assert!(frames.len() > 1, "the restore SUBSCRIBEs went out first: {frames:?}");
+    let outcome = timeout(Duration::from_secs(3), harness.join)
+        .await
+        .expect("write task ends")
+        .expect("join");
+    assert_eq!(outcome, WriteOutcome::Shutdown);
+    assert!(
+        ready_rx.try_recv().is_err(),
+        "no Connected for a restore never answered"
+    );
+}
+
+/// A broker that stops reading while the restore SUBSCRIBEs wait for the socket: the write
+/// stall ends the connection as unresponsive, and `Connected` never fires.
+#[tokio::test]
+async fn a_restore_stuck_on_a_full_socket_ends_the_connection() {
+    let (framed, _peer_end) = duplex_framed_write();
+    let (ready_tx, mut ready_rx) = oneshot::channel();
+    let harness = spawn_write_task(
+        framed,
+        WriteSessionOverrides {
+            restore: blocking_restore(),
+            restore_ready: Some(ready_tx),
+            keep_alive: Duration::from_millis(200),
+            ..WriteSessionOverrides::default()
+        },
+    );
+    let outcome = timeout(Duration::from_secs(3), harness.join)
+        .await
+        .expect("write task ends")
+        .expect("join");
+    assert!(
+        matches!(
+            outcome,
+            WriteOutcome::Transport(TransportError::Unresponsive {
+                awaited: crate::error::Awaited::WriteProgress,
+                ..
+            })
+        ),
+        "{outcome:?}"
+    );
+    assert!(
+        ready_rx.try_recv().is_err(),
+        "no Connected for a restore never answered"
+    );
 }
 
 #[tokio::test]

@@ -530,6 +530,9 @@ pub struct MqttClient {
     pub(crate) ack_timeout: Duration,
     /// Set by the driver between Connected and Disconnected.
     connected: Arc<AtomicBool>,
+    /// Set by the driver while a connection is up, also before Connected while subscriptions
+    /// are restored: what [`ConnectOptions::fail_fast_when_disconnected`] asks.
+    link_up: Arc<AtomicBool>,
     /// [`ConnectOptions::fail_fast_when_disconnected`].
     fail_fast_when_disconnected: bool,
     /// Session phase watch (the same one [`connect`] returns), for [`Self::session_phase`].
@@ -589,6 +592,7 @@ struct ClientOptions {
 /// State the driver shares with every client handle.
 struct DriverShared {
     connected: Arc<AtomicBool>,
+    link_up: Arc<AtomicBool>,
     phase: watch::Receiver<SessionPhase>,
     refused: watch::Receiver<Vec<crate::RefusedSubscription>>,
     router: Arc<crate::request::ResponseRouter>,
@@ -611,6 +615,7 @@ impl MqttClient {
             handles: Arc::new(handles),
             ack_timeout: options.ack_timeout,
             connected: shared.connected,
+            link_up: shared.link_up,
             fail_fast_when_disconnected: options.fail_fast_when_disconnected,
             phase: shared.phase,
             refused: shared.refused,
@@ -737,7 +742,9 @@ impl MqttClient {
         }
     }
 
-    /// Whether a session is currently up (between `Connected` and `Disconnected`).
+    /// Whether a session is currently up (between `Connected` and `Disconnected`). After a
+    /// reconnect that restores subscriptions, only once the broker answered them (see
+    /// [`SessionPhase::Connected`]).
     ///
     /// A snapshot: the connection can drop right after this returns. For readiness waits use
     /// the [`SessionPhase`] watch or a [`LifecycleHook`].
@@ -779,13 +786,20 @@ impl MqttClient {
         self.stats.snapshot(commands.max_capacity() - commands.capacity())
     }
 
+    /// Whether the driver has a connection up (see [`Self::check_accepting`]).
+    #[cfg(test)]
+    pub(crate) fn link_up_for_test(&self) -> bool {
+        self.link_up.load(Ordering::Acquire)
+    }
+
     /// Refuses a command before it is queued: shutting down, or disconnected in fail-fast mode.
     #[inline]
     fn check_accepting(&self) -> Result<(), AppError> {
         if self.handles.shutting_down.load(Ordering::Acquire) {
             return Err(AppError::ShuttingDown);
         }
-        if self.fail_fast_when_disconnected && !self.is_connected() {
+        // The link, not Connected: while subscriptions are restored, commands go out at once.
+        if self.fail_fast_when_disconnected && !self.link_up.load(Ordering::Acquire) {
             return Err(AppError::NotConnected);
         }
         Ok(())
@@ -1369,6 +1383,7 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     let shutdown_notify = crate::connection::StopSignal::new();
     let handles_dropped = Arc::new(AtomicBool::new(false));
     let connected = Arc::new(AtomicBool::new(false));
+    let link_up = Arc::new(AtomicBool::new(false));
     let router = Arc::new(crate::request::ResponseRouter::default());
     let stats = crate::stats::Stats::default();
     let ack_deadlines = AckDeadlines::default();
@@ -1388,6 +1403,7 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
         phase_tx,
         lifecycle,
         connected: Arc::clone(&connected),
+        link_up: Arc::clone(&link_up),
         response_router: Arc::clone(&router),
         reauth: reauth_link,
         refused_subscriptions: refused_tx,
@@ -1428,6 +1444,7 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
             &client_options,
             DriverShared {
                 connected,
+                link_up,
                 phase: phase_rx.clone(),
                 refused: refused_rx,
                 router,
@@ -3836,8 +3853,8 @@ mod tests {
         let _ = run.await;
     }
 
-    /// [MQTT-3.9.3-2], [MQTT-3.11.3-2]: a SUBACK or UNSUBACK that does not carry one reason code
-    /// per filter is not an answer; the request fails and the client leaves with 0x82.
+    /// [MQTT-3.8.4-6], [MQTT-3.9.3-2], [MQTT-3.11.3-2]: a SUBACK or UNSUBACK that does not carry
+    /// one reason code per filter is not an answer; the request fails and the client leaves with 0x82.
     #[rstest]
     #[case::suback_short(AckKind::Subscribe, -1)]
     #[case::suback_long(AckKind::Subscribe, 1)]

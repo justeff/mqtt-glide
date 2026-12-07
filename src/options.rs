@@ -243,6 +243,8 @@ pub struct ConnectOptions {
     pub outbound_topic_aliases: u16,
     /// Reject commands with [`crate::AppError::NotConnected`] while no connection is up
     /// (connecting, reconnect backoff) instead of queueing them for the next connection.
+    /// Commands are taken from the CONNACK on, also while the subscriptions are being restored
+    /// and [`crate::MqttClient::is_connected`] is still `false`: they go out at once then.
     ///
     /// Default `false`: queueing is what a resumable session wants, and the caller's wait is
     /// still bounded by [`Self::ack_timeout`]. Set it when a publish that cannot go out now is

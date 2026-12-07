@@ -300,10 +300,14 @@ pub(crate) enum WriteOutcome {
 pub(super) struct SubUnsubWaiters {
     pub(super) subscribe: PacketIdMap<PendingSubscribe>,
     pub(super) unsubscribe: PacketIdMap<PendingUnsubscribe>,
+    /// A request left the maps since [`Self::take_changed`]: answered or failed to send. The
+    /// subscription restore looks again then (see [`restore::Restore`]), whichever path removed
+    /// it. Set at the start, so it looks once at first.
+    changed: bool,
 }
 
 pub(super) struct PendingSubscribe {
-    /// `None` for the driver's own retry of a refused restore ([`restore::RestoreRetry`]).
+    /// `None` for the driver's own SUBSCRIBEs restoring subscriptions ([`restore::Restore`]).
     pub(super) reply: Option<SubscribeReply>,
     pub(super) filters: Vec<(ByteString, SubscriptionOptions)>,
     /// Subscription Identifier the SUBSCRIBE carried (kept in the registry for resubscribe).
@@ -353,7 +357,27 @@ impl SubUnsubWaiters {
         Self {
             subscribe: PacketIdMap::default(),
             unsubscribe: PacketIdMap::default(),
+            changed: true,
         }
+    }
+
+    /// Takes the SUBSCRIBE waiter of `packet_id` out, if any.
+    pub(super) fn remove_subscribe(&mut self, packet_id: std::num::NonZeroU16) -> Option<PendingSubscribe> {
+        let removed = self.subscribe.remove(&packet_id);
+        self.changed |= removed.is_some();
+        removed
+    }
+
+    /// Takes the UNSUBSCRIBE waiter of `packet_id` out, if any.
+    pub(super) fn remove_unsubscribe(&mut self, packet_id: std::num::NonZeroU16) -> Option<PendingUnsubscribe> {
+        let removed = self.unsubscribe.remove(&packet_id);
+        self.changed |= removed.is_some();
+        removed
+    }
+
+    /// Whether a request left the maps since the last call.
+    pub(super) fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
 
     fn is_empty(&self) -> bool {
@@ -635,7 +659,7 @@ pub(super) struct BrokerPublishLimits {
 }
 
 /// Negotiated session parameters used by the write task (generation binding, keep-alive).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct WriteSession {
     /// Connection generation for stale PUBACK discard.
     pub generation: Generation,
@@ -686,6 +710,9 @@ pub(crate) struct WriteSession {
     /// With a Will configured: set when the last client handle was dropped, so the DISCONNECT
     /// asks the broker to publish the Will (0x04).
     pub will_on_drop: Option<Arc<AtomicBool>>,
+    /// Fired once every remembered subscription was answered by this connection's broker; the
+    /// driver reports `Connected` then. `None` when it did not wait.
+    pub restore_ready: Option<oneshot::Sender<()>>,
 }
 
 /// Runs the write task until cancelled, shut down, or signalled to exit.
@@ -729,7 +756,12 @@ where
     let pending_acks = shared.pending_acks();
     let subscription_identifiers_available = session.subscription_identifiers_available;
     let filter_support = session.filter_support;
-    let mut restore = restore::RestoreRetry::new(&subscription_registry, session.ack_timeout, filter_support);
+    let mut restore = restore::Restore::new(
+        session.restore_ready,
+        session.ack_timeout,
+        filter_support,
+        subscription_identifiers_available,
+    );
     let mut awaiting_pingresp = false;
     let generation = session.generation;
     let publish_limits = BrokerPublishLimits {
@@ -818,6 +850,43 @@ where
                 Err(outcome) => Err(outcome),
             };
             if let Err(outcome) = sent {
+                return finish_hot_path_write_outcome(
+                    &mut framed,
+                    GracefulDisconnectCtx {
+                        control_rx: &mut control_rx,
+                        waiters: &mut waiters,
+                        publish_waiters: &mut publish_waiters,
+                        inflight: &mut inflight,
+                        flush_budget: graceful_disconnect_timeout,
+                        command_rx,
+                        publish_limits,
+                        subscription_registry: &subscription_registry,
+                        generation,
+                        read_stop: &read_stop,
+                        pending_acks,
+                        will_on_drop: will_on_drop.as_deref(),
+                    },
+                    read_done,
+                    outcome,
+                )
+                .await;
+            }
+        }
+
+        // Whichever path took a request out of the waiters, the restore looks again: what it
+        // held back may go now, and a refusal arms its retry.
+        if waiters.take_changed() && !shutdown_notify.is_cancelled() && !cancel.is_cancelled() {
+            let mut framed = lock_writer(&shared).await;
+            let io = restore::RestoreIo {
+                framed: &mut framed,
+                inflight: &mut inflight,
+                waiters: &mut waiters,
+                registry: &subscription_registry,
+                flush_abort,
+                handoff: &handoff_stalled,
+                blocked_progress: &blocked_progress,
+            };
+            if let Err(outcome) = restore.on_change(io).await {
                 return finish_hot_path_write_outcome(
                     &mut framed,
                     GracefulDisconnectCtx {
@@ -1355,17 +1424,16 @@ where
                 if shutdown_notify.is_cancelled() || cancel.is_cancelled() {
                     continue;
                 }
-                if let Err(outcome) = restore
-                    .on_wake(
-                        &mut framed,
-                        &mut inflight,
-                        &mut waiters,
-                        &subscription_registry,
-                        subscription_identifiers_available,
-                        flush_abort,
-                    )
-                    .await
-                {
+                let io = restore::RestoreIo {
+                    framed: &mut framed,
+                    inflight: &mut inflight,
+                    waiters: &mut waiters,
+                    registry: &subscription_registry,
+                    flush_abort,
+                    handoff: &handoff_stalled,
+                    blocked_progress: &blocked_progress,
+                };
+                if let Err(outcome) = restore.on_wake(io).await {
                     return finish_hot_path_write_outcome(
                         &mut framed,
                         GracefulDisconnectCtx {

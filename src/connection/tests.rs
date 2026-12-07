@@ -1329,6 +1329,7 @@ fn test_channels() -> (
         phase_tx: watch::channel(SessionPhase::initial()).0,
         lifecycle: Arc::new(NoopLifecycle),
         connected: Arc::default(),
+        link_up: Arc::default(),
         response_router: Arc::default(),
         reauth: None,
         handles_dropped: Arc::default(),
@@ -1431,7 +1432,7 @@ async fn resubscribe_aborts_on_cancel() {
     let finished = timeout(Duration::from_secs(1), run).await;
     assert!(
         finished.is_ok(),
-        "resubscribe_pending must respect cancel — run must finish well before SubAck timeout"
+        "shutdown during the restore must not wait for its SUBACK"
     );
 }
 
@@ -1725,31 +1726,6 @@ async fn unanswered_restore_retry_reconnects() {
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
-/// Unsubscribing a refused filter takes it off the list and stops the retries.
-#[tokio::test]
-async fn unsubscribe_stops_restore_retries() {
-    let (port, log) = spawn_restore_broker(|_, _| SubackPlan::Refuse).await;
-    let (client, run, _phase) = connect_and_lose_session(port, "restore/stop").await;
-
-    let mut refused = client.refused_subscriptions();
-    timeout(Duration::from_secs(5), refused.wait_for(|list| !list.is_empty()))
-        .await
-        .expect("refusal listed")
-        .expect("watch open");
-    client
-        .unsubscribe(vec![bytestring::ByteString::from_static("restore/stop")])
-        .await
-        .expect("unsubscribe");
-    assert!(refused.borrow().is_empty(), "UNSUBACK clears the list");
-
-    let before = log.lock().unwrap().len();
-    tokio::time::sleep(super::subscriptions::restore_retry_delay(8) * 2).await;
-    assert_eq!(log.lock().unwrap().len(), before, "no SUBSCRIBE after the unsubscribe");
-
-    client.shutdown().await.expect("shutdown");
-    let _ = timeout(Duration::from_secs(5), run).await;
-}
-
 /// Restoring subscriptions repeats the application's SUBSCRIBEs one by one: a broker that
 /// caps the filters per SUBSCRIBE (AWS IoT Core at 8) took each of them once already. They
 /// are pipelined: the broker here answers only once ten are waiting.
@@ -2027,6 +2003,45 @@ async fn lifecycle_hook_records_connected_then_disconnected() {
     );
 }
 
+/// With fail-fast on, a publish from the hook that sees Connected is taken: the link is
+/// up before the phase says so.
+#[tokio::test]
+async fn a_publish_on_connected_is_taken_with_fail_fast() {
+    use std::sync::{Mutex, OnceLock};
+
+    struct PublishingHook {
+        client: OnceLock<crate::MqttClient>,
+        results: Mutex<Vec<bool>>,
+    }
+
+    impl LifecycleHook for PublishingHook {
+        fn on_lifecycle(&self, phase: &SessionPhase) {
+            if let (SessionPhase::Connected { .. }, Some(client)) = (phase, self.client.get()) {
+                let taken = client.try_start_publish(Publish::new("t/hook", "x")).is_ok();
+                self.results.lock().expect("hook lock").push(taken);
+            }
+        }
+    }
+
+    let hook = Arc::new(PublishingHook {
+        client: OnceLock::new(),
+        results: Mutex::new(Vec::new()),
+    });
+    let port = spawn_mock_broker().await;
+    let options = crate::test_util::options_for(port).fail_fast_when_disconnected(true);
+    let (tx, _rx) = flume::bounded::<InboundMessage>(4);
+    let (client, connection, mut phase) =
+        connect(options, static_test_credentials(), NoReconnect, tx, Arc::clone(&hook)).expect("connect wiring");
+    let _ = hook.client.set(client.clone());
+
+    let run = tokio::spawn(connection.run());
+    await_connected(&mut phase).await;
+    client.shutdown().await;
+    let _ = timeout(Duration::from_secs(5), run).await;
+
+    assert_eq!(*hook.results.lock().expect("hook lock"), vec![true]);
+}
+
 /// handoff-accepted publishes remain available to the consumer after shutdown.
 ///
 /// Also asserts wire order PUBACK before DISCONNECT (requires the mock broker below).
@@ -2268,4 +2283,406 @@ async fn a_broker_disconnect_wins_over_the_write_error_it_caused() {
         "{outcome:?}"
     );
     assert!(command_rx.is_some(), "the command receiver goes back to the driver");
+}
+
+/// The filters of each SUBSCRIBE, and whether an UNSUBSCRIBE was then unanswered.
+type UnsubscribeRaceLog = Arc<std::sync::Mutex<Vec<(Vec<String>, bool)>>>;
+
+/// A mock broker session after the first: refuses every SUBSCRIBE, answers an UNSUBSCRIBE
+/// `unsuback_after` late, and logs each SUBSCRIBE with whether an
+/// UNSUBSCRIBE was then unanswered.
+async fn refusing_session(
+    mut framed_read: MockFramedRead,
+    mut framed_write: MockFramedWrite,
+    log: UnsubscribeRaceLog,
+    unsuback_after: Duration,
+) {
+    use crate::codec::{SubscribeAck, SubscribeAckReason, UnsubscribeAck, UnsubscribeAckReason};
+
+    let mut owed: Option<(tokio::time::Instant, crate::codec::Unsubscribe)> = None;
+    loop {
+        let due = owed.as_ref().map(|(at, _)| *at);
+        let frame = tokio::select! {
+            frame = framed_read.next() => frame,
+            () = async { tokio::time::sleep_until(due.expect("armed")).await }, if due.is_some() => {
+                let (_, unsub) = owed.take().expect("owed");
+                let _ = framed_write
+                    .send(Packet::UnsubscribeAck(UnsubscribeAck {
+                        packet_id: unsub.packet_id,
+                        properties: Vec::new(),
+                        reason_string: None,
+                        status: vec![UnsubscribeAckReason::Success; unsub.topic_filters.len()],
+                    }))
+                    .await;
+                continue;
+            }
+        };
+        match frame {
+            Some(Ok((DecodedFrame::Control(Packet::Subscribe(sub)), _))) => {
+                let filters = sub.topic_filters.iter().map(|(filter, _)| filter.to_string()).collect();
+                log.lock().unwrap().push((filters, owed.is_some()));
+                let _ = framed_write
+                    .send(Packet::SubscribeAck(SubscribeAck {
+                        packet_id: sub.packet_id,
+                        properties: Vec::new(),
+                        reason_string: None,
+                        status: vec![SubscribeAckReason::NotAuthorized; sub.topic_filters.len()],
+                    }))
+                    .await;
+            }
+            Some(Ok((DecodedFrame::Control(Packet::Unsubscribe(unsub)), _))) => {
+                owed = Some((tokio::time::Instant::now() + unsuback_after, unsub));
+            }
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => return,
+        }
+    }
+}
+
+/// A refused filter that the application is unsubscribing is not asked for again while its
+/// UNSUBSCRIBE waits for the UNSUBACK: the broker would subscribe it after the UNSUBSCRIBE.
+/// The UNSUBACK takes it off the list and ends the retries.
+#[tokio::test]
+async fn no_restore_retry_while_the_filter_is_being_unsubscribed() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let sessions = Arc::new(AtomicU32::new(0));
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let port = spawn_broker_loop({
+        let log = Arc::clone(&log);
+        move |mut framed_read, mut framed_write| {
+            let session = sessions.fetch_add(1, Ordering::SeqCst) + 1;
+            let log = Arc::clone(&log);
+            async move {
+                if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
+                    return;
+                }
+                if session == 1 {
+                    grant_one_subscribe_then_drop(&mut framed_read, &mut framed_write).await;
+                    return;
+                }
+                refusing_session(framed_read, framed_write, log, Duration::from_millis(400)).await;
+            }
+        }
+    })
+    .await;
+    let (client, run, _phase) = connect_and_lose_session(port, "restore/leaving").await;
+    let mut refused = client.refused_subscriptions();
+    timeout(Duration::from_secs(5), refused.wait_for(|list| !list.is_empty()))
+        .await
+        .expect("refusal listed")
+        .expect("watch open");
+    client
+        .unsubscribe(vec![bytestring::ByteString::from_static("restore/leaving")])
+        .await
+        .expect("unsubscribe");
+    assert!(refused.borrow().is_empty(), "UNSUBACK clears the list");
+
+    let before = log.lock().unwrap().len();
+    tokio::time::sleep(super::subscriptions::restore_retry_delay(8) * 2).await;
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log.len(), before, "no SUBSCRIBE after the unsubscribe");
+    assert!(
+        log.iter().all(|(_, behind_unsubscribe)| !behind_unsubscribe),
+        "a SUBSCRIBE went out behind the UNSUBSCRIBE: {log:?}"
+    );
+    client.shutdown().await.expect("shutdown");
+    let _ = timeout(Duration::from_secs(5), run).await;
+}
+
+/// Session 1 of a mock broker: grants the first SUBSCRIBE, then drops the client.
+async fn grant_one_subscribe_then_drop(framed_read: &mut MockFramedRead, framed_write: &mut MockFramedWrite) {
+    use crate::codec::{SubscribeAck, SubscribeAckReason};
+
+    while let Some(Ok((frame, _))) = framed_read.next().await {
+        if let DecodedFrame::Control(Packet::Subscribe(sub)) = frame {
+            let _ = framed_write
+                .send(Packet::SubscribeAck(SubscribeAck {
+                    packet_id: sub.packet_id,
+                    properties: Vec::new(),
+                    reason_string: None,
+                    status: vec![SubscribeAckReason::GrantedQos1; sub.topic_filters.len()],
+                }))
+                .await;
+            return;
+        }
+    }
+}
+
+/// The SUBACK of a retried restore sits unread behind messages the application is slow to
+/// take, longer than the ack timeout: the client held the answer up, not the broker, so the
+/// connection stays and the grant is applied.
+#[tokio::test]
+async fn a_retry_answer_behind_a_slow_consumer_keeps_the_connection() {
+    use crate::client::Subscription;
+    use crate::codec::{QoS, SubscribeAck, SubscribeAckReason};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let sessions = Arc::new(AtomicU32::new(0));
+    let port = spawn_broker_loop(move |mut framed_read, mut framed_write| {
+        let session = sessions.fetch_add(1, Ordering::SeqCst) + 1;
+        async move {
+            if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
+                return;
+            }
+            if session == 1 {
+                grant_one_subscribe_then_drop(&mut framed_read, &mut framed_write).await;
+                return;
+            }
+            let mut nth = 0;
+            while let Some(Ok((frame, _))) = framed_read.next().await {
+                let DecodedFrame::Control(Packet::Subscribe(sub)) = frame else {
+                    continue;
+                };
+                nth += 1;
+                // The retry's answer comes behind more messages than the client buffers.
+                if nth == 2 {
+                    for n in 1..=8u16 {
+                        let packet_id = NonZeroU16::new(n).expect("nz");
+                        send_inbound_qos1_publish(
+                            &mut framed_write,
+                            "restore/slow",
+                            b"m",
+                            packet_id,
+                            Default::default(),
+                        )
+                        .await;
+                    }
+                }
+                let status = if nth == 1 {
+                    SubscribeAckReason::NotAuthorized
+                } else {
+                    SubscribeAckReason::GrantedQos1
+                };
+                let _ = framed_write
+                    .send(Packet::SubscribeAck(SubscribeAck {
+                        packet_id: sub.packet_id,
+                        properties: Vec::new(),
+                        reason_string: None,
+                        status: vec![status; sub.topic_filters.len()],
+                    }))
+                    .await;
+            }
+        }
+    })
+    .await;
+
+    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
+    let options = ConnectOptions::new(url).ack_timeout(Duration::from_millis(300));
+    let (tx, rx) = flume::bounded::<InboundMessage>(2);
+    let (client, connection, mut phase) = connect(
+        options,
+        static_test_credentials(),
+        DelayedReconnect { delay: Duration::ZERO },
+        tx,
+        NoopLifecycle,
+    )
+    .expect("connect");
+    let run = tokio::spawn(connection.run());
+    await_connected(&mut phase).await;
+    client
+        .subscribe(vec![Subscription::new("restore/slow", QoS::AtLeastOnce)])
+        .await
+        .expect("subscribe");
+    let _ = await_disconnected(&mut phase).await;
+    await_connected(&mut phase).await;
+    let _ = phase.borrow_and_update();
+
+    // The consumer comes back after three ack timeouts.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    for _ in 0..8 {
+        timeout(Duration::from_secs(5), rx.recv_async())
+            .await
+            .expect("message")
+            .expect("open");
+    }
+    let mut refused = client.refused_subscriptions();
+    timeout(Duration::from_secs(5), refused.wait_for(|list| list.is_empty()))
+        .await
+        .expect("the retry's grant applied")
+        .expect("watch open");
+    assert!(
+        !phase.has_changed().unwrap(),
+        "the connection stayed: {:?}",
+        *phase.borrow()
+    );
+
+    client.shutdown().await.expect("shutdown");
+    let _ = timeout(Duration::from_secs(5), run).await;
+}
+
+/// While the broker has not answered the restored subscriptions, a QoS 1 publish goes out and
+/// completes, and `Connected` waits for the SUBACK. The broker here answers the restore only
+/// after the client's publish: before, the publish waited for the restore, and both for the
+/// ack timeout. With `fail_fast_when_disconnected` too: the link is up, so the publish is taken.
+#[rstest::rstest]
+#[case::queueing(false)]
+#[case::fail_fast(true)]
+#[tokio::test]
+async fn publishes_flow_while_subscriptions_are_restored(#[case] fail_fast: bool) {
+    use crate::client::Subscription;
+    use crate::codec::{PublishAck, PublishAckReason, QoS, SubscribeAck, SubscribeAckReason};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    let sessions = Arc::new(AtomicU32::new(0));
+    let suback_sent = Arc::new(AtomicBool::new(false));
+    let port = spawn_broker_loop({
+        let suback_sent = Arc::clone(&suback_sent);
+        move |mut framed_read, mut framed_write| {
+            let session = sessions.fetch_add(1, Ordering::SeqCst) + 1;
+            let suback_sent = Arc::clone(&suback_sent);
+            async move {
+                if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
+                    return;
+                }
+                if session == 1 {
+                    grant_one_subscribe_then_drop(&mut framed_read, &mut framed_write).await;
+                    return;
+                }
+                let mut restore = None;
+                while let Some(Ok((frame, _))) = framed_read.next().await {
+                    match frame {
+                        DecodedFrame::Control(Packet::Subscribe(sub)) => restore = Some(sub),
+                        DecodedFrame::Publish(publish) => {
+                            let Some(packet_id) = publish.meta.packet_id else {
+                                continue;
+                            };
+                            let ack = PublishAck {
+                                packet_id,
+                                reason_code: PublishAckReason::Success,
+                                properties: Vec::new(),
+                                reason_string: None,
+                            };
+                            let _ = framed_write.send(Packet::PublishAck(ack)).await;
+                            let Some(sub) = restore.take() else {
+                                continue;
+                            };
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            suback_sent.store(true, Ordering::SeqCst);
+                            let _ = framed_write
+                                .send(Packet::SubscribeAck(SubscribeAck {
+                                    packet_id: sub.packet_id,
+                                    properties: Vec::new(),
+                                    reason_string: None,
+                                    status: vec![SubscribeAckReason::GrantedQos1; sub.topic_filters.len()],
+                                }))
+                                .await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
+    let options = ConnectOptions::new(url)
+        .ack_timeout(Duration::from_secs(1))
+        .fail_fast_when_disconnected(fail_fast);
+    let (tx, _rx) = flume::bounded::<InboundMessage>(4);
+    let (client, connection, mut phase) = connect(
+        options,
+        static_test_credentials(),
+        DelayedReconnect { delay: Duration::ZERO },
+        tx,
+        NoopLifecycle,
+    )
+    .expect("connect");
+    let run = tokio::spawn(connection.run());
+    await_connected(&mut phase).await;
+    client
+        .subscribe(vec![Subscription::new("restore/flow", QoS::AtLeastOnce)])
+        .await
+        .expect("subscribe");
+    let _ = await_disconnected(&mut phase).await;
+    if fail_fast {
+        // Until the next CONNACK fail-fast refuses; from then on the publish is taken.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !client.link_up_for_test() {
+            assert!(tokio::time::Instant::now() < deadline, "next connection up in time");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!client.is_connected(), "still restoring: not Connected yet");
+    }
+
+    client
+        .publish("out/flow", "x")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .expect("the publish completes during the restore");
+    assert!(!client.is_connected(), "not Connected before the restore is answered");
+    await_connected(&mut phase).await;
+    assert!(suback_sent.load(Ordering::SeqCst), "Connected only after the SUBACK");
+
+    client.shutdown().await.expect("shutdown");
+    let _ = timeout(Duration::from_secs(5), run).await;
+}
+
+/// A connection that ends while its subscriptions are being restored never reports
+/// `Connected` and counts as a failed connect, not a lost session; the next one restores them.
+#[cfg(feature = "stats")]
+#[tokio::test]
+async fn a_connection_lost_during_the_restore_is_a_failed_connect() {
+    use crate::client::Subscription;
+    use crate::codec::QoS;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let sessions = Arc::new(AtomicU32::new(0));
+    let port = spawn_broker_loop(move |mut framed_read, mut framed_write| {
+        let session = sessions.fetch_add(1, Ordering::SeqCst) + 1;
+        async move {
+            if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
+                return;
+            }
+            match session {
+                1 | 3 => grant_one_subscribe_then_drop(&mut framed_read, &mut framed_write).await,
+                // Session 2 drops the client on its restore SUBSCRIBE.
+                _ => {
+                    while let Some(Ok((frame, _))) = framed_read.next().await {
+                        if let DecodedFrame::Control(Packet::Subscribe(_)) = frame {
+                            return;
+                        }
+                    }
+                }
+            }
+            if session == 3 {
+                // Stays up after granting the restore.
+                while let Some(Ok(_)) = framed_read.next().await {}
+            }
+        }
+    })
+    .await;
+
+    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
+    let (tx, _rx) = flume::bounded::<InboundMessage>(4);
+    let (client, connection, mut phase) = connect(
+        ConnectOptions::new(url),
+        static_test_credentials(),
+        DelayedReconnect { delay: Duration::ZERO },
+        tx,
+        NoopLifecycle,
+    )
+    .expect("connect");
+    let run = tokio::spawn(connection.run());
+    await_connected(&mut phase).await;
+    client
+        .subscribe(vec![Subscription::new("restore/lost", QoS::AtLeastOnce)])
+        .await
+        .expect("subscribe");
+    let _ = await_disconnected(&mut phase).await;
+    await_connected(&mut phase).await;
+    assert!(
+        matches!(*phase.borrow(), SessionPhase::Connected { generation: 3, .. }),
+        "the connection lost during the restore was never Connected: {:?}",
+        *phase.borrow()
+    );
+    let stats = client.stats().connection;
+    assert_eq!(
+        (stats.connects, stats.connection_losses, stats.connect_failures),
+        (2, 1, 1)
+    );
+
+    client.shutdown().await.expect("shutdown");
+    let _ = timeout(Duration::from_secs(5), run).await;
 }

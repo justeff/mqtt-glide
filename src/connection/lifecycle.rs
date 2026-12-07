@@ -24,11 +24,13 @@ pub enum SessionPhase {
     /// Active MQTT session after a successful CONNECT/CONNACK.
     ///
     /// On a reconnect where the broker holds no session (Clean Start, or no Session
-    /// Present), every previously granted subscription has already been asked for again
-    /// when this is published. One the broker refused is listed in
+    /// Present), this is published once the broker answered every previously granted
+    /// subscription, granted or refused; inbound messages, publishes and requests flow before
+    /// that. One the broker refused is listed in
     /// [`MqttClient::refused_subscriptions`](crate::MqttClient::refused_subscriptions) and
     /// retried on this connection. A resumed session keeps the broker's subscriptions as
-    /// they are.
+    /// they are, except those a connection lost while restoring left unanswered: it asks for
+    /// them before this is published.
     Connected {
         /// Connection generation for this session.
         generation: u64,

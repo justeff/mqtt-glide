@@ -105,13 +105,17 @@ impl V5Codec {
     }
 
     /// Whether [`Self::encode_packet`] could send `packet` within the Maximum Packet Size.
+    #[cfg(test)]
     pub(crate) fn fits_outbound(&self, packet: &Packet) -> bool {
         packet
             .encoded_body_len(outbound_body_budget(self.max_out_size))
-            .is_ok_and(|body_len| {
-                body_len <= MAX_VARIABLE_LENGTH as usize
-                    && (self.max_out_size == 0 || mqtt_wire_len(body_len) <= self.max_out_size)
-            })
+            .is_ok_and(|body_len| self.fits_outbound_body(body_len))
+    }
+
+    /// Whether a packet whose body (after the fixed header) is `body_len` bytes may be sent.
+    pub(crate) fn fits_outbound_body(&self, body_len: usize) -> bool {
+        body_len <= MAX_VARIABLE_LENGTH as usize
+            && (self.max_out_size == 0 || mqtt_wire_len(body_len) <= self.max_out_size)
     }
 
     /// Encode one control [`Packet`] by appending to `buf`.
