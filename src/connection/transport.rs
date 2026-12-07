@@ -20,6 +20,7 @@ use crate::auth::check_auth_data;
 use crate::client::SharedCredentials;
 use crate::codec::v5::ToReasonCode;
 use crate::codec::{Auth, AuthReasonCode, ConnectAck, DecodeError, DecodedFrame, DisconnectReason, Packet, V5Codec};
+use crate::error::ConnectionFailure;
 use crate::error::{ConnectionOutcome, ProtocolError, TransportError};
 use crate::options::ConnectOptions;
 
@@ -319,10 +320,10 @@ async fn within_connect<T>(
     timeout_at(tokio::time::Instant::from_std(deadline), step)
         .await
         .map_err(|_| {
-            ConnectionOutcome::Transport(TransportError::Connection(format!(
+            ConnectionOutcome::Transport(TransportError::Connection(ConnectionFailure::timed_out(format!(
                 "{what} timed out after {:?}",
                 options.connect_timeout
-            )))
+            ))))
         })
 }
 
@@ -371,9 +372,7 @@ fn apply_session_limits_to_codecs<W>(framed_write: &mut FramedWrite<W, V5Codec>,
 
 fn map_connect_send_error(error: crate::codec::EncodeError) -> ConnectionOutcome {
     match error {
-        crate::codec::EncodeError::Io(message) => {
-            ConnectionOutcome::Transport(TransportError::Connection(message.to_string()))
-        }
+        crate::codec::EncodeError::Io(failure) => ConnectionOutcome::Transport(TransportError::Connection(failure)),
         // The options themselves cannot go out: retrying would fail the same way every time.
         other => ConnectionOutcome::Application(crate::error::AppError::InvalidRequest(format!(
             "CONNECT cannot be encoded: {other}"
@@ -392,15 +391,12 @@ pub(crate) async fn open_tcp(options: &ConnectOptions, deadline: Instant) -> Res
     let mut stream = match timeout_at(tokio::time::Instant::from_std(deadline), dial).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
-            return Err(ConnectionOutcome::Transport(TransportError::Connection(
-                error.to_string(),
-            )));
+            return Err(ConnectionOutcome::Transport(TransportError::Connection(error.into())));
         }
         Err(_) => {
-            return Err(ConnectionOutcome::Transport(TransportError::Connection(format!(
-                "TCP connect timed out after {:?}",
-                options.connect_timeout
-            ))));
+            return Err(ConnectionOutcome::Transport(TransportError::Connection(
+                ConnectionFailure::timed_out(format!("TCP connect timed out after {:?}", options.connect_timeout)),
+            )));
         }
     };
 
@@ -411,9 +407,7 @@ pub(crate) async fn open_tcp(options: &ConnectOptions, deadline: Instant) -> Res
             None => Ok(()),
         });
     if let Err(error) = configured {
-        return Err(ConnectionOutcome::Transport(TransportError::Connection(
-            error.to_string(),
-        )));
+        return Err(ConnectionOutcome::Transport(TransportError::Connection(error.into())));
     }
 
     if let Some(proxy) = &options.http_proxy {
@@ -422,10 +416,12 @@ pub(crate) async fn open_tcp(options: &ConnectOptions, deadline: Instant) -> Res
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(ConnectionOutcome::Transport(error)),
             Err(_) => {
-                return Err(ConnectionOutcome::Transport(TransportError::Connection(format!(
-                    "HTTP proxy tunnel timed out after {:?}",
-                    options.connect_timeout
-                ))));
+                return Err(ConnectionOutcome::Transport(TransportError::Connection(
+                    ConnectionFailure::timed_out(format!(
+                        "HTTP proxy tunnel timed out after {:?}",
+                        options.connect_timeout
+                    )),
+                )));
             }
         }
     }
@@ -660,9 +656,9 @@ where
     .await
     .unwrap_or_else(|_| {
         Err((
-            ConnectionOutcome::Transport(TransportError::Connection(format!(
+            ConnectionOutcome::Transport(TransportError::Connection(ConnectionFailure::timed_out(format!(
                 "CONNACK timed out after {connect_timeout:?}"
-            ))),
+            )))),
             None,
         ))
     })
@@ -683,10 +679,9 @@ where
         Some(Ok((DecodedFrame::Control(Packet::Auth(auth)), _wire_len))) => Ok(HandshakePacket::Auth(auth)),
         Some(Ok((DecodedFrame::Control(other), _))) => unexpected(format!("{:?}", other.packet_type())),
         Some(Ok((DecodedFrame::Publish(_), _))) => unexpected("PUBLISH".into()),
-        Some(Err(DecodeError::Io(message))) => Err((
-            ConnectionOutcome::Transport(TransportError::Connection(message.to_string())),
-            None,
-        )),
+        Some(Err(DecodeError::Io(failure))) => {
+            Err((ConnectionOutcome::Transport(TransportError::Connection(failure)), None))
+        }
         Some(Err(error)) => Err((
             ConnectionOutcome::Protocol(ProtocolError::Decode(error.to_string())),
             Some(error.to_reason_code()),
@@ -888,7 +883,11 @@ mod tests {
         };
         match err {
             ConnectionOutcome::Transport(TransportError::Connection(message)) => {
-                assert!(message.contains("CONNACK timed out"), "unexpected message: {message}");
+                assert!(
+                    message.message().contains("CONNACK timed out"),
+                    "unexpected message: {message}"
+                );
+                assert_eq!(message.kind(), Some(std::io::ErrorKind::TimedOut));
             }
             other => panic!("expected Transport CONNACK timeout, got {other:?}"),
         }
@@ -907,9 +906,10 @@ mod tests {
         match err {
             ConnectionOutcome::Transport(TransportError::Connection(message)) => {
                 assert!(
-                    message.contains("TCP connect timed out"),
+                    message.message().contains("TCP connect timed out"),
                     "unexpected message: {message}"
                 );
+                assert_eq!(message.kind(), Some(std::io::ErrorKind::TimedOut));
             }
             other => panic!("expected Transport TCP timeout, got {other:?}"),
         }

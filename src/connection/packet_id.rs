@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::num::NonZeroU16;
 
+use crate::BackpressureKind;
 use crate::error::AppError;
 
 /// Map keyed by Packet Identifier, for the per-packet waiter tables on the write path.
@@ -100,7 +101,7 @@ impl InflightPots {
     /// IDs are chosen from `1..=publish_capacity` only (dense slot table).
     pub(crate) fn alloc_publish(&mut self) -> Result<NonZeroU16, AppError> {
         if !self.has_publish_capacity() {
-            return Err(AppError::Backpressure("publish inflight at capacity".into()));
+            return Err(AppError::Backpressure(BackpressureKind::PacketIdentifiers));
         }
         self.ensure_slot_len(usize::from(self.publish_capacity) + 1);
 
@@ -116,9 +117,7 @@ impl InflightPots {
             }
             candidate = Self::next_publish_after(candidate, self.publish_capacity);
         }
-        Err(AppError::Backpressure(
-            "no free packet identifiers in publish window".into(),
-        ))
+        Err(AppError::Backpressure(BackpressureKind::PacketIdentifiers))
     }
 
     /// Claims a specific publish ID carried over from the previous connection of a resumed
@@ -187,7 +186,7 @@ impl InflightPots {
                 return Ok(id);
             }
         }
-        Err(AppError::Backpressure("no free packet identifiers".into()))
+        Err(AppError::Backpressure(BackpressureKind::PacketIdentifiers))
     }
 
     /// Releases a publish-owned Packet Identifier after PUBACK, encode failure, or session teardown.

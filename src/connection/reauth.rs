@@ -372,10 +372,12 @@ impl Reauth {
                 // [MQTT-4.12.1-2] A failed re-authentication closes the connection.
                 Err(Failure {
                     reason: Some(DisconnectReason::UnspecifiedError),
-                    outcome: ReadOutcome::Transport(TransportError::Connection(format!(
-                        "no answer to re-authentication within {:?}",
-                        self.ack_timeout
-                    ))),
+                    outcome: ReadOutcome::Transport(TransportError::Connection(
+                        crate::error::ConnectionFailure::timed_out(format!(
+                            "no answer to re-authentication within {:?}",
+                            self.ack_timeout
+                        )),
+                    )),
                 })
             }
             // `next_event` only yields the event of the current state.

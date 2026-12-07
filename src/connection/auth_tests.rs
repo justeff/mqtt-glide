@@ -287,7 +287,11 @@ async fn authenticator_failing_or_stalling_during_connect_ends_the_attempt() {
     .await;
     match driver_result(driver).await {
         Err(ConnectionOutcome::Transport(TransportError::Connection(message))) => {
-            assert!(message.contains("enhanced authentication timed out"), "{message}");
+            assert!(
+                message.message().contains("enhanced authentication timed out"),
+                "{message}"
+            );
+            assert_eq!(message.kind(), Some(std::io::ErrorKind::TimedOut));
         }
         other => panic!("expected a connect timeout, got {other:?}"),
     }

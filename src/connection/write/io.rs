@@ -865,7 +865,7 @@ where
 
 pub(super) fn map_encode_error(error: EncodeError) -> WriteOutcome {
     match error {
-        EncodeError::Io(message) => WriteOutcome::Transport(TransportError::Connection(message.to_string())),
+        EncodeError::Io(failure) => WriteOutcome::Transport(TransportError::Connection(failure)),
         other => WriteOutcome::Protocol(ProtocolError::Violation(other.to_string())),
     }
 }

@@ -75,10 +75,12 @@ where
     {
         Ok(result) => result.map_err(ws_error)?,
         Err(_) => {
-            return Err(ConnectionOutcome::Transport(TransportError::Connection(format!(
-                "WebSocket handshake timed out after {:?}",
-                options.connect_timeout
-            ))));
+            return Err(ConnectionOutcome::Transport(TransportError::Connection(
+                crate::error::ConnectionFailure::timed_out(format!(
+                    "WebSocket handshake timed out after {:?}",
+                    options.connect_timeout
+                )),
+            )));
         }
     };
     let selected = response
@@ -86,9 +88,10 @@ where
         .get("Sec-WebSocket-Protocol")
         .and_then(|value| value.to_str().ok());
     if selected != Some(SUBPROTOCOL) {
-        return Err(ConnectionOutcome::Transport(TransportError::Connection(format!(
-            "WebSocket server selected subprotocol {selected:?}, MQTT requires \"mqtt\" ([MQTT-6.0.0-4])"
-        ))));
+        return Err(ConnectionOutcome::Transport(TransportError::Connection(
+            format!("WebSocket server selected subprotocol {selected:?}, MQTT requires \"mqtt\" ([MQTT-6.0.0-4])")
+                .into(),
+        )));
     }
     Ok(WsByteStream {
         ws,
@@ -109,8 +112,23 @@ fn ws_config(max_packet_size: u32) -> tungstenite::protocol::WebSocketConfig {
         .max_message_size(Some(twice_a_packet.max(64 * MIB)))
 }
 
+/// A WebSocket error as an I/O error, keeping the kind of one that came from the socket.
+fn ws_io(error: tungstenite::Error) -> io::Error {
+    match error {
+        tungstenite::Error::Io(io) => io,
+        other => io::Error::other(other),
+    }
+}
+
 fn ws_error(error: tungstenite::Error) -> ConnectionOutcome {
-    ConnectionOutcome::Transport(TransportError::Connection(format!("WebSocket: {error}")))
+    let kind = match &error {
+        tungstenite::Error::Io(io) => Some(io.kind()),
+        _ => None,
+    };
+    ConnectionOutcome::Transport(TransportError::Connection(crate::error::ConnectionFailure::new(
+        kind,
+        format!("WebSocket: {error}"),
+    )))
 }
 
 /// MQTT byte stream over a WebSocket connection (see module docs).
@@ -129,13 +147,13 @@ where
     /// Sends the pending write bytes as one binary frame and flushes the WebSocket.
     fn poll_send_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.write.is_empty() {
-            ready!(Pin::new(&mut self.ws).poll_ready(cx)).map_err(io::Error::other)?;
+            ready!(Pin::new(&mut self.ws).poll_ready(cx)).map_err(ws_io)?;
             let frame = self.write.split().freeze();
             Pin::new(&mut self.ws)
                 .start_send(Message::Binary(frame))
-                .map_err(io::Error::other)?;
+                .map_err(ws_io)?;
         }
-        Pin::new(&mut self.ws).poll_flush(cx).map_err(io::Error::other)
+        Pin::new(&mut self.ws).poll_flush(cx).map_err(ws_io)
     }
 }
 
@@ -163,7 +181,7 @@ where
                         "WebSocket text frame on an MQTT connection ([MQTT-6.0.0-1])",
                     )));
                 }
-                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
+                Some(Err(error)) => return Poll::Ready(Err(ws_io(error))),
             }
         }
     }
@@ -191,7 +209,7 @@ where
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.poll_send_pending(cx))?;
-        Pin::new(&mut this.ws).poll_close(cx).map_err(io::Error::other)
+        Pin::new(&mut this.ws).poll_close(cx).map_err(ws_io)
     }
 }
 

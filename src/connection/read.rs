@@ -827,7 +827,7 @@ async fn decode_error_disconnect(control_tx: &mpsc::Sender<ControlMessage>, erro
 
 fn map_decode_error(error: DecodeError) -> ReadOutcome {
     match error {
-        DecodeError::Io(message) => ReadOutcome::Transport(TransportError::Connection(message.to_string())),
+        DecodeError::Io(failure) => ReadOutcome::Transport(TransportError::Connection(failure)),
         other => ReadOutcome::Protocol(ProtocolError::Decode(other.to_string())),
     }
 }

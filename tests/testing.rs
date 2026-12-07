@@ -647,8 +647,12 @@ async fn the_builder_reconnects_by_default_but_fails_the_first_connect_at_once()
         .connect()
         .await;
     assert!(
-        matches!(refused, Err(ConnectError::Transport(TransportError::Connection(_)))),
-        "{:?}",
+        matches!(
+            &refused,
+            Err(ConnectError::Transport(TransportError::Connection(failure)))
+                if failure.kind() == Some(std::io::ErrorKind::ConnectionRefused)
+        ),
+        "the I/O error's kind is kept: {:?}",
         refused.err()
     );
     assert!(started.elapsed() < Duration::from_millis(500), "no retry before Err");

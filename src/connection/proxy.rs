@@ -40,10 +40,13 @@ where
         .and_then(|code| code.parse::<u16>().ok())
         .filter(|_| status_line.starts_with("HTTP/1."))
         .ok_or_else(|| {
-            TransportError::Connection(format!(
-                "HTTP proxy sent no HTTP status: \"{}\"",
-                crate::util::printable(status_line, STATUS_LINE_MAX)
-            ))
+            TransportError::Connection(
+                format!(
+                    "HTTP proxy sent no HTTP status: \"{}\"",
+                    crate::util::printable(status_line, STATUS_LINE_MAX)
+                )
+                .into(),
+            )
         })?;
     if (200..300).contains(&status) {
         Ok(())
@@ -73,7 +76,10 @@ async fn read_response_head<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Stri
 }
 
 fn proxy_io(error: std::io::Error) -> TransportError {
-    TransportError::Connection(format!("HTTP proxy: {error}"))
+    TransportError::Connection(crate::error::ConnectionFailure::new(
+        Some(error.kind()),
+        format!("HTTP proxy: {error}"),
+    ))
 }
 
 /// Standard base64 with padding (RFC 4648 §4), for the Basic credentials.

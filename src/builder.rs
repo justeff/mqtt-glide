@@ -375,7 +375,7 @@ async fn wait_until_connected(
             "session phase watch closed before Connected".into(),
         ))),
         Err(_elapsed) => Err(ConnectError::Transport(TransportError::Connection(
-            "timed out waiting for Connected".into(),
+            crate::error::ConnectionFailure::timed_out("timed out waiting for Connected"),
         ))),
     }
 }

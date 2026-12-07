@@ -729,7 +729,7 @@ impl MqttClient {
         let (reply, answer) = oneshot::channel();
         requests
             .push(generation, reply)
-            .map_err(|_| AppError::Backpressure("re-authentications are waiting already".into()))?;
+            .map_err(|_| AppError::Backpressure(crate::BackpressureKind::Reauthentication))?;
         let ended = phase.wait_for(
             |phase| !matches!(phase, SessionPhase::Connected { generation: current, .. } if *current == generation),
         );
@@ -811,7 +811,7 @@ impl MqttClient {
         self.check_accepting()?;
         // ArcSwap load — no lock across await; sender is only swapped on reconnect.
         self.command_tx.load().try_send(command).map_err(|error| match error {
-            TrySendError::Full(_) => AppError::Backpressure("command channel full".into()),
+            TrySendError::Full(_) => AppError::Backpressure(crate::BackpressureKind::CommandQueue),
             TrySendError::Closed(_) => AppError::CommandChannelClosed,
         })
     }
@@ -872,9 +872,7 @@ impl MqttClient {
                 Ok(Err(_closed)) if !Arc::ptr_eq(&sender, &self.command_tx.load_full()) => continue,
                 Ok(Err(_closed)) => return Err(AppError::CommandChannelClosed),
                 Err(_elapsed) => {
-                    // Only a deadline elapses, and only one with a limit exists.
-                    let limit = limit.unwrap_or_default();
-                    return Err(AppError::Backpressure(format!("command channel full for {limit:?}")));
+                    return Err(AppError::Backpressure(crate::BackpressureKind::CommandQueue));
                 }
             }
         }
@@ -2314,7 +2312,7 @@ mod tests {
             .try_start_publish(Publish::from(sample_message("t/bp", b"x")))
             .expect_err("full command channel must backpressure publish");
         assert!(
-            matches!(err.error, AppError::Backpressure(_)),
+            matches!(err.error, AppError::Backpressure(crate::BackpressureKind::CommandQueue)),
             "expected Backpressure, got {err:?}"
         );
         assert_eq!(err.delivery, crate::Delivery::NotSent, "{err:?}");

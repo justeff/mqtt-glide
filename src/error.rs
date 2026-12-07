@@ -39,7 +39,7 @@ pub enum AuthError {
 pub enum TransportError {
     /// The TCP connection could not be established or was reset.
     #[error("connection failed: {0}")]
-    Connection(String),
+    Connection(ConnectionFailure),
     /// The broker refused the connection: a CONNACK with a reason code of 0x80 or above
     /// (§3.2.2.2) other than an authentication failure ([`ConnectionOutcome::Auth`]), for
     /// example 0x88 Server unavailable, 0x89 Server busy, 0x8A Banned or 0x9F Connection rate
@@ -161,9 +161,9 @@ pub enum AppError {
     /// The client command channel is no longer accepting work.
     #[error("client command channel closed")]
     CommandChannelClosed,
-    /// Backpressure: an internal bounded queue is full.
+    /// Backpressure: a bounded resource is full; see [`BackpressureKind`] for which.
     #[error("backpressure: {0}")]
-    Backpressure(String),
+    Backpressure(BackpressureKind),
     /// An internal driver task panicked or failed to join.
     #[error("internal task failure: {0}")]
     TaskJoin(String),
@@ -258,6 +258,92 @@ pub enum AppError {
         /// The broker's diagnostic text, if it sent one.
         reason_string: Option<bytestring::ByteString>,
     },
+}
+
+/// Why a connection failed, in [`TransportError::Connection`]: a description and, when an I/O
+/// error caused it, its [`std::io::ErrorKind`] (also [`TimedOut`](std::io::ErrorKind::TimedOut)
+/// for a step that ran out of time).
+///
+/// Built from a text with `From<&str>` / `From<String>`, for example to test a reconnect policy:
+/// `TransportError::Connection("reset".into())`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionFailure {
+    kind: Option<std::io::ErrorKind>,
+    message: String,
+}
+
+impl ConnectionFailure {
+    /// A failure of `kind`, described by `message`.
+    pub(crate) fn new(kind: Option<std::io::ErrorKind>, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// The kind of the I/O error behind it; `None` when no I/O error caused it (a proxy or
+    /// WebSocket refusal, a connection closed before CONNACK).
+    pub fn kind(&self) -> Option<std::io::ErrorKind> {
+        self.kind
+    }
+
+    /// The description.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// A step that ran out of time.
+    pub(crate) fn timed_out(message: impl Into<String>) -> Self {
+        Self::new(Some(std::io::ErrorKind::TimedOut), message)
+    }
+}
+
+impl fmt::Display for ConnectionFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl From<&str> for ConnectionFailure {
+    fn from(message: &str) -> Self {
+        Self::new(None, message)
+    }
+}
+
+impl From<String> for ConnectionFailure {
+    fn from(message: String) -> Self {
+        Self::new(None, message)
+    }
+}
+
+impl From<std::io::Error> for ConnectionFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self::new(Some(error.kind()), error.to_string())
+    }
+}
+
+/// What is full in an [`AppError::Backpressure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BackpressureKind {
+    /// The command queue to the connection is full
+    /// ([`ConnectOptions::command_channel_capacity`](crate::ConnectOptions::command_channel_capacity)):
+    /// at once for the `try_` calls, after the ack timeout for the others.
+    CommandQueue,
+    /// Every Packet Identifier the request needs is in use.
+    PacketIdentifiers,
+    /// Too many re-authentications are waiting for their answer already.
+    Reauthentication,
+}
+
+impl fmt::Display for BackpressureKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::CommandQueue => "command queue full",
+            Self::PacketIdentifiers => "no free packet identifier",
+            Self::Reauthentication => "too many re-authentications waiting",
+        })
+    }
 }
 
 /// Graceful or requested shutdown.

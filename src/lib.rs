@@ -99,7 +99,8 @@ pub use codec::{
 };
 pub use connection::{Connection, LifecycleHook, NoopLifecycle, SessionParams, SessionPhase};
 pub use error::{
-    AppError, AuthError, Awaited, ConnectError, ConnectionOutcome, ProtocolError, ShutdownError, TransportError,
+    AppError, AuthError, Awaited, BackpressureKind, ConnectError, ConnectionFailure, ConnectionOutcome, ProtocolError,
+    ShutdownError, TransportError,
 };
 pub use inbound_sink::{InboundSink, InboundSinkClosed, InboundTrySendError, OnInboundSink};
 pub use options::{

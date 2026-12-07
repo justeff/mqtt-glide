@@ -6,8 +6,6 @@
 
 use std::io;
 
-use bytestring::ByteString;
-
 use crate::codec::v5::{DisconnectReason, ToReasonCode};
 
 /// Errors while decoding MQTT frames from a byte stream.
@@ -38,13 +36,13 @@ pub enum DecodeError {
     UnsupportedPacketType,
     #[error("Max size exceeded: size={size}, max={max}")]
     MaxSizeExceeded { size: u32, max: u32 },
-    #[error("io error, {:?}", _0)]
-    Io(ByteString),
+    #[error("io error, {_0}")]
+    Io(crate::error::ConnectionFailure),
 }
 
 impl From<io::Error> for DecodeError {
     fn from(e: io::Error) -> DecodeError {
-        DecodeError::Io(e.to_string().into())
+        DecodeError::Io(e.into())
     }
 }
 
@@ -100,13 +98,13 @@ pub enum EncodeError {
     MalformedPacket,
     #[error("Packet id is required")]
     PacketIdRequired,
-    #[error("io error, {:?}", _0)]
-    Io(ByteString),
+    #[error("io error, {_0}")]
+    Io(crate::error::ConnectionFailure),
 }
 
 impl From<io::Error> for EncodeError {
     fn from(e: io::Error) -> EncodeError {
-        EncodeError::Io(e.to_string().into())
+        EncodeError::Io(e.into())
     }
 }
 
