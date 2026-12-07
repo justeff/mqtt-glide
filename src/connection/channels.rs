@@ -8,7 +8,7 @@ use bytestring::ByteString;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::codec::{
-    Auth, DisconnectReasonCode, PublishAck, PublishMessage, QoS, SubscribeAck, SubscriptionOptions, UnsubscribeAck,
+    Auth, DisconnectReason, PublishAck, PublishMessage, QoS, SubscribeAck, SubscriptionOptions, UnsubscribeAck,
 };
 use crate::error::AppError;
 
@@ -50,7 +50,7 @@ pub(crate) enum ControlMessage {
     Disconnect,
     /// DISCONNECT with this reason (Malformed Packet, Protocol Error, …) queued by the read
     /// task before it stops on a bad inbound packet.
-    ProtocolDisconnect(DisconnectReasonCode),
+    ProtocolDisconnect(DisconnectReason),
     /// Broker SUBACK — completes a subscribe waiter in the write task.
     ///
     /// `generation` is the read-task connection generation that observed the frame;

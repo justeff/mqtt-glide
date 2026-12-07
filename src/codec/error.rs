@@ -8,7 +8,7 @@ use std::io;
 
 use bytestring::ByteString;
 
-use crate::codec::v5::{DisconnectReasonCode, ToReasonCode};
+use crate::codec::v5::{DisconnectReason, ToReasonCode};
 
 /// Errors while decoding MQTT frames from a byte stream.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -49,21 +49,21 @@ impl From<io::Error> for DecodeError {
 }
 
 impl ToReasonCode for DecodeError {
-    fn to_reason_code(&self) -> DisconnectReasonCode {
+    fn to_reason_code(&self) -> DisconnectReason {
         match self {
-            DecodeError::InvalidProtocol => DisconnectReasonCode::ProtocolError,
-            DecodeError::InvalidLength => DisconnectReasonCode::MalformedPacket,
-            DecodeError::MalformedPacket(_) => DisconnectReasonCode::MalformedPacket,
-            DecodeError::ProtocolViolation(_) => DisconnectReasonCode::ProtocolError,
-            DecodeError::TopicAliasInvalid => DisconnectReasonCode::TopicAliasInvalid,
-            DecodeError::UnsupportedProtocolLevel => DisconnectReasonCode::ImplementationSpecificError,
+            DecodeError::InvalidProtocol => DisconnectReason::ProtocolError,
+            DecodeError::InvalidLength => DisconnectReason::MalformedPacket,
+            DecodeError::MalformedPacket(_) => DisconnectReason::MalformedPacket,
+            DecodeError::ProtocolViolation(_) => DisconnectReason::ProtocolError,
+            DecodeError::TopicAliasInvalid => DisconnectReason::TopicAliasInvalid,
+            DecodeError::UnsupportedProtocolLevel => DisconnectReason::ImplementationSpecificError,
             // A set reserved bit, and the forbidden packet type 0, make a Malformed Packet
             // (§2.1.2, §2.1.3, [MQTT-3.1.2-3]).
-            DecodeError::ConnectReservedFlagSet => DisconnectReasonCode::MalformedPacket,
-            DecodeError::ConnectAckReservedFlagSet => DisconnectReasonCode::MalformedPacket,
-            DecodeError::UnsupportedPacketType => DisconnectReasonCode::MalformedPacket,
-            DecodeError::MaxSizeExceeded { .. } => DisconnectReasonCode::PacketTooLarge,
-            DecodeError::Io(_) => DisconnectReasonCode::UnspecifiedError,
+            DecodeError::ConnectReservedFlagSet => DisconnectReason::MalformedPacket,
+            DecodeError::ConnectAckReservedFlagSet => DisconnectReason::MalformedPacket,
+            DecodeError::UnsupportedPacketType => DisconnectReason::MalformedPacket,
+            DecodeError::MaxSizeExceeded { .. } => DisconnectReason::PacketTooLarge,
+            DecodeError::Io(_) => DisconnectReason::UnspecifiedError,
         }
     }
 }
@@ -111,13 +111,13 @@ impl From<io::Error> for EncodeError {
 }
 
 impl ToReasonCode for EncodeError {
-    fn to_reason_code(&self) -> DisconnectReasonCode {
+    fn to_reason_code(&self) -> DisconnectReason {
         match self {
-            EncodeError::OverMaxPacketSize { .. } => DisconnectReasonCode::PacketTooLarge,
-            EncodeError::InvalidLength => DisconnectReasonCode::MalformedPacket,
-            EncodeError::MalformedPacket => DisconnectReasonCode::MalformedPacket,
-            EncodeError::PacketIdRequired => DisconnectReasonCode::ProtocolError,
-            EncodeError::Io(_) => DisconnectReasonCode::UnspecifiedError,
+            EncodeError::OverMaxPacketSize { .. } => DisconnectReason::PacketTooLarge,
+            EncodeError::InvalidLength => DisconnectReason::MalformedPacket,
+            EncodeError::MalformedPacket => DisconnectReason::MalformedPacket,
+            EncodeError::PacketIdRequired => DisconnectReason::ProtocolError,
+            EncodeError::Io(_) => DisconnectReason::UnspecifiedError,
         }
     }
 }
@@ -132,7 +132,7 @@ mod tests {
         // Ill-formed UTF-8 and U+0000 are reported as MalformedPacket.
         assert_eq!(
             DecodeError::MalformedPacket("utf-8").to_reason_code(),
-            DisconnectReasonCode::MalformedPacket
+            DisconnectReason::MalformedPacket
         );
     }
 }

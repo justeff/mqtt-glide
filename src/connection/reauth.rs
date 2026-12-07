@@ -18,7 +18,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use super::ControlMessage;
 use super::transport::check_broker_auth;
 use crate::auth::{ExchangeErased, SharedAuthenticator, Started, check_auth_data};
-use crate::codec::{Auth, AuthReasonCode, DisconnectReasonCode};
+use crate::codec::{Auth, AuthReasonCode, DisconnectReason};
 use crate::error::{AppError, AuthError, ConnectionOutcome, ProtocolError, TransportError};
 
 use super::read::ReadOutcome;
@@ -191,7 +191,7 @@ pub(crate) enum Event {
 /// read task returns `outcome`.
 #[derive(Debug)]
 pub(crate) struct Failure {
-    pub(crate) reason: Option<DisconnectReasonCode>,
+    pub(crate) reason: Option<DisconnectReason>,
     pub(crate) outcome: ReadOutcome,
 }
 
@@ -371,7 +371,7 @@ impl Reauth {
                 let _ = reply.send(Err(AppError::ReauthenticationTimeout(self.ack_timeout)));
                 // [MQTT-4.12.1-2] A failed re-authentication closes the connection.
                 Err(Failure {
-                    reason: Some(DisconnectReasonCode::UnspecifiedError),
+                    reason: Some(DisconnectReason::UnspecifiedError),
                     outcome: ReadOutcome::Transport(TransportError::Connection(format!(
                         "no answer to re-authentication within {:?}",
                         self.ack_timeout
@@ -564,14 +564,14 @@ impl Drop for Reauth {
 fn failed(reply: ReauthReply, error: AuthError) -> Failure {
     let _ = reply.send(Err(AppError::Auth(error.clone())));
     Failure {
-        reason: Some(DisconnectReasonCode::UnspecifiedError),
+        reason: Some(DisconnectReason::UnspecifiedError),
         outcome: ReadOutcome::Auth(error),
     }
 }
 
 fn protocol_failure(error: ProtocolError) -> Failure {
     Failure {
-        reason: Some(DisconnectReasonCode::ProtocolError),
+        reason: Some(DisconnectReason::ProtocolError),
         outcome: ReadOutcome::Protocol(error),
     }
 }
@@ -807,7 +807,7 @@ mod tests {
             .reauth
             .on_broker_auth(broker_auth(AuthReasonCode::ContinueAuth, "scripted", b"again"))
             .expect_err("one challenge too many");
-        assert_eq!(failure.reason, Some(DisconnectReasonCode::UnspecifiedError));
+        assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
         assert!(matches!(answer.await, Ok(Err(AppError::Auth(AuthError::Provider(_))))));
     }
 
@@ -844,7 +844,7 @@ mod tests {
             ))
             .expect("challenge");
         let failure = rig.step().await.expect_err("the answer does not fit");
-        assert_eq!(failure.reason, Some(DisconnectReasonCode::UnspecifiedError));
+        assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
         assert!(matches!(answer.await, Ok(Err(AppError::Auth(AuthError::Provider(_))))));
         assert!(rig.control_rx.try_recv().is_err(), "the answer was not sent");
     }
@@ -883,7 +883,7 @@ mod tests {
             .on_broker_auth(broker_auth(AuthReasonCode::ContinueAuth, "scripted", b"nonce"))
             .expect("challenge");
         let failure = rig.step().await.expect_err("respond failed");
-        assert_eq!(failure.reason, Some(DisconnectReasonCode::UnspecifiedError));
+        assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
         assert!(matches!(failure.outcome, ReadOutcome::Auth(AuthError::Provider(_))));
         assert!(matches!(answer.await, Ok(Err(AppError::Auth(AuthError::Provider(_))))));
 
@@ -893,7 +893,7 @@ mod tests {
             .on_broker_auth(broker_auth(AuthReasonCode::Success, "scripted", b"impostor"))
             .expect("success");
         let failure = rig.step().await.expect_err("finish refused the broker");
-        assert_eq!(failure.reason, Some(DisconnectReasonCode::UnspecifiedError));
+        assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
         assert_eq!(answer.await, Ok(Err(AppError::Auth(AuthError::NotAuthorized))));
     }
 
@@ -918,7 +918,7 @@ mod tests {
             let mut rig = rig_default();
             let answer = rig.started().await;
             let failure = rig.reauth.on_broker_auth(auth).expect_err("refused");
-            assert_eq!(failure.reason, Some(DisconnectReasonCode::ProtocolError));
+            assert_eq!(failure.reason, Some(DisconnectReason::ProtocolError));
             assert!(matches!(failure.outcome, ReadOutcome::Protocol(_)));
             assert_eq!(answer.await, Ok(Err(AppError::ConnectionLost)));
         }
@@ -932,7 +932,7 @@ mod tests {
             .reauth
             .on_broker_auth(broker_auth(AuthReasonCode::ContinueAuth, "scripted", b"again"))
             .expect_err("second challenge before the answer");
-        assert_eq!(failure.reason, Some(DisconnectReasonCode::ProtocolError));
+        assert_eq!(failure.reason, Some(DisconnectReason::ProtocolError));
         rig.reauth.conclude(&failure.outcome);
         assert_eq!(answer.await, Ok(Err(AppError::ConnectionLost)));
     }
@@ -947,7 +947,7 @@ mod tests {
             .reauth
             .on_broker_auth(broker_auth(AuthReasonCode::ContinueAuth, "scripted", b"x"))
             .expect_err("no exchange open");
-        assert_eq!(failure.reason, Some(DisconnectReasonCode::ProtocolError));
+        assert_eq!(failure.reason, Some(DisconnectReason::ProtocolError));
 
         let mut rig = rig_default();
         let answer = rig.request();
@@ -956,7 +956,7 @@ mod tests {
             .reauth
             .on_broker_auth(broker_auth(AuthReasonCode::ReAuth, "scripted", b"x"))
             .expect_err("nothing sent yet");
-        assert_eq!(failure.reason, Some(DisconnectReasonCode::ProtocolError));
+        assert_eq!(failure.reason, Some(DisconnectReason::ProtocolError));
         rig.reauth.conclude(&failure.outcome);
         assert_eq!(answer.await, Ok(Err(AppError::ConnectionLost)));
     }
@@ -972,7 +972,7 @@ mod tests {
         assert!(early.is_err(), "the extended deadline has not passed yet");
 
         let failure = rig.step().await.expect_err("timed out");
-        assert_eq!(failure.reason, Some(DisconnectReasonCode::UnspecifiedError));
+        assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
         assert!(matches!(failure.outcome, ReadOutcome::Transport(_)));
         assert_eq!(
             answer.await,
@@ -987,7 +987,7 @@ mod tests {
         let mut rig = rig_default();
         let open = rig.started().await;
         let queued = rig.request();
-        let refusal = Disconnect::new(DisconnectReasonCode::NotAuthorized);
+        let refusal = Disconnect::new(DisconnectReason::NotAuthorized);
         rig.reauth.conclude(&ReadOutcome::BrokerDisconnect(Box::new(refusal)));
         assert_eq!(open.await, Ok(Err(AppError::Auth(AuthError::NotAuthorized))));
         assert_eq!(queued.await, Ok(Err(AppError::ConnectionLost)));
@@ -1043,7 +1043,7 @@ mod tests {
             .on_broker_auth(broker_auth(AuthReasonCode::ContinueAuth, "scripted", b"nonce"))
             .expect("challenge");
         let failure = hung_respond.step().await.expect_err("the answer never came");
-        assert_eq!(failure.reason, Some(DisconnectReasonCode::UnspecifiedError));
+        assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
         assert!(matches!(failure.outcome, ReadOutcome::Auth(AuthError::Provider(_))));
         assert!(matches!(answer.await, Ok(Err(AppError::Auth(AuthError::Provider(_))))));
     }

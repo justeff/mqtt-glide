@@ -214,7 +214,7 @@ pub(crate) async fn spawn_mock_broker_keepalive_enforcer(
 /// PUBLISH with Topic Alias property (empty topic + alias=1) after CONNACK. The receiver gets
 /// the reason of the DISCONNECT the client answered with, per connection (`None` without one).
 pub(crate) async fn spawn_mock_broker_with_inbound_topic_alias()
--> (u16, flume::Receiver<Option<crate::codec::DisconnectReasonCode>>) {
+-> (u16, flume::Receiver<Option<crate::codec::DisconnectReason>>) {
     let (reason_tx, reason_rx) = flume::unbounded();
     let port = spawn_broker_loop(move |mut framed_read, mut framed_write| {
         let reason_tx = reason_tx.clone();

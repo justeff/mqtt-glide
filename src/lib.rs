@@ -93,7 +93,7 @@ pub use ack::{
 };
 pub use auth::{AuthExchange, Authenticator};
 pub use codec::{
-    ConnectAckReason, DisconnectReasonCode, InboundMessage, Properties, PublishAckReason, PublishMessage,
+    ConnectAckReason, DisconnectReason, InboundMessage, Properties, PublishAckReason, PublishMessage,
     PublishProperties, QoS, RetainHandling, SubscribeAckReason, SubscriptionOptions, UnknownCode, UnsubscribeAckReason,
     UserProperties, UserProperty, WillMessage,
 };
@@ -178,6 +178,29 @@ mod readme_doctests {}
 /// message.retain = true;
 /// let will = mqtt_glide::WillMessage::new("status", "offline").retain(true);
 /// assert!(message.retain && will.retain);
+/// ```
+///
+/// Every reason code answers `is_success()`:
+///
+/// ```
+/// use mqtt_glide::{ConnectAckReason, DisconnectReason, PublishAckReason, SubscribeAckReason};
+/// use mqtt_glide::UnsubscribeAckReason;
+/// assert!(ConnectAckReason::Success.is_success());
+/// assert!(!ConnectAckReason::NotAuthorized.is_success());
+/// assert!(DisconnectReason::DisconnectWithWillMessage.is_success());
+/// assert!(PublishAckReason::NoMatchingSubscribers.is_success());
+/// assert!(!SubscribeAckReason::NotAuthorized.is_success());
+/// assert!(UnsubscribeAckReason::NoSubscriptionExisted.is_success());
+/// ```
+///
+/// The old names are gone:
+///
+/// ```compile_fail
+/// let _ = mqtt_glide::DisconnectReasonCode::NormalDisconnection;
+/// ```
+///
+/// ```compile_fail
+/// let _ = mqtt_glide::SubscribeAckReason::GrantedQos1.is_granted();
 /// ```
 #[cfg(doctest)]
 pub struct ApiGuards;

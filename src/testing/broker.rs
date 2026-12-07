@@ -17,10 +17,10 @@ use tokio_util::codec::FramedRead;
 
 use crate::Publish;
 use crate::codec::{
-    Auth, AuthReasonCode, ConnectAck, ConnectAckReason, DecodedFrame, Disconnect, DisconnectReasonCode, Packet,
-    PublishAck, PublishAckReason, PublishDelivery, PublishMessage, PublishProperties, QoS, RetainHandling,
-    SubscribeAck, SubscribeAckReason, UnsubscribeAck, UnsubscribeAckReason, UserProperties, UserProperty, V5Codec,
-    WillMessage, encode_publish,
+    Auth, AuthReasonCode, ConnectAck, ConnectAckReason, DecodedFrame, Disconnect, DisconnectReason, Packet, PublishAck,
+    PublishAckReason, PublishDelivery, PublishMessage, PublishProperties, QoS, RetainHandling, SubscribeAck,
+    SubscribeAckReason, UnsubscribeAck, UnsubscribeAckReason, UserProperties, UserProperty, V5Codec, WillMessage,
+    encode_publish,
 };
 use crate::util::topic_matches;
 
@@ -610,7 +610,7 @@ impl TestBroker {
     }
 
     /// Sends every connected client a DISCONNECT with `reason`, then closes the connections.
-    pub fn disconnect_all(&self, reason: DisconnectReasonCode) {
+    pub fn disconnect_all(&self, reason: DisconnectReason) {
         let state = lock(&self.shared);
         for conn in state.connections.values() {
             let _ = conn
@@ -736,7 +736,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
         for other in taken_over {
             if let Some(conn) = state.connections.get(&other) {
                 let _ = conn.tx.send(Outgoing::Packet(Packet::Disconnect(Disconnect::new(
-                    DisconnectReasonCode::SessionTakenOver,
+                    DisconnectReason::SessionTakenOver,
                 ))));
                 let _ = conn.tx.send(Outgoing::Close);
             }
@@ -802,7 +802,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                     packet_id: packet.meta.packet_id,
                 };
                 if encode_publish(&packet.message, wire, 0, &mut BytesMut::new()).is_err() {
-                    let refusal = Disconnect::new(DisconnectReasonCode::MalformedPacket);
+                    let refusal = Disconnect::new(DisconnectReason::MalformedPacket);
                     let _ = tx.send(Outgoing::Packet(Packet::Disconnect(refusal)));
                     break;
                 }
@@ -962,7 +962,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                         .is_none_or(|(method, _)| Some(method) != auth_method.as_ref())
                 {
                     let _ = tx.send(Outgoing::Packet(Packet::Disconnect(Disconnect::new(
-                        DisconnectReasonCode::BadAuthenticationMethod,
+                        DisconnectReason::BadAuthenticationMethod,
                     ))));
                     break;
                 }
@@ -989,14 +989,14 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                     }
                     Some(AuthStep::Refuse) => {
                         let _ = tx.send(Outgoing::Packet(Packet::Disconnect(Disconnect::new(
-                            DisconnectReasonCode::NotAuthorized,
+                            DisconnectReason::NotAuthorized,
                         ))));
                         break;
                     }
                     // AUTH without an exchange to belong to ([MQTT-4.12.0-7], [MQTT-4.12.1-1]).
                     None => {
                         let _ = tx.send(Outgoing::Packet(Packet::Disconnect(Disconnect::new(
-                            DisconnectReasonCode::ProtocolError,
+                            DisconnectReason::ProtocolError,
                         ))));
                         break;
                     }
@@ -1008,7 +1008,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                 }
             }
             DecodedFrame::Control(Packet::Disconnect(disconnect)) => {
-                clean_disconnect = disconnect.reason_code != DisconnectReasonCode::DisconnectWithWillMessage;
+                clean_disconnect = disconnect.reason_code != DisconnectReason::DisconnectWithWillMessage;
                 // The client may change its Session Expiry Interval when it leaves (§3.14.2.2.2).
                 if let Some(expiry) = disconnect.session_expiry_interval
                     && let Some(conn) = lock(&shared).connections.get_mut(&id)

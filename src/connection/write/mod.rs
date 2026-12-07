@@ -27,7 +27,7 @@ use tokio_util::codec::FramedWrite;
 
 use bytestring::ByteString;
 
-use crate::codec::{DisconnectReasonCode, Packet, PublishMessage, QoS, SubscriptionOptions, V5Codec};
+use crate::codec::{DisconnectReason, Packet, PublishMessage, QoS, SubscriptionOptions, V5Codec};
 use crate::connection::packet_id::{InflightPots, PacketIdMap};
 use crate::connection::subscriptions::SubscriptionRegistry;
 use crate::connection::{
@@ -120,15 +120,15 @@ impl PendingAcks {
     }
 
     /// Records that the connection ends with a DISCONNECT with `reason` (a protocol error).
-    pub(crate) fn owe_disconnect(&self, reason: DisconnectReasonCode) {
+    pub(crate) fn owe_disconnect(&self, reason: DisconnectReason) {
         self.owed.store(u8::from(reason), std::sync::atomic::Ordering::Release);
     }
 
     /// The DISCONNECT recorded by [`Self::owe_disconnect`], if any.
-    pub(crate) fn owed_disconnect(&self) -> Option<DisconnectReasonCode> {
+    pub(crate) fn owed_disconnect(&self) -> Option<DisconnectReason> {
         match self.owed.load(std::sync::atomic::Ordering::Acquire) {
             0 => None,
-            code => DisconnectReasonCode::try_from(code).ok(),
+            code => DisconnectReason::try_from(code).ok(),
         }
     }
 
@@ -1336,7 +1336,7 @@ where
     match outcome {
         WriteOutcome::Shutdown => graceful_disconnect(framed, graceful, read_done).await,
         WriteOutcome::BrokerViolation(error) => {
-            send_disconnect_best_effort(framed, DisconnectReasonCode::ProtocolError).await;
+            send_disconnect_best_effort(framed, DisconnectReason::ProtocolError).await;
             graceful.pending_acks.close();
             finish_write_outcome(
                 graceful.waiters,

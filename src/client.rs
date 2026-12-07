@@ -3788,7 +3788,7 @@ mod tests {
     async fn spawn_reason_count_broker(
         ack: ConnectAck,
         extra: isize,
-        disconnect: oneshot::Sender<crate::codec::DisconnectReasonCode>,
+        disconnect: oneshot::Sender<crate::codec::DisconnectReason>,
     ) -> u16 {
         spawn_broker_once(move |mut framed_read, mut framed_write| async move {
             if !accept_connect_send_connack_with(&mut framed_read, &mut framed_write, ack).await {
@@ -3879,7 +3879,7 @@ mod tests {
             .await
             .expect("DISCONNECT in time")
             .expect("broker saw a DISCONNECT");
-        assert_eq!(reason, crate::codec::DisconnectReasonCode::ProtocolError);
+        assert_eq!(reason, crate::codec::DisconnectReason::ProtocolError);
         let outcome = timeout(Duration::from_secs(2), run)
             .await
             .expect("driver ends")
@@ -3963,7 +3963,7 @@ mod tests {
                             }))
                             .await;
                         let disconnect = crate::codec::Disconnect {
-                            reason_code: crate::codec::DisconnectReasonCode::ServerMoved,
+                            reason_code: crate::codec::DisconnectReason::ServerMoved,
                             reason_string: Some("maintenance".into()),
                             server_reference: Some("mqtt2.example.com".into()),
                             ..crate::codec::Disconnect::default()

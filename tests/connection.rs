@@ -18,7 +18,7 @@ use mqtt_glide::Password;
 use mqtt_glide::codec::{ConnectAck, DecodedFrame, Packet, PublishDelivery, SubscribeAckReason, encode_publish};
 use mqtt_glide::{
     AuthError, ClientId, ConnectAckReason, ConnectOptions, ConnectionOutcome, DEFAULT_MAX_PACKET_SIZE,
-    DisconnectReasonCode, InboundMessage, NoopLifecycle, ProtocolError, Publish, PublishMessage, QoS, SessionPhase,
+    DisconnectReason, InboundMessage, NoopLifecycle, ProtocolError, Publish, PublishMessage, QoS, SessionPhase,
     StandardReconnectPolicy, connect,
 };
 use rstest::rstest;
@@ -65,23 +65,23 @@ async fn unreachable_broker_returns_transport_error() {
 /// invalidates the credentials.
 #[rstest]
 #[case::not_authorized(
-    DisconnectReasonCode::NotAuthorized,
+    DisconnectReason::NotAuthorized,
     |o: &ConnectionOutcome| matches!(o, ConnectionOutcome::Auth(AuthError::NotAuthorized)),
     1
 )]
 #[case::keep_alive_timeout(
-    DisconnectReasonCode::KeepAliveTimeout,
+    DisconnectReason::KeepAliveTimeout,
     |o: &ConnectionOutcome| matches!(o, ConnectionOutcome::Transport(_)),
     0
 )]
 #[case::protocol_error(
-    DisconnectReasonCode::ProtocolError,
+    DisconnectReason::ProtocolError,
     |o: &ConnectionOutcome| matches!(o, ConnectionOutcome::Protocol(ProtocolError::Violation(_))),
     0
 )]
 #[tokio::test]
 async fn broker_disconnect_reason_classifies_auth_transport_protocol(
-    #[case] reason: DisconnectReasonCode,
+    #[case] reason: DisconnectReason,
     #[case] expected: fn(&ConnectionOutcome) -> bool,
     #[case] expected_invalidations: usize,
 ) {
@@ -144,7 +144,7 @@ async fn auth_failure_reconnect_replenishes_channel_before_invalidate() {
         let second_connect = Arc::clone(&second_connect);
         move |broker| async move {
             let mut session = broker.accept_connected().await;
-            session.send_disconnect(DisconnectReasonCode::NotAuthorized).await;
+            session.send_disconnect(DisconnectReason::NotAuthorized).await;
 
             let mut session = broker.accept_session().await;
             session.expect_connect().await;
@@ -255,7 +255,7 @@ async fn clean_start_session_present_stops_without_reconnect() {
                 ..Default::default()
             })
             .await;
-        session.expect_disconnect(DisconnectReasonCode::ProtocolError).await;
+        session.expect_disconnect(DisconnectReason::ProtocolError).await;
         assert!(
             !broker.try_accept_within(Duration::from_millis(150)).await,
             "must not reconnect after Session Present desync"
@@ -373,7 +373,7 @@ async fn lost_session_resubscribes_on_reconnect() {
         move |broker| async move {
             let mut session = broker.accept_connected().await;
             session.expect_subscribe_grant_qos0().await;
-            session.send_disconnect(DisconnectReasonCode::NormalDisconnection).await;
+            session.send_disconnect(DisconnectReason::NormalDisconnection).await;
 
             let mut session = broker.accept_connected().await;
             session.expect_subscribe_grant_qos0().await;
@@ -430,9 +430,7 @@ async fn subscribe_refuses_filters_the_broker_does_not_offer() {
         let _ = sent_tx.send(sent);
         // The call with only refused filters sends nothing: the next packet is the DISCONNECT
         // of the shutdown at the end of the test.
-        session
-            .expect_disconnect(DisconnectReasonCode::NormalDisconnection)
-            .await;
+        session.expect_disconnect(DisconnectReason::NormalDisconnection).await;
     })
     .await;
 
@@ -517,7 +515,7 @@ async fn publish_the_broker_disconnects_on_is_given_up() {
                         };
                         if &*packet.message.topic == "forbidden" {
                             refused_sends.fetch_add(1, Ordering::SeqCst);
-                            session.send_disconnect(DisconnectReasonCode::NotAuthorized).await;
+                            session.send_disconnect(DisconnectReason::NotAuthorized).await;
                             return;
                         }
                         session.send_puback(packet.meta.packet_id.expect("QoS 1")).await;
@@ -545,7 +543,7 @@ async fn publish_the_broker_disconnects_on_is_given_up() {
     .expect_err("refused");
     assert_eq!(
         refused.error,
-        mqtt_glide::AppError::PublishRefusedByDisconnect(DisconnectReasonCode::NotAuthorized)
+        mqtt_glide::AppError::PublishRefusedByDisconnect(DisconnectReason::NotAuthorized)
     );
     assert_eq!(refused_sends.load(Ordering::SeqCst), 3);
 
@@ -690,7 +688,7 @@ async fn broker_disconnect_during_resubscribe_keeps_its_reason() {
         // session to another client instead of answering.
         let mut session = broker.accept_connected().await;
         let _subscribe = session.read.next().await;
-        session.send_disconnect(DisconnectReasonCode::SessionTakenOver).await;
+        session.send_disconnect(DisconnectReason::SessionTakenOver).await;
         let next = timeout(Duration::from_secs(2), session.read.next()).await;
         let _ = sent_back_tx.send(format!("{next:?}"));
         broker.accept_session().await.hold().await;
@@ -711,7 +709,7 @@ async fn broker_disconnect_during_resubscribe_keeps_its_reason() {
             phase,
             SessionPhase::Disconnected(ConnectionOutcome::Transport(
                 mqtt_glide::TransportError::BrokerDisconnect {
-                    reason: DisconnectReasonCode::SessionTakenOver,
+                    reason: DisconnectReason::SessionTakenOver,
                     ..
                 }
             ))
@@ -820,7 +818,7 @@ async fn not_authorized_during_resubscribe_invalidates_credentials() {
 
         let mut session = broker.accept_connected().await;
         let _subscribe = session.read.next().await;
-        session.send_disconnect(DisconnectReasonCode::NotAuthorized).await;
+        session.send_disconnect(DisconnectReason::NotAuthorized).await;
         session.hold().await;
     })
     .await;
@@ -1013,7 +1011,7 @@ async fn shutdown_during_resubscribe_sends_disconnect() {
         let _ = in_resubscribe_tx.send(());
         timeout(
             Duration::from_secs(3),
-            session.expect_disconnect(DisconnectReasonCode::NormalDisconnection),
+            session.expect_disconnect(DisconnectReason::NormalDisconnection),
         )
         .await
         .expect("DISCONNECT in time");
@@ -1216,7 +1214,7 @@ async fn shutdown_before_the_connack_sends_disconnect() {
         let _ = connect_seen_tx.send(());
         timeout(
             Duration::from_secs(3),
-            session.expect_disconnect(DisconnectReasonCode::NormalDisconnection),
+            session.expect_disconnect(DisconnectReason::NormalDisconnection),
         )
         .await
         .expect("DISCONNECT in time");
@@ -1259,7 +1257,7 @@ async fn shutdown_racing_the_connack_sends_disconnect() {
         let mut session = broker.accept_connected().await;
         timeout(
             Duration::from_secs(3),
-            session.expect_disconnect(DisconnectReasonCode::NormalDisconnection),
+            session.expect_disconnect(DisconnectReason::NormalDisconnection),
         )
         .await
         .expect("DISCONNECT in time");
@@ -1625,7 +1623,7 @@ async fn interrupted_restore_is_finished_on_a_resumed_session() {
             let subscribe = session.next_subscribe().await.expect("SUBSCRIBE");
             session.grant_qos1(&subscribe).await;
         }
-        session.send_disconnect(DisconnectReasonCode::ServerShuttingDown).await;
+        session.send_disconnect(DisconnectReason::ServerShuttingDown).await;
         drop(session);
 
         // Session lost (Session Present = 0): the client restores both, the broker grants the

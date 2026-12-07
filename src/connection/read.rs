@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tokio_util::codec::FramedRead;
 
 use crate::codec::v5::ToReasonCode;
-use crate::codec::{DecodeError, DecodedFrame, DisconnectReasonCode, InboundMessage, Packet, PublishPacket, V5Codec};
+use crate::codec::{DecodeError, DecodedFrame, DisconnectReason, InboundMessage, Packet, PublishPacket, V5Codec};
 use crate::connection::reauth::{self, Reauth};
 use crate::connection::write::{SharedWriter, feed_inbound_publish_ack};
 use crate::connection::{ControlMessage, Generation, StopSignal, inbound_publish_policy, io_batch};
@@ -531,7 +531,7 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
     let puback_id = match inbound_publish_policy(&packet) {
         Ok(id) => id,
         Err(error) => {
-            return Some(protocol_error_disconnect(control_tx, error, DisconnectReasonCode::ProtocolError).await);
+            return Some(protocol_error_disconnect(control_tx, error, DisconnectReason::ProtocolError).await);
         }
     };
     // A QoS 1 PUBLISH while the broker is owed the Receive Maximum of PUBACKs: it broke
@@ -543,7 +543,7 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
             protocol_error_disconnect(
                 control_tx,
                 ProtocolError::ReceiveMaximumExceeded,
-                DisconnectReasonCode::ReceiveMaximumExceeded,
+                DisconnectReason::ReceiveMaximumExceeded,
             )
             .await,
         );
@@ -755,7 +755,7 @@ async fn dispatch_control(
             protocol_error_disconnect(
                 control_tx,
                 ProtocolError::Violation("QoS 2 control packets are not supported".into()),
-                DisconnectReasonCode::ProtocolError,
+                DisconnectReason::ProtocolError,
             )
             .await,
         ),
@@ -765,7 +765,7 @@ async fn dispatch_control(
             protocol_error_disconnect(
                 control_tx,
                 ProtocolError::Violation("AUTH without an Authentication Method in CONNECT".into()),
-                DisconnectReasonCode::ProtocolError,
+                DisconnectReason::ProtocolError,
             )
             .await,
         ),
@@ -774,7 +774,7 @@ async fn dispatch_control(
                 "unexpected control packet on connected session: {:?}",
                 other.packet_type()
             ));
-            Some(protocol_error_disconnect(control_tx, error, DisconnectReasonCode::ProtocolError).await)
+            Some(protocol_error_disconnect(control_tx, error, DisconnectReason::ProtocolError).await)
         }
     }
 }
@@ -808,7 +808,7 @@ async fn reauth_failure(control_tx: &mpsc::Sender<ControlMessage>, failure: reau
 async fn protocol_error_disconnect(
     control_tx: &mpsc::Sender<ControlMessage>,
     error: ProtocolError,
-    reason: DisconnectReasonCode,
+    reason: DisconnectReason,
 ) -> ReadOutcome {
     let _ = control_tx.send(ControlMessage::ProtocolDisconnect(reason)).await;
     ReadOutcome::Protocol(error)

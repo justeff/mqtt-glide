@@ -17,7 +17,7 @@ use crate::util::BrokerUrl;
 /// [MQTT-4.13.2-1] DISCONNECT reason codes ≥0x80 classify as session/network termination.
 #[test]
 fn map_broker_disconnect_classifies_error_reason_codes() {
-    use crate::codec::{Disconnect, DisconnectReasonCode};
+    use crate::codec::{Disconnect, DisconnectReason};
 
     let disconnect = |reason_code| Disconnect {
         reason_code,
@@ -25,18 +25,18 @@ fn map_broker_disconnect_classifies_error_reason_codes() {
         ..Disconnect::default()
     };
     assert!(matches!(
-        map_broker_disconnect_outcome(&disconnect(DisconnectReasonCode::NotAuthorized)),
+        map_broker_disconnect_outcome(&disconnect(DisconnectReason::NotAuthorized)),
         ConnectionOutcome::Auth(AuthError::NotAuthorized)
     ));
     assert!(matches!(
-        map_broker_disconnect_outcome(&disconnect(DisconnectReasonCode::ProtocolError)),
+        map_broker_disconnect_outcome(&disconnect(DisconnectReason::ProtocolError)),
         ConnectionOutcome::Protocol(_)
     ));
-    let taken_over = map_broker_disconnect_outcome(&disconnect(DisconnectReasonCode::SessionTakenOver));
+    let taken_over = map_broker_disconnect_outcome(&disconnect(DisconnectReason::SessionTakenOver));
     assert_eq!(
         taken_over,
         ConnectionOutcome::Transport(TransportError::BrokerDisconnect {
-            reason: DisconnectReasonCode::SessionTakenOver,
+            reason: DisconnectReason::SessionTakenOver,
             reason_string: Some("rolling update".into()),
             server_reference: None,
         })
@@ -51,10 +51,10 @@ fn map_broker_disconnect_classifies_error_reason_codes() {
 /// cannot forge log lines or drive a terminal (§5.4.9).
 #[test]
 fn broker_text_in_errors_is_escaped() {
-    use crate::codec::{Disconnect, DisconnectReasonCode};
+    use crate::codec::{Disconnect, DisconnectReason};
 
     let disconnect = Disconnect {
-        reason_code: DisconnectReasonCode::ServerShuttingDown,
+        reason_code: DisconnectReason::ServerShuttingDown,
         reason_string: Some("bye\nlevel=ERROR forged \u{1b}[2J".into()),
         ..Disconnect::default()
     };
@@ -67,10 +67,10 @@ fn broker_text_in_errors_is_escaped() {
 /// (0x87, 0x8C) as in a CONNACK.
 #[test]
 fn every_disconnect_reason_maps_by_kind() {
-    use crate::codec::{Disconnect, DisconnectReasonCode};
+    use crate::codec::{Disconnect, DisconnectReason};
 
     for code in 0x80..=u8::MAX {
-        let Ok(reason) = DisconnectReasonCode::try_from(code) else {
+        let Ok(reason) = DisconnectReason::try_from(code) else {
             continue;
         };
         let outcome = map_broker_disconnect_outcome(&Disconnect::new(reason));
@@ -366,7 +366,7 @@ async fn a_token_expiring_after_every_long_session_never_escalates() {
     let (policy, _client, mut connection) = recording_driver(local_options());
     for _ in 0..12 {
         let expired = map_broker_disconnect_outcome(&crate::codec::Disconnect {
-            reason_code: crate::codec::DisconnectReasonCode::NotAuthorized,
+            reason_code: crate::codec::DisconnectReason::NotAuthorized,
             ..crate::codec::Disconnect::default()
         });
         assert!(matches!(expired, ConnectionOutcome::Auth(_)));
@@ -837,7 +837,7 @@ async fn inbound_topic_alias_on_read_path_disconnects() {
         .await
         .expect("broker result timeout")
         .expect("broker result");
-    assert_eq!(reason, Some(crate::codec::DisconnectReasonCode::TopicAliasInvalid));
+    assert_eq!(reason, Some(crate::codec::DisconnectReason::TopicAliasInvalid));
 }
 
 // --- inbound enqueue-before-ack / flow-control contracts ---
@@ -2233,7 +2233,7 @@ async fn inbound_pubacks_keep_publish_order_while_publishing() {
 /// takeover, which backs off longer), not the write error it caused.
 #[tokio::test]
 async fn a_broker_disconnect_wins_over_the_write_error_it_caused() {
-    use crate::codec::{Disconnect, DisconnectReasonCode};
+    use crate::codec::{Disconnect, DisconnectReason};
 
     let (_command_tx, command_rx) = tokio::sync::mpsc::channel(1);
     let write_handle = tokio::spawn(async move {
@@ -2251,7 +2251,7 @@ async fn a_broker_disconnect_wins_over_the_write_error_it_caused() {
             tokio::select! {
                 () = cancel.cancelled() => read::ReadOutcome::Cancelled,
                 () = tokio::time::sleep(Duration::from_millis(20)) => read::ReadOutcome::BrokerDisconnect(
-                    Box::new(Disconnect::new(DisconnectReasonCode::SessionTakenOver)),
+                    Box::new(Disconnect::new(DisconnectReason::SessionTakenOver)),
                 ),
             }
         }
@@ -2265,12 +2265,12 @@ async fn a_broker_disconnect_wins_over_the_write_error_it_caused() {
         &mut command_rx,
     )
     .await;
-    assert_eq!(broker_reason, Some(DisconnectReasonCode::SessionTakenOver));
+    assert_eq!(broker_reason, Some(DisconnectReason::SessionTakenOver));
     assert!(
         matches!(
             outcome,
             ConnectionOutcome::Transport(TransportError::BrokerDisconnect {
-                reason: DisconnectReasonCode::SessionTakenOver,
+                reason: DisconnectReason::SessionTakenOver,
                 ..
             })
         ),

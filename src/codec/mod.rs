@@ -40,8 +40,8 @@ pub(crate) use v5::encode_publish_ack;
     allow(unused_imports, reason = "used by tests and benches")
 )]
 pub use v5::{
-    Auth, AuthReasonCode, Connect, ConnectAck, ConnectAckReason, DecodedFrame, Disconnect, DisconnectReasonCode,
-    Packet, PubRelComp, PubRelCompReason, PublishAck, PublishAckReason, RECEIVE_MAX_DEFAULT, RetainHandling, Subscribe,
+    Auth, AuthReasonCode, Connect, ConnectAck, ConnectAckReason, DecodedFrame, Disconnect, DisconnectReason, Packet,
+    PubRelComp, PubRelCompReason, PublishAck, PublishAckReason, RECEIVE_MAX_DEFAULT, RetainHandling, Subscribe,
     SubscribeAck, SubscribeAckReason, SubscriptionOptions, Unsubscribe, UnsubscribeAck, UnsubscribeAckReason,
     UserProperties, UserProperty, WillMessage, encode_publish,
 };

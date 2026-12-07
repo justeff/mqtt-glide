@@ -160,7 +160,7 @@ async fn broker_that_stops_reading_ends_the_session(#[case] keep_alive: Duration
 async fn disconnect_reasons_after(
     bad_packet: &'static [u8],
     rounds: usize,
-) -> Vec<Option<crate::codec::DisconnectReasonCode>> {
+) -> Vec<Option<crate::codec::DisconnectReason>> {
     disconnect_reasons_with(|options| options, bad_packet, rounds).await
 }
 
@@ -169,7 +169,7 @@ async fn disconnect_reasons_with(
     configure: impl Fn(ConnectOptions) -> ConnectOptions,
     bad_packet: &'static [u8],
     rounds: usize,
-) -> Vec<Option<crate::codec::DisconnectReasonCode>> {
+) -> Vec<Option<crate::codec::DisconnectReason>> {
     let (seen_tx, seen_rx) = flume::unbounded();
     let port = spawn_broker_loop(move |mut framed_read, mut framed_write| {
         let seen_tx = seen_tx.clone();
@@ -218,7 +218,7 @@ async fn malformed_packet_disconnect_always_reaches_the_broker() {
     let reasons = disconnect_reasons_after(&[0x00, 0x00], 100).await;
     let missing = reasons
         .iter()
-        .filter(|reason| **reason != Some(crate::codec::DisconnectReasonCode::MalformedPacket))
+        .filter(|reason| **reason != Some(crate::codec::DisconnectReason::MalformedPacket))
         .count();
     assert_eq!(missing, 0, "DISCONNECT 0x81 missing or wrong in {missing}/100 sessions");
 }
@@ -229,7 +229,7 @@ async fn malformed_packet_disconnect_always_reaches_the_broker() {
 async fn unexpected_control_packet_gets_protocol_error_disconnect() {
     // PUBREL, packet id 1.
     let reasons = disconnect_reasons_after(&[0x62, 0x02, 0x00, 0x01], 1).await;
-    assert_eq!(reasons, [Some(crate::codec::DisconnectReasonCode::ProtocolError)]);
+    assert_eq!(reasons, [Some(crate::codec::DisconnectReason::ProtocolError)]);
 }
 
 /// An invalid inbound Topic Alias is answered with a DISCONNECT on the wire, not only reported
@@ -238,16 +238,16 @@ async fn unexpected_control_packet_gets_protocol_error_disconnect() {
 #[rstest::rstest]
 #[case::unbound(
     &[0x30, 0x07, 0x00, 0x00, 0x03, 0x23, 0x00, 0x01, b'd'],
-    crate::codec::DisconnectReasonCode::ProtocolError
+    crate::codec::DisconnectReason::ProtocolError
 )]
 #[case::alias_zero(
     &[0x30, 0x07, 0x00, 0x00, 0x03, 0x23, 0x00, 0x00, b'd'],
-    crate::codec::DisconnectReasonCode::TopicAliasInvalid
+    crate::codec::DisconnectReason::TopicAliasInvalid
 )]
 #[tokio::test]
 async fn invalid_inbound_topic_alias_gets_a_disconnect(
     #[case] bad_packet: &'static [u8],
-    #[case] expected: crate::codec::DisconnectReasonCode,
+    #[case] expected: crate::codec::DisconnectReason,
 ) {
     let reasons = disconnect_reasons_with(|options| options.topic_alias_maximum(4), bad_packet, 1).await;
     assert_eq!(reasons, [Some(expected)]);
@@ -260,7 +260,7 @@ async fn inbound_topic_alias_binding_does_not_survive_a_reconnect() {
     use tokio::io::AsyncWriteExt;
 
     let connections = Arc::new(AtomicUsize::new(0));
-    let (reason_tx, reason_rx) = flume::unbounded::<Option<crate::codec::DisconnectReasonCode>>();
+    let (reason_tx, reason_rx) = flume::unbounded::<Option<crate::codec::DisconnectReason>>();
     let port = spawn_broker_loop(move |mut framed_read, mut framed_write| {
         let connections = Arc::clone(&connections);
         let reason_tx = reason_tx.clone();
@@ -315,7 +315,7 @@ async fn inbound_topic_alias_binding_does_not_survive_a_reconnect() {
         .await
         .expect("second connection result")
         .expect("broker result");
-    assert_eq!(reason, Some(crate::codec::DisconnectReasonCode::ProtocolError));
+    assert_eq!(reason, Some(crate::codec::DisconnectReason::ProtocolError));
 
     client.shutdown().await.expect("shutdown");
     let _ = timeout(Duration::from_secs(3), run).await;

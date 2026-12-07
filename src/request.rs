@@ -184,7 +184,7 @@ impl Requester {
         };
         let subscribed = client.subscribe([(response_topic.clone(), QoS::AtLeastOnce)]).await;
         let refused = match &subscribed {
-            Ok(response) => response.iter().find(|reason| !reason.is_granted()).copied(),
+            Ok(response) => response.iter().find(|reason| !reason.is_success()).copied(),
             Err(_) => None,
         };
         if subscribed.is_ok() && refused.is_none() {

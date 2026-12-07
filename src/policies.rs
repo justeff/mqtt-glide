@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::client::{ReconnectContext, ReconnectPolicy};
-use crate::codec::{ConnectAckReason, DisconnectReasonCode};
+use crate::codec::{ConnectAckReason, DisconnectReason};
 use crate::error::{AuthError, ConnectionOutcome, TransportError};
 
 /// First reconnect delay of [`StandardReconnectPolicy::default`].
@@ -116,7 +116,7 @@ fn asks_to_wait_long(outcome: &ConnectionOutcome, ctx: &ReconnectContext) -> boo
         ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod) => ctx.session_lasted.is_none(),
         ConnectionOutcome::Transport(TransportError::BrokerDisconnect { reason, .. }) => matches!(
             reason,
-            DisconnectReasonCode::SessionTakenOver | DisconnectReasonCode::ConnectionRateExceeded
+            DisconnectReason::SessionTakenOver | DisconnectReason::ConnectionRateExceeded
         ),
         ConnectionOutcome::Transport(TransportError::ConnectRefused { reason, .. }) => matches!(
             reason,
@@ -134,9 +134,9 @@ fn ends_busy(error: &TransportError) -> bool {
     matches!(
         error,
         TransportError::BrokerDisconnect {
-            reason: DisconnectReasonCode::ServerBusy
-                | DisconnectReasonCode::MessageRateTooHigh
-                | DisconnectReasonCode::QuotaExceeded,
+            reason: DisconnectReason::ServerBusy
+                | DisconnectReason::MessageRateTooHigh
+                | DisconnectReason::QuotaExceeded,
             ..
         }
     )
@@ -177,7 +177,7 @@ mod tests {
         ConnectionOutcome::Auth(AuthError::NotAuthorized)
     }
 
-    fn broker_disconnect(reason: DisconnectReasonCode) -> ConnectionOutcome {
+    fn broker_disconnect(reason: DisconnectReason) -> ConnectionOutcome {
         ConnectionOutcome::Transport(TransportError::BrokerDisconnect {
             reason,
             reason_string: None,
@@ -296,9 +296,9 @@ mod tests {
         assert_eq!(window(&protocol(), 1, Some(MAX)), secs(0.5, 1.0));
         assert_eq!(window(&auth(), 1, Some(MAX)), secs(0.5, 1.0));
         for busy in [
-            DisconnectReasonCode::ServerBusy,
-            DisconnectReasonCode::MessageRateTooHigh,
-            DisconnectReasonCode::QuotaExceeded,
+            DisconnectReason::ServerBusy,
+            DisconnectReason::MessageRateTooHigh,
+            DisconnectReason::QuotaExceeded,
         ] {
             assert_eq!(
                 window(&broker_disconnect(busy), 1, Some(MAX)),
@@ -307,11 +307,7 @@ mod tests {
             );
         }
         assert_eq!(
-            window(
-                &broker_disconnect(DisconnectReasonCode::ServerShuttingDown),
-                1,
-                Some(MAX)
-            ),
+            window(&broker_disconnect(DisconnectReason::ServerShuttingDown), 1, Some(MAX)),
             secs(0.0, 1.0)
         );
     }
@@ -319,8 +315,8 @@ mod tests {
     /// Takeover, rate limits, quota and bans wait half to all of the maximum from the first
     /// attempt, however long the session was up.
     #[rstest]
-    #[case::taken_over(broker_disconnect(DisconnectReasonCode::SessionTakenOver))]
-    #[case::rate_disconnect(broker_disconnect(DisconnectReasonCode::ConnectionRateExceeded))]
+    #[case::taken_over(broker_disconnect(DisconnectReason::SessionTakenOver))]
+    #[case::rate_disconnect(broker_disconnect(DisconnectReason::ConnectionRateExceeded))]
     #[case::banned(refused(ConnectAckReason::Banned))]
     #[case::quota(refused(ConnectAckReason::QuotaExceeded))]
     #[case::rate_refused(refused(ConnectAckReason::ConnectionRateExceeded))]

@@ -14,7 +14,7 @@ use tokio_util::codec::FramedWrite;
 
 use crate::ack::RefusedSubscription;
 use crate::codec::{
-    Disconnect, DisconnectReasonCode, Packet, Subscribe, SubscribeAckReason, SubscriptionOptions, UnsubscribeAckReason,
+    Disconnect, DisconnectReason, Packet, Subscribe, SubscribeAckReason, SubscriptionOptions, UnsubscribeAckReason,
     V5Codec,
 };
 use crate::error::ConnectionOutcome;
@@ -548,7 +548,7 @@ pub(crate) fn session_resume_consistent(clean_start: bool, session_present: bool
 /// the client SHOULD send DISCONNECT with the reason), then hands back `outcome`.
 pub(crate) async fn refuse_packet<W>(
     framed_write: &mut FramedWrite<W, V5Codec>,
-    reason: DisconnectReasonCode,
+    reason: DisconnectReason,
     outcome: ConnectionOutcome,
 ) -> ConnectionOutcome
 where

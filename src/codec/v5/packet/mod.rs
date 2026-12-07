@@ -239,7 +239,7 @@ mod tests {
         // §3.11.3 UNSUBACK.
         assert_code_table::<UnsubscribeAckReason>(&[0x00, 0x11, 0x80, 0x83, 0x87, 0x8F, 0x91]);
         // §3.14.2.1 DISCONNECT.
-        assert_code_table::<DisconnectReasonCode>(&[
+        assert_code_table::<DisconnectReason>(&[
             0x00, 0x04, 0x80, 0x81, 0x82, 0x83, 0x87, 0x89, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90, 0x93, 0x94, 0x95, 0x96,
             0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0xA0, 0xA1, 0xA2,
         ]);
@@ -344,7 +344,7 @@ mod tests {
                 "DISCONNECT",
                 0xE0,
                 |c| vec![c, 0x00],
-                |b| DisconnectReasonCode::try_from(b).is_ok(),
+                |b| DisconnectReason::try_from(b).is_ok(),
                 true,
             ),
             // With an Authentication Method, which Continue and Re-authenticate need.

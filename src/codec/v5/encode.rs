@@ -597,7 +597,7 @@ mod tests {
 
         assert_encode_packet(
             &Packet::Disconnect(Disconnect {
-                reason_code: DisconnectReasonCode::NormalDisconnection,
+                reason_code: DisconnectReason::NormalDisconnection,
                 session_expiry_interval: None,
                 server_reference: None,
                 reason_string: None,
@@ -1178,7 +1178,7 @@ mod tests {
 
     fn with_reason_string(kind: &str) -> Packet {
         use crate::codec::v5::{
-            Auth, AuthReasonCode, ConnectAck, ConnectAckReason, Disconnect, DisconnectReasonCode, PubRelComp,
+            Auth, AuthReasonCode, ConnectAck, ConnectAckReason, Disconnect, DisconnectReason, PubRelComp,
             PubRelCompReason, PublishAck, PublishAckReason,
         };
         let reason_string = Some(ByteString::from_static("why"));
@@ -1192,7 +1192,7 @@ mod tests {
                 user_properties: UserProperties::default(),
             }),
             "disconnect" => Packet::Disconnect(Disconnect {
-                reason_code: DisconnectReasonCode::UnspecifiedError,
+                reason_code: DisconnectReason::UnspecifiedError,
                 session_expiry_interval: None,
                 server_reference: Some(ByteString::from_static("s")),
                 reason_string,

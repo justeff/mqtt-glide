@@ -258,12 +258,8 @@ mod imp {
         #[inline]
         pub(crate) fn publish_ack(&self, reason: PublishAckReason) {
             let write = &self.0.write.0;
-            let accepted = matches!(
-                reason,
-                PublishAckReason::Success | PublishAckReason::NoMatchingSubscribers
-            );
             add(
-                if accepted {
+                if reason.is_success() {
                     &write.publishes_acked
                 } else {
                     &write.publishes_rejected

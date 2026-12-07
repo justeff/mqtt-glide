@@ -246,7 +246,7 @@ pub(crate) fn apply_connack(
     // Ping on the interval the broker was told, not the unrounded option: 1.9 s goes out as
     // 1 s, and pinging every 1.9 s would let the broker drop an idle client.
     let client_keep_alive = Duration::from_secs(u64::from(keep_alive_secs(client_keep_alive)));
-    if ack.reason_code != ConnectAckReason::Success {
+    if !ack.reason_code.is_success() {
         return Err(connack_failure_outcome(
             ack.reason_code,
             ack.reason_string.clone(),

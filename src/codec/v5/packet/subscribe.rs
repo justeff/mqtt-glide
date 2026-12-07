@@ -132,7 +132,7 @@ pub enum SubscribeAckReason {
 impl SubscribeAckReason {
     /// Whether the broker granted the subscription (any `GrantedQos*`, i.e. code below 0x80).
     #[inline]
-    pub fn is_granted(self) -> bool {
+    pub fn is_success(self) -> bool {
         (self as u8) < 0x80
     }
 }
@@ -618,7 +618,7 @@ mod tests {
     fn only_granted_qos_codes_grant_the_subscription() {
         for byte in 0..=u8::MAX {
             if let Ok(reason) = SubscribeAckReason::try_from(byte) {
-                assert_eq!(reason.is_granted(), byte <= 2, "{reason:?}");
+                assert_eq!(reason.is_success(), byte <= 2, "{reason:?}");
             }
         }
     }

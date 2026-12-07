@@ -69,7 +69,7 @@ pub enum TransportError {
     #[non_exhaustive]
     BrokerDisconnect {
         /// DISCONNECT Reason Code.
-        reason: crate::codec::DisconnectReasonCode,
+        reason: crate::codec::DisconnectReason,
         /// Broker's diagnostic text, if it sent one.
         reason_string: Option<bytestring::ByteString>,
         /// Server Reference, if the broker named another server.
@@ -234,7 +234,7 @@ pub enum AppError {
     /// it stopped at). Resending it would only repeat that; the publishes behind it go on.
     /// The broker may still have it ([`Delivery::Unknown`](crate::Delivery::Unknown)).
     #[error("publish given up: the broker disconnected with {0:?} each time it was sent")]
-    PublishRefusedByDisconnect(crate::codec::DisconnectReasonCode),
+    PublishRefusedByDisconnect(crate::codec::DisconnectReason),
     /// A QoS 1 publish of a resumed session was given up: on the last three connections it was
     /// sent on, the broker did not acknowledge it within
     /// [`ConnectOptions::ack_stall_timeout`](crate::ConnectOptions::ack_stall_timeout) while

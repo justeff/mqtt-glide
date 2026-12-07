@@ -22,7 +22,7 @@ use mqtt_glide::codec::{
     SubscribeAck, V5Codec, encode_publish,
 };
 use mqtt_glide::{
-    AuthError, BrokerUrl, ClientId, ConnectOptions, ConnectionOutcome, CredentialsProvider, DisconnectReasonCode,
+    AuthError, BrokerUrl, ClientId, ConnectOptions, ConnectionOutcome, CredentialsProvider, DisconnectReason,
     InboundMessage, MqttClient, NoopLifecycle, PublishAckReason, ReconnectPolicy, SessionPhase,
     StandardReconnectPolicy, SubscribeAckReason, connect,
 };
@@ -216,7 +216,7 @@ impl PeerSession {
     }
 
     /// Send a broker DISCONNECT with `reason`.
-    pub async fn send_disconnect(&mut self, reason: DisconnectReasonCode) {
+    pub async fn send_disconnect(&mut self, reason: DisconnectReason) {
         self.write
             .send(Packet::Disconnect(Disconnect::new(reason)))
             .await
@@ -224,7 +224,7 @@ impl PeerSession {
     }
 
     /// Expect a client DISCONNECT with `reason` (before EOF).
-    pub async fn expect_disconnect(&mut self, reason: DisconnectReasonCode) {
+    pub async fn expect_disconnect(&mut self, reason: DisconnectReason) {
         match self.read.next().await {
             Some(Ok((DecodedFrame::Control(Packet::Disconnect(disconnect)), _))) => {
                 assert_eq!(disconnect.reason_code, reason, "peer expected DISCONNECT {reason:?}");
@@ -377,7 +377,7 @@ where
 }
 
 /// Single-session peer: CONNECT → CONNACK Success → DISCONNECT(`reason`).
-pub async fn spawn_connack_then_disconnect(reason: DisconnectReasonCode) -> (u16, JoinHandle<()>) {
+pub async fn spawn_connack_then_disconnect(reason: DisconnectReason) -> (u16, JoinHandle<()>) {
     spawn_peer_broker(move |broker| async move {
         let mut session = broker.accept_session().await;
         session.expect_connect().await;

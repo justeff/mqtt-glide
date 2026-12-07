@@ -22,7 +22,7 @@ use tokio::time::timeout;
 use tokio_util::codec::{FramedRead, FramedWrite};
 
 use crate::codec::{
-    DecodedFrame, DisconnectReasonCode, InboundMessage, Packet, PublishDelivery, PublishMessage, QoS, V5Codec,
+    DecodedFrame, DisconnectReason, InboundMessage, Packet, PublishDelivery, PublishMessage, QoS, V5Codec,
     encode_publish,
 };
 use crate::connection::packet_id::InflightPots;
@@ -514,17 +514,14 @@ async fn write_task_io_error_on_nth_poll(#[case] fail_on: FailOn) {
 /// the connection closes ([MQTT-3.14.1-1], §4.13); a stream that merely ends gets none.
 #[rstest]
 // Packet type 0 is forbidden (§2.1.2).
-#[case::reserved_packet_type(&[0x00, 0x00], Some(DisconnectReasonCode::MalformedPacket))]
+#[case::reserved_packet_type(&[0x00, 0x00], Some(DisconnectReason::MalformedPacket))]
 // [MQTT-3.3.1-4] PUBLISH with both QoS bits set is a protocol error and delivers nothing
-#[case::malformed_publish_qos3(&[0x36, 0x00], Some(DisconnectReasonCode::MalformedPacket))]
+#[case::malformed_publish_qos3(&[0x36, 0x00], Some(DisconnectReason::MalformedPacket))]
 // [MQTT-3.14.1-1] DISCONNECT with a reserved fixed-header bit set.
-#[case::disconnect_reserved_bit(&[0xE1, 0x00], Some(DisconnectReasonCode::MalformedPacket))]
+#[case::disconnect_reserved_bit(&[0xE1, 0x00], Some(DisconnectReason::MalformedPacket))]
 #[case::truncated_then_eof(&[0x30, 0x80], None)]
 #[tokio::test]
-async fn read_task_malformed_or_truncated_inbound(
-    #[case] bytes: &[u8],
-    #[case] disconnect: Option<DisconnectReasonCode>,
-) {
+async fn read_task_malformed_or_truncated_inbound(#[case] bytes: &[u8], #[case] disconnect: Option<DisconnectReason>) {
     let (task_end, mut peer) = tokio::io::duplex(256);
     let framed = FramedRead::new(task_end, V5Codec::with_max_packet_size(0));
     let mut harness = spawn_read_task(framed);

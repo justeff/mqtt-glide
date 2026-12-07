@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::FramedWrite;
 
 use crate::codec::{
-    Disconnect, DisconnectReasonCode, EncodeError, Packet, PublishDelivery, PublishMessage, V5Codec, encode_publish,
+    Disconnect, DisconnectReason, EncodeError, Packet, PublishDelivery, PublishMessage, V5Codec, encode_publish,
     encode_publish_ack, encode_publish_with_alias,
 };
 use crate::connection::packet_id::InflightPots;
@@ -159,13 +159,13 @@ where
                     }
                     Some(ControlMessage::SubscribeAck { ack, generation: ack_generation }) => {
                         if complete_subscribe_ack(waiters, inflight, subscription_registry, generation, ack_generation, ack).is_err() {
-                            disconnect_reason = DisconnectReasonCode::ProtocolError;
+                            disconnect_reason = DisconnectReason::ProtocolError;
                             break;
                         }
                     }
                     Some(ControlMessage::UnsubscribeAck { ack, generation: ack_generation }) => {
                         if complete_unsubscribe_ack(waiters, inflight, subscription_registry, generation, ack_generation, ack).is_err() {
-                            disconnect_reason = DisconnectReasonCode::ProtocolError;
+                            disconnect_reason = DisconnectReason::ProtocolError;
                             break;
                         }
                     }
@@ -322,7 +322,7 @@ pub(super) async fn drain_inbound_publish_acks_until_read_done<W>(
     targets: &mut AckTargets<'_>,
     read_done: Option<&mut oneshot::Receiver<()>>,
     flush_abort: FlushAbort<'_>,
-    disconnect_reason: &mut DisconnectReasonCode,
+    disconnect_reason: &mut DisconnectReason,
 ) -> Result<(), WriteOutcome>
 where
     W: AsyncWrite + Unpin + Send + 'static,
@@ -367,7 +367,7 @@ pub(super) const PENDING_DISCONNECT_BUDGET: Duration = Duration::from_secs(1);
 /// Best-effort DISCONNECT with `reason` at the end of a session: 0x82 for a
 /// [`WriteOutcome::BrokerViolation`] (§4.13), or the reason the read task queued for a packet it
 /// could not accept ([MQTT-3.14.1-1]) when the cancel won the race against that message.
-pub(super) async fn send_disconnect_best_effort<W>(framed: &mut FramedWrite<W, V5Codec>, reason: DisconnectReasonCode)
+pub(super) async fn send_disconnect_best_effort<W>(framed: &mut FramedWrite<W, V5Codec>, reason: DisconnectReason)
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
@@ -391,7 +391,7 @@ pub(super) struct AckTargets<'a> {
 impl AckTargets<'_> {
     /// Completes the request `message` acknowledges, and returns the reason of a DISCONNECT the
     /// read task asked for. Other control messages are dropped: the session is ending.
-    fn apply(&mut self, message: ControlMessage) -> Result<Option<DisconnectReasonCode>, WriteOutcome> {
+    fn apply(&mut self, message: ControlMessage) -> Result<Option<DisconnectReason>, WriteOutcome> {
         match message {
             ControlMessage::PublishAck {
                 ack,
@@ -434,11 +434,11 @@ impl AckTargets<'_> {
     /// [`Self::apply`] while the DISCONNECT is still to be sent: a protocol DISCONNECT's reason,
     /// or 0x82 for an acknowledgement that does not fit its request, becomes its reason. A freed
     /// publish slot sends nothing parked, as the broker would not acknowledge it any more.
-    fn apply_at_end(&mut self, message: ControlMessage, disconnect_reason: &mut DisconnectReasonCode) {
+    fn apply_at_end(&mut self, message: ControlMessage, disconnect_reason: &mut DisconnectReason) {
         match self.apply(message) {
             Ok(Some(reason)) => *disconnect_reason = reason,
             Ok(None) => {}
-            Err(_) => *disconnect_reason = DisconnectReasonCode::ProtocolError,
+            Err(_) => *disconnect_reason = DisconnectReason::ProtocolError,
         }
     }
 }
@@ -452,7 +452,7 @@ pub(super) fn apply_queued_acks(
     inflight: &mut InflightPots,
     subscription_registry: &Arc<RwLock<SubscriptionRegistry>>,
     generation: Generation,
-) -> Result<Option<DisconnectReasonCode>, WriteOutcome> {
+) -> Result<Option<DisconnectReason>, WriteOutcome> {
     let mut targets = AckTargets {
         waiters,
         publish_waiters,
@@ -780,7 +780,7 @@ where
 /// the PUBACK queue closes just before it is fed, so nothing follows it.
 pub(super) async fn send_protocol_disconnect<W>(
     framed: &mut FramedWrite<W, V5Codec>,
-    reason: DisconnectReasonCode,
+    reason: DisconnectReason,
     flush_abort: FlushAbort<'_>,
     pending_acks: &PendingAcks,
 ) -> Result<(), WriteOutcome>
@@ -796,7 +796,7 @@ where
 /// first: from then on [`PendingAcks::is_closed`] says it is in the buffer.
 async fn feed_last_disconnect<W>(
     framed: &mut FramedWrite<W, V5Codec>,
-    reason: DisconnectReasonCode,
+    reason: DisconnectReason,
     flush_abort: FlushAbort<'_>,
     pending_acks: &PendingAcks,
 ) -> Result<(), WriteOutcome>

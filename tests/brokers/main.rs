@@ -499,7 +499,7 @@ async fn mosquitto_revoked_role_acl_keeps_the_client_connected() {
         .subscribe([("acl/cmd", QoS::AtLeastOnce), ("acl/other", QoS::AtLeastOnce)])
         .await
         .expect("subscribe");
-    assert!(granted.iter().all(|reason| reason.is_granted()), "{granted:?}");
+    assert!(granted.iter().all(|reason| reason.is_success()), "{granted:?}");
 
     dynsec(&container, &["removeRoleACL", "device", "subscribeLiteral", "acl/cmd"]).await;
     let mut refused = c.client.refused_subscriptions();

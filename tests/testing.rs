@@ -439,7 +439,7 @@ async fn fault_proxy_resets_connections_on_demand() {
 /// taking the session straight back.
 #[tokio::test]
 async fn a_client_whose_session_was_taken_over_does_not_take_it_back() {
-    use mqtt_glide::{ConnectionOutcome, DisconnectReasonCode, SessionPhase};
+    use mqtt_glide::{ConnectionOutcome, DisconnectReason, SessionPhase};
 
     let broker = TestBroker::start().await.expect("broker");
     // Reconnect delay 20 ms, long delay (taken after a takeover) 5 s.
@@ -472,7 +472,7 @@ async fn a_client_whose_session_was_taken_over_does_not_take_it_back() {
         matches!(
             outcome,
             ConnectionOutcome::Transport(TransportError::BrokerDisconnect {
-                reason: DisconnectReasonCode::SessionTakenOver,
+                reason: DisconnectReason::SessionTakenOver,
                 ..
             })
         ),

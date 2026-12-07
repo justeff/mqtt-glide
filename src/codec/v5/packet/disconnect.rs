@@ -22,7 +22,7 @@ use crate::codec::v5::{UserProperties, UserProperty, property_type as pt};
 /// DISCONNECT packet body (§3.14).
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Disconnect {
-    pub reason_code: DisconnectReasonCode,
+    pub reason_code: DisconnectReason,
     pub session_expiry_interval: Option<u32>,
     pub server_reference: Option<ByteString>,
     pub reason_string: Option<ByteString>,
@@ -31,13 +31,13 @@ pub struct Disconnect {
 
 /// Maps application or codec failures to a DISCONNECT Reason Code (§3.14.2.1).
 pub trait ToReasonCode {
-    fn to_reason_code(&self) -> DisconnectReasonCode;
+    fn to_reason_code(&self) -> DisconnectReason;
 }
 
 /// DISCONNECT Reason Codes (§3.14.2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum DisconnectReasonCode {
+pub enum DisconnectReason {
     /// Close the connection normally; the Will Message is not published.
     NormalDisconnection = 0,
     /// Close the connection, but publish the Will Message.
@@ -107,14 +107,23 @@ pub enum DisconnectReasonCode {
 /// Name or Password, 0x8A Banned, 0x88 Server unavailable), which DISCONNECT does not define.
 /// The connection ends either way; rejecting the packet only lost the refusal: the client
 /// reported a malformed packet and answered with a DISCONNECT of its own.
-fn lenient_reason_code(byte: u8) -> Result<DisconnectReasonCode, DecodeError> {
+fn lenient_reason_code(byte: u8) -> Result<DisconnectReason, DecodeError> {
     match byte {
-        0x86 | 0x8A => Ok(DisconnectReasonCode::NotAuthorized),
-        _ => super::lenient_failure_code(byte, DisconnectReasonCode::UnspecifiedError),
+        0x86 | 0x8A => Ok(DisconnectReason::NotAuthorized),
+        _ => super::lenient_failure_code(byte, DisconnectReason::UnspecifiedError),
     }
 }
 
-impl TryFrom<u8> for DisconnectReasonCode {
+impl DisconnectReason {
+    /// Whether the code reports no error: below 0x80 (a normal disconnection, also one that asks
+    /// for the Will).
+    #[inline]
+    pub fn is_success(self) -> bool {
+        (self as u8) < 0x80
+    }
+}
+
+impl TryFrom<u8> for DisconnectReason {
     type Error = UnknownCode;
 
     fn try_from(v: u8) -> Result<Self, Self::Error> {
@@ -154,8 +163,8 @@ impl TryFrom<u8> for DisconnectReasonCode {
     }
 }
 
-impl From<DisconnectReasonCode> for u8 {
-    fn from(v: DisconnectReasonCode) -> Self {
+impl From<DisconnectReason> for u8 {
+    fn from(v: DisconnectReason) -> Self {
         v as u8
     }
 }
@@ -163,7 +172,7 @@ impl From<DisconnectReasonCode> for u8 {
 impl Disconnect {
     #[inline]
     pub(crate) fn is_minimal_success(&self) -> bool {
-        self.reason_code == DisconnectReasonCode::NormalDisconnection
+        self.reason_code == DisconnectReason::NormalDisconnection
             && self.session_expiry_interval.is_none()
             && self.server_reference.is_none()
             && self.reason_string.is_none()
@@ -171,7 +180,7 @@ impl Disconnect {
     }
 
     /// Builds a DISCONNECT with the given Reason Code and empty properties (§3.14).
-    pub fn new(reason_code: DisconnectReasonCode) -> Self {
+    pub fn new(reason_code: DisconnectReason) -> Self {
         Self {
             reason_code,
             session_expiry_interval: None,
@@ -226,7 +235,7 @@ impl Disconnect {
 impl Default for Disconnect {
     fn default() -> Self {
         Self {
-            reason_code: DisconnectReasonCode::NormalDisconnection,
+            reason_code: DisconnectReason::NormalDisconnection,
             session_expiry_interval: None,
             server_reference: None,
             reason_string: None,
@@ -292,11 +301,11 @@ mod tests {
     /// Undefined failure codes, such as the CONNACK codes EMQX sends on a refused
     /// re-authentication, are read as the nearest DISCONNECT code instead of a malformed packet.
     #[rstest::rstest]
-    #[case::bad_user_name_or_password(0x86, DisconnectReasonCode::NotAuthorized)]
-    #[case::banned(0x8A, DisconnectReasonCode::NotAuthorized)]
-    #[case::server_unavailable(0x88, DisconnectReasonCode::UnspecifiedError)]
-    #[case::undefined(0xFE, DisconnectReasonCode::UnspecifiedError)]
-    fn disconnect_decode_reads_undefined_failure_codes(#[case] byte: u8, #[case] expected: DisconnectReasonCode) {
+    #[case::bad_user_name_or_password(0x86, DisconnectReason::NotAuthorized)]
+    #[case::banned(0x8A, DisconnectReason::NotAuthorized)]
+    #[case::server_unavailable(0x88, DisconnectReason::UnspecifiedError)]
+    #[case::undefined(0xFE, DisconnectReason::UnspecifiedError)]
+    fn disconnect_decode_reads_undefined_failure_codes(#[case] byte: u8, #[case] expected: DisconnectReason) {
         let wire = [byte];
         let decoded = Disconnect::decode(&mut Bytes::copy_from_slice(&wire)).expect("decoded");
         assert_eq!(decoded.reason_code, expected);
@@ -306,7 +315,7 @@ mod tests {
     #[test]
     fn disconnect_encode_omits_user_property_when_it_exceeds_max_packet_size() {
         let disconnect = Disconnect {
-            reason_code: DisconnectReasonCode::NotAuthorized,
+            reason_code: DisconnectReason::NotAuthorized,
             session_expiry_interval: None,
             server_reference: None,
             reason_string: None,
@@ -316,7 +325,7 @@ mod tests {
         disconnect.encode_body(&mut buf, 2).expect("encode");
         assert_eq!(
             buf.as_ref(),
-            [u8::from(DisconnectReasonCode::NotAuthorized), 0x00],
+            [u8::from(DisconnectReason::NotAuthorized), 0x00],
             "User Property must be omitted when it would exceed the DISCONNECT body budget"
         );
     }
@@ -324,10 +333,7 @@ mod tests {
     #[test]
     fn disconnect_with_only_a_reason_code_keeps_it() {
         // §3.14.2.2.1: the Property Length may be left out, so a broker can send `E0 01 8B`.
-        for code in [
-            DisconnectReasonCode::ServerShuttingDown,
-            DisconnectReasonCode::UseAnotherServer,
-        ] {
+        for code in [DisconnectReason::ServerShuttingDown, DisconnectReason::UseAnotherServer] {
             let disconnect = Disconnect::decode(&mut Bytes::copy_from_slice(&[code.into()])).unwrap();
             assert_eq!(disconnect, Disconnect::new(code));
         }
@@ -350,7 +356,7 @@ mod tests {
         assert_eq!(
             disconnect,
             Disconnect {
-                reason_code: DisconnectReasonCode::UseAnotherServer,
+                reason_code: DisconnectReason::UseAnotherServer,
                 session_expiry_interval: Some(30),
                 server_reference: Some(ByteString::from_static("h:1")),
                 reason_string: Some(ByteString::from_static("by")),

@@ -3,7 +3,7 @@
 
 use bytestring::ByteString;
 
-use crate::codec::{ConnectAck, ConnectAckReason, Disconnect, DisconnectReasonCode};
+use crate::codec::{ConnectAck, ConnectAckReason, Disconnect, DisconnectReason};
 
 /// Redirects followed in a row before the client stops following and leaves the next attempt
 /// to the reconnect policy, so two brokers pointing at each other cannot keep it bouncing.
@@ -44,8 +44,8 @@ impl ServerRedirect {
     /// From a broker DISCONNECT; `None` unless it is a redirect that names a server.
     pub(crate) fn from_disconnect(disconnect: &Disconnect) -> Option<Self> {
         let permanent = match disconnect.reason_code {
-            DisconnectReasonCode::UseAnotherServer => false,
-            DisconnectReasonCode::ServerMoved => true,
+            DisconnectReason::UseAnotherServer => false,
+            DisconnectReason::ServerMoved => true,
             _ => return None,
         };
         Some(Self {
@@ -98,7 +98,7 @@ mod tests {
         assert_eq!(ServerRedirect::from_connack(&ack), None, "nowhere to go");
 
         let disconnect = Disconnect {
-            reason_code: DisconnectReasonCode::ServerMoved,
+            reason_code: DisconnectReason::ServerMoved,
             server_reference: Some("c.example.com:8883".into()),
             ..Disconnect::default()
         };

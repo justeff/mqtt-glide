@@ -1,7 +1,5 @@
 use super::*;
-use crate::codec::{
-    DisconnectReasonCode, PublishAckReason, PublishDelivery, PublishMessage, QoS, V5Codec, encode_publish,
-};
+use crate::codec::{DisconnectReason, PublishAckReason, PublishDelivery, PublishMessage, QoS, V5Codec, encode_publish};
 use crate::connection::ClientCommand;
 use crate::connection::publish_reply;
 use crate::connection::{ControlMessage, Generation};
@@ -591,7 +589,7 @@ async fn protocol_disconnect_is_terminal_no_frames_after() {
 
     harness
         .control_tx
-        .send(ControlMessage::ProtocolDisconnect(DisconnectReasonCode::ProtocolError))
+        .send(ControlMessage::ProtocolDisconnect(DisconnectReason::ProtocolError))
         .await
         .expect("protocol disconnect");
     harness
@@ -673,7 +671,7 @@ async fn shutdown_during_a_blocked_protocol_disconnect_sends_nothing_after_it() 
     tokio::time::sleep(Duration::from_millis(50)).await;
     harness
         .control_tx
-        .send(ControlMessage::ProtocolDisconnect(DisconnectReasonCode::ProtocolError))
+        .send(ControlMessage::ProtocolDisconnect(DisconnectReason::ProtocolError))
         .await
         .expect("protocol disconnect");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1453,7 +1451,7 @@ async fn protocol_disconnect_does_not_wait_for_a_stalled_close() {
 
     harness
         .control_tx
-        .send(ControlMessage::ProtocolDisconnect(DisconnectReasonCode::ProtocolError))
+        .send(ControlMessage::ProtocolDisconnect(DisconnectReason::ProtocolError))
         .await
         .expect("protocol disconnect");
     let first = timeout(Duration::from_secs(2), sent_rx)
@@ -1791,9 +1789,7 @@ async fn coalesced_inbound_acks_keep_a_queued_protocol_disconnect() {
     harness.queue_inbound_acks(&[1, 2, 3]);
     harness
         .control_tx
-        .try_send(ControlMessage::ProtocolDisconnect(
-            DisconnectReasonCode::TopicAliasInvalid,
-        ))
+        .try_send(ControlMessage::ProtocolDisconnect(DisconnectReason::TopicAliasInvalid))
         .expect("protocol disconnect");
 
     let frames = timeout(Duration::from_secs(2), peer)
@@ -2420,7 +2416,7 @@ async fn a_puback_queued_by_the_exited_read_task_completes_its_publish() {
         subscription_registry: &parts.registry,
         generation: Generation(1),
     };
-    let mut reason = DisconnectReasonCode::NormalDisconnection;
+    let mut reason = DisconnectReason::NormalDisconnection;
 
     io::drain_inbound_publish_acks_until_read_done(
         &mut framed,
@@ -2436,7 +2432,7 @@ async fn a_puback_queued_by_the_exited_read_task_completes_its_publish() {
     let mut reply = ticket.rx;
     assert!(matches!(reply.try_recv(), Ok(Ok(_))), "the PUBACK was dropped");
     assert!(!parts.inflight.publish_contains(packet_id));
-    assert_eq!(reason, DisconnectReasonCode::NormalDisconnection);
+    assert_eq!(reason, DisconnectReason::NormalDisconnection);
 }
 
 /// When the shutdown budget runs out, a PUBACK already queued still completes its publish.
@@ -2503,7 +2499,7 @@ impl AsyncWrite for OpensLater {
 }
 
 /// Reason codes of the DISCONNECTs in `bytes`, in order.
-fn disconnects_in(bytes: &[u8]) -> Vec<DisconnectReasonCode> {
+fn disconnects_in(bytes: &[u8]) -> Vec<DisconnectReason> {
     use crate::codec::{DecodedFrame, Packet};
     use tokio_util::codec::Decoder;
 
@@ -2541,7 +2537,7 @@ async fn a_budget_that_runs_out_behind_the_disconnect_sends_no_second_one() {
     let _ = futures_util::SinkExt::<Packet>::flush(&mut framed).await;
     assert_eq!(
         disconnects_in(&written.lock().expect("written")),
-        [DisconnectReasonCode::NormalDisconnection]
+        [DisconnectReason::NormalDisconnection]
     );
 }
 
@@ -2588,7 +2584,7 @@ async fn shutdown_during_the_flush_before_a_protocol_disconnect_keeps_its_reason
     harness.queue_inbound_acks(&[7]);
     harness
         .control_tx
-        .try_send(ControlMessage::ProtocolDisconnect(DisconnectReasonCode::ProtocolError))
+        .try_send(ControlMessage::ProtocolDisconnect(DisconnectReason::ProtocolError))
         .expect("protocol disconnect");
     tokio::time::sleep(Duration::from_millis(50)).await;
     harness.shutdown_notify.cancel();
@@ -2625,9 +2621,7 @@ async fn a_budget_that_runs_out_before_an_owed_disconnect_keeps_its_reason() {
     };
     let mut framed = FramedWrite::new(writer, V5Codec::with_max_packet_size(0));
     framed.write_buffer_mut().extend_from_slice(&[0xC0, 0x00]); // a PINGREQ not yet written
-    parts
-        .pending_acks
-        .owe_disconnect(DisconnectReasonCode::TopicAliasInvalid);
+    parts.pending_acks.owe_disconnect(DisconnectReason::TopicAliasInvalid);
     let (read_done_tx, read_done) = oneshot::channel();
     drop(read_done_tx);
 
@@ -2639,7 +2633,7 @@ async fn a_budget_that_runs_out_before_an_owed_disconnect_keeps_its_reason() {
     let _ = futures_util::SinkExt::<Packet>::flush(&mut framed).await;
     assert_eq!(
         disconnects_in(&written.lock().expect("written")),
-        [DisconnectReasonCode::TopicAliasInvalid]
+        [DisconnectReason::TopicAliasInvalid]
     );
 }
 

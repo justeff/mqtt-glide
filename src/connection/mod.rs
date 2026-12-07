@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::write::WriteOutcome;
 use crate::client::{ReconnectPolicy, SharedCredentials};
-use crate::codec::{Disconnect, DisconnectReasonCode, Packet, V5Codec};
+use crate::codec::{Disconnect, DisconnectReason, Packet, V5Codec};
 use crate::error::{AppError, AuthError, ConnectionOutcome, ProtocolError, ShutdownError, TransportError};
 use crate::inbound_sink::InboundSink;
 use crate::options::ConnectOptions;
@@ -289,7 +289,7 @@ impl<H: InboundSink> Connection<H> {
     /// gives it up after [`write::BROKER_REFUSALS_BEFORE_GIVING_UP`] such connections in a row.
     ///
     /// A connection that ends any other way clears the counts: they are for refusals in a row.
-    fn count_broker_refusal(&self, outcome: &ConnectionOutcome, reason: Option<DisconnectReasonCode>) {
+    fn count_broker_refusal(&self, outcome: &ConnectionOutcome, reason: Option<DisconnectReason>) {
         let mut carry = self
             .session_carry
             .lock()
@@ -696,7 +696,7 @@ impl<H: InboundSink> Connection<H> {
             // Bounded: a broker that stops reading must not hold the driver here.
             let outcome = subscriptions::refuse_packet(
                 &mut framed_write,
-                DisconnectReasonCode::ProtocolError,
+                DisconnectReason::ProtocolError,
                 ConnectionOutcome::Application(AppError::SessionPresentInconsistent(message.into())),
             )
             .await;
@@ -1138,7 +1138,7 @@ impl<H: InboundSink> Connection<H> {
     ) -> (
         ConnectionOutcome,
         Option<redirect::ServerRedirect>,
-        Option<DisconnectReasonCode>,
+        Option<DisconnectReason>,
     ) {
         tokio::pin!(read_handle);
         let write_handle = async {
@@ -1274,11 +1274,11 @@ enum SessionDisposition {
 /// The DISCONNECT that ends a connection the client closes: 0x04 Disconnect with Will Message
 /// when `will_on_drop` (the last client handle was dropped and a Will is configured), as only
 /// `shutdown()` discards the Will; 0x00 otherwise.
-pub(crate) fn closing_reason(will_on_drop: bool) -> DisconnectReasonCode {
+pub(crate) fn closing_reason(will_on_drop: bool) -> DisconnectReason {
     if will_on_drop {
-        DisconnectReasonCode::DisconnectWithWillMessage
+        DisconnectReason::DisconnectWithWillMessage
     } else {
-        DisconnectReasonCode::NormalDisconnection
+        DisconnectReason::NormalDisconnection
     }
 }
 
@@ -1383,23 +1383,23 @@ impl Drop for CancelOnDrop {
 /// DISCONNECT Reason Codes a broker can send because of a PUBLISH it would not take; not
 /// those about the connection as a whole (shutting down, session taken over, keep-alive,
 /// redirects, administrative action).
-fn refuses_publish(reason: DisconnectReasonCode) -> bool {
+fn refuses_publish(reason: DisconnectReason) -> bool {
     matches!(
         reason,
-        DisconnectReasonCode::UnspecifiedError
-            | DisconnectReasonCode::MalformedPacket
-            | DisconnectReasonCode::ProtocolError
-            | DisconnectReasonCode::ImplementationSpecificError
-            | DisconnectReasonCode::NotAuthorized
-            | DisconnectReasonCode::TopicNameInvalid
-            | DisconnectReasonCode::ReceiveMaximumExceeded
-            | DisconnectReasonCode::TopicAliasInvalid
-            | DisconnectReasonCode::PacketTooLarge
-            | DisconnectReasonCode::MessageRateTooHigh
-            | DisconnectReasonCode::QuotaExceeded
-            | DisconnectReasonCode::PayloadFormatInvalid
-            | DisconnectReasonCode::RetainNotSupported
-            | DisconnectReasonCode::QosNotSupported
+        DisconnectReason::UnspecifiedError
+            | DisconnectReason::MalformedPacket
+            | DisconnectReason::ProtocolError
+            | DisconnectReason::ImplementationSpecificError
+            | DisconnectReason::NotAuthorized
+            | DisconnectReason::TopicNameInvalid
+            | DisconnectReason::ReceiveMaximumExceeded
+            | DisconnectReason::TopicAliasInvalid
+            | DisconnectReason::PacketTooLarge
+            | DisconnectReason::MessageRateTooHigh
+            | DisconnectReason::QuotaExceeded
+            | DisconnectReason::PayloadFormatInvalid
+            | DisconnectReason::RetainNotSupported
+            | DisconnectReason::QosNotSupported
     )
 }
 
@@ -1407,7 +1407,7 @@ fn refuses_publish(reason: DisconnectReasonCode) -> bool {
 pub(crate) fn map_broker_disconnect_outcome(disconnect: &crate::codec::Disconnect) -> ConnectionOutcome {
     let reason = disconnect.reason_code;
     match reason {
-        DisconnectReasonCode::NotAuthorized | DisconnectReasonCode::BadAuthenticationMethod => {
+        DisconnectReason::NotAuthorized | DisconnectReason::BadAuthenticationMethod => {
             let detail = broker_detail(
                 disconnect.reason_string.as_deref(),
                 disconnect.server_reference.as_deref(),
@@ -1415,16 +1415,16 @@ pub(crate) fn map_broker_disconnect_outcome(disconnect: &crate::codec::Disconnec
             if !detail.is_empty() {
                 tracing::warn!(?reason, detail = %detail, "broker DISCONNECT");
             }
-            ConnectionOutcome::Auth(if reason == DisconnectReasonCode::NotAuthorized {
+            ConnectionOutcome::Auth(if reason == DisconnectReason::NotAuthorized {
                 AuthError::NotAuthorized
             } else {
                 AuthError::BadAuthenticationMethod
             })
         }
-        DisconnectReasonCode::ProtocolError
-        | DisconnectReasonCode::MalformedPacket
-        | DisconnectReasonCode::TopicAliasInvalid
-        | DisconnectReasonCode::PacketTooLarge => {
+        DisconnectReason::ProtocolError
+        | DisconnectReason::MalformedPacket
+        | DisconnectReason::TopicAliasInvalid
+        | DisconnectReason::PacketTooLarge => {
             let detail = broker_detail(
                 disconnect.reason_string.as_deref(),
                 disconnect.server_reference.as_deref(),

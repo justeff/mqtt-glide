@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `DisconnectReasonCode` is `DisconnectReason`, like the other reason codes, and every reason code has `is_success()` (`SubscribeAckReason::is_granted` is gone; use `is_success()`). `ConnectAckReason` keeps its `Unknown(u8)`: a refusal with a code newer than the client stays a refusal
 - `InboundMessage` and `WillMessage` are `#[non_exhaustive]`, so they can carry more later. Migration: build them with `InboundMessage::new(topic, payload)` (new) or `WillMessage::new`, then set fields or call setters, instead of a struct literal
 - `COMMAND_CHANNEL_CAPACITY` is `DEFAULT_COMMAND_CHANNEL_CAPACITY`, and it and `DEFAULT_MAX_PACKET_SIZE` have the types of the options they default (`NonZeroUsize`, `NonZeroU32`). Migration: rename, and `.get()` where a plain number is needed
 - `ReconnectPolicy::delay_after` takes a `ReconnectContext` (the attempt in a row, how long the session lasted), and `stable_after` says when a session ends the streak. Migration: add `_ctx: &ReconnectContext`

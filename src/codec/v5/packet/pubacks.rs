@@ -77,6 +77,15 @@ pub enum PublishAckReason {
     PayloadFormatInvalid = 153,
 }
 
+impl PublishAckReason {
+    /// Whether the broker accepted the publish: code below 0x80 (Success, or 0x10 No matching
+    /// subscribers).
+    #[inline]
+    pub fn is_success(self) -> bool {
+        (self as u8) < 0x80
+    }
+}
+
 impl TryFrom<u8> for PublishAckReason {
     type Error = UnknownCode;
 

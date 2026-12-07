@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use super::test_support::{MockFramedRead, MockFramedWrite, NoReconnect, spawn_broker_once, static_test_credentials};
 use crate::auth::{AuthExchange, Authenticator};
 use crate::client::connect;
-use crate::codec::{Auth, AuthReasonCode, ConnectAck, DecodedFrame, DisconnectReasonCode, InboundMessage, Packet, QoS};
+use crate::codec::{Auth, AuthReasonCode, ConnectAck, DecodedFrame, DisconnectReason, InboundMessage, Packet, QoS};
 use crate::connection::NoopLifecycle;
 use crate::error::{AppError, AuthError, ConnectionOutcome, ProtocolError, TransportError};
 use crate::options::ConnectOptions;
@@ -76,7 +76,7 @@ async fn next(read: &mut MockFramedRead) -> Option<Packet> {
 }
 
 /// Reads until the client's DISCONNECT; its reason, or `None` if it just closed.
-async fn disconnect_reason(read: &mut MockFramedRead) -> Option<DisconnectReasonCode> {
+async fn disconnect_reason(read: &mut MockFramedRead) -> Option<DisconnectReason> {
     loop {
         match next(read).await? {
             Packet::Disconnect(disconnect) => return Some(disconnect.reason_code),
@@ -236,7 +236,7 @@ async fn broker_breaking_the_connect_exchange_gets_a_protocol_error() {
         .await;
         assert_eq!(
             timeout(WAIT, report).await.expect("script").expect("report"),
-            Some(DisconnectReasonCode::ProtocolError)
+            Some(DisconnectReason::ProtocolError)
         );
         let result = driver_result(driver).await;
         assert!(matches!(result, Err(ConnectionOutcome::Protocol(_))), "{result:?}");
@@ -263,7 +263,7 @@ async fn authenticator_failing_or_stalling_during_connect_ends_the_attempt() {
     .await;
     assert_eq!(
         timeout(WAIT, report).await.expect("script").expect("report"),
-        Some(DisconnectReasonCode::UnspecifiedError)
+        Some(DisconnectReason::UnspecifiedError)
     );
     let result = driver_result(driver).await;
     assert!(
@@ -333,7 +333,7 @@ async fn broker_failing_a_reauthentication_loses_the_connection() {
         let result = driver_result(driver).await;
         if answer_with_other_method {
             assert_eq!(reauthenticated, Err(AppError::ConnectionLost));
-            assert_eq!(reported, Ok(DisconnectReasonCode::ProtocolError));
+            assert_eq!(reported, Ok(DisconnectReason::ProtocolError));
             assert!(
                 matches!(result, Err(ConnectionOutcome::Protocol(ProtocolError::Violation(_)))),
                 "{result:?}"
@@ -343,7 +343,7 @@ async fn broker_failing_a_reauthentication_loses_the_connection() {
                 reauthenticated,
                 Err(AppError::ReauthenticationTimeout(Duration::from_millis(200)))
             );
-            assert_eq!(reported, Ok(DisconnectReasonCode::UnspecifiedError));
+            assert_eq!(reported, Ok(DisconnectReason::UnspecifiedError));
             assert!(matches!(result, Err(ConnectionOutcome::Transport(_))), "{result:?}");
         }
     }
@@ -449,7 +449,7 @@ async fn reauthentication_answers_go_out_during_the_shutdown_drain() {
 
     assert_eq!(
         timeout(WAIT, report).await.expect("script").expect("report"),
-        Ok(DisconnectReasonCode::NormalDisconnection)
+        Ok(DisconnectReason::NormalDisconnection)
     );
     assert!(publish.await.expect("join").is_ok(), "the drain got its PUBACK");
     let reauthenticated = reauthenticate.await.expect("join");

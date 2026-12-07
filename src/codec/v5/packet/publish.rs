@@ -181,7 +181,7 @@ fn parse_publish_properties(src: &mut Bytes) -> Result<Option<PublishWirePropert
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::v5::{DisconnectReasonCode, ToReasonCode};
+    use crate::codec::v5::{DisconnectReason, ToReasonCode};
     use bytes::{BufMut, BytesMut};
 
     use crate::codec::publish::{PublishDelivery, PublishMessage, PublishProperties};
@@ -219,16 +219,13 @@ mod tests {
     /// The Response Topic is a Topic Name ([MQTT-3.3.2-13], [MQTT-3.3.2-14], [MQTT-4.7.3-1]):
     /// empty or with a wildcard the packet is malformed (0x81); twice is a protocol error.
     #[rstest::rstest]
-    #[case(&["r/#"], Some(DisconnectReasonCode::MalformedPacket))]
-    #[case(&["+"], Some(DisconnectReasonCode::MalformedPacket))]
-    #[case(&[""], Some(DisconnectReasonCode::MalformedPacket))]
-    #[case(&["r\0s"], Some(DisconnectReasonCode::MalformedPacket))]
-    #[case(&["r/s", "r/t"], Some(DisconnectReasonCode::ProtocolError))]
+    #[case(&["r/#"], Some(DisconnectReason::MalformedPacket))]
+    #[case(&["+"], Some(DisconnectReason::MalformedPacket))]
+    #[case(&[""], Some(DisconnectReason::MalformedPacket))]
+    #[case(&["r\0s"], Some(DisconnectReason::MalformedPacket))]
+    #[case(&["r/s", "r/t"], Some(DisconnectReason::ProtocolError))]
     #[case(&["r/s"], None)]
-    fn publish_decode_checks_the_response_topic(
-        #[case] topics: &[&str],
-        #[case] refused: Option<DisconnectReasonCode>,
-    ) {
+    fn publish_decode_checks_the_response_topic(#[case] topics: &[&str], #[case] refused: Option<DisconnectReason>) {
         let mut props = BytesMut::new();
         for topic in topics {
             props.put_u8(0x08);
@@ -257,7 +254,7 @@ mod tests {
         body.put_u16(0);
         let error = PublishPacket::decode(body.freeze(), QOS0_FLAGS).expect_err("alias 0");
         assert!(matches!(error, DecodeError::TopicAliasInvalid), "{error:?}");
-        assert_eq!(error.to_reason_code(), DisconnectReasonCode::TopicAliasInvalid);
+        assert_eq!(error.to_reason_code(), DisconnectReason::TopicAliasInvalid);
     }
 
     /// §3.3.2.3.3: the Message Expiry Interval is a plain Four Byte Integer, and a broker

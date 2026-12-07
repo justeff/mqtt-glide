@@ -11,7 +11,7 @@ use common::{NoReconnect, PeerSession, join_peer, spawn_peer_broker, static_cred
 use futures_util::SinkExt;
 use mqtt_glide::codec::{ConnectAck, ConnectAckReason, Disconnect, Packet};
 use mqtt_glide::{
-    BrokerUrl, ClientBuilder, ClientId, ConnectOptions, ConnectionOutcome, DisconnectReasonCode, InboundMessage,
+    BrokerUrl, ClientBuilder, ClientId, ConnectOptions, ConnectionOutcome, DisconnectReason, InboundMessage,
     NoopLifecycle, ReconnectPolicy, SessionPhase, TransportError, connect,
 };
 use tokio::sync::mpsc;
@@ -49,7 +49,7 @@ async fn refuse_with_redirect(session: &mut PeerSession, reason: ConnectAckReaso
         .await;
 }
 
-async fn disconnect_with_redirect(session: &mut PeerSession, reason: DisconnectReasonCode, reference: String) {
+async fn disconnect_with_redirect(session: &mut PeerSession, reason: DisconnectReason, reference: String) {
     session
         .write
         .send(Packet::Disconnect(Disconnect {
@@ -128,7 +128,7 @@ async fn an_assigned_client_id_is_not_taken_to_the_redirect_target() {
             .await;
         disconnect_with_redirect(
             &mut session,
-            DisconnectReasonCode::UseAnotherServer,
+            DisconnectReason::UseAnotherServer,
             format!("127.0.0.1:{target_port}"),
         )
         .await;
@@ -183,7 +183,7 @@ async fn a_temporary_redirect_keeps_the_origins_assigned_id_for_the_way_back() {
             .await;
         disconnect_with_redirect(
             &mut session,
-            DisconnectReasonCode::UseAnotherServer,
+            DisconnectReason::UseAnotherServer,
             format!("127.0.0.1:{target_port}"),
         )
         .await;
@@ -315,7 +315,7 @@ async fn server_moved_is_permanent() {
         let mut session = broker.accept_connected().await;
         disconnect_with_redirect(
             &mut session,
-            DisconnectReasonCode::ServerMoved,
+            DisconnectReason::ServerMoved,
             format!("127.0.0.1:{target_port}"),
         )
         .await;
@@ -365,7 +365,7 @@ async fn use_another_server_is_one_connection_only() {
             let mut session = broker.accept_connected().await;
             disconnect_with_redirect(
                 &mut session,
-                DisconnectReasonCode::UseAnotherServer,
+                DisconnectReason::UseAnotherServer,
                 format!("127.0.0.1:{target_port}"),
             )
             .await;

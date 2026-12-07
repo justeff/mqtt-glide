@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use crate::codec::{PublishAck, PublishAckReason, SubscribeAck, UnsubscribeAck};
+use crate::codec::{PublishAck, SubscribeAck, UnsubscribeAck};
 use crate::connection::Generation;
 use crate::connection::packet_id::InflightPots;
 use crate::connection::subscriptions::{
@@ -49,9 +49,12 @@ pub(crate) fn complete_publish_ack(
 /// Success codes (0x00, 0x10) complete with the whole PUBACK; 0x80 and above reject.
 pub(super) fn publish_ack_to_result(ack: PublishAck, resent: bool) -> Result<crate::ack::PublishResponse, AppError> {
     match ack.reason_code {
-        reason @ (PublishAckReason::Success | PublishAckReason::NoMatchingSubscribers) => Ok(
-            crate::ack::PublishResponse::acked(reason, ack.reason_string, ack.properties, resent),
-        ),
+        reason if reason.is_success() => Ok(crate::ack::PublishResponse::acked(
+            reason,
+            ack.reason_string,
+            ack.properties,
+            resent,
+        )),
         reason => Err(AppError::PublishRejected(Box::new(crate::ack::PublishRejection {
             reason,
             reason_string: ack.reason_string,

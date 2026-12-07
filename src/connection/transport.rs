@@ -19,9 +19,7 @@ use super::subscriptions::refuse_packet;
 use crate::auth::check_auth_data;
 use crate::client::SharedCredentials;
 use crate::codec::v5::ToReasonCode;
-use crate::codec::{
-    Auth, AuthReasonCode, ConnectAck, DecodeError, DecodedFrame, DisconnectReasonCode, Packet, V5Codec,
-};
+use crate::codec::{Auth, AuthReasonCode, ConnectAck, DecodeError, DecodedFrame, DisconnectReason, Packet, V5Codec};
 use crate::error::{ConnectionOutcome, ProtocolError, TransportError};
 use crate::options::ConnectOptions;
 
@@ -191,15 +189,11 @@ where
         // Only AUTH or DISCONNECT may go out before CONNACK ([MQTT-3.1.2-30]).
         let (Some(authenticator), Some(exchange)) = (authenticator, exchange.as_mut()) else {
             let outcome = protocol_violation("AUTH before CONNACK without an Authentication Method in CONNECT");
-            return Err(
-                refuse_after_connect(progress, framed_write, DisconnectReasonCode::ProtocolError, outcome).await,
-            );
+            return Err(refuse_after_connect(progress, framed_write, DisconnectReason::ProtocolError, outcome).await);
         };
         if let Err(error) = check_broker_auth(&challenge, authenticator.method(), AuthReasonCode::ContinueAuth) {
             let outcome = ConnectionOutcome::Protocol(error);
-            return Err(
-                refuse_after_connect(progress, framed_write, DisconnectReasonCode::ProtocolError, outcome).await,
-            );
+            return Err(refuse_after_connect(progress, framed_write, DisconnectReason::ProtocolError, outcome).await);
         }
         let answered = within_connect(
             deadline,
@@ -212,13 +206,9 @@ where
             Ok(data) => data,
             Err(error) => {
                 let outcome = auth_failed(ConnectionOutcome::Auth(error)).await;
-                return Err(refuse_after_connect(
-                    progress,
-                    framed_write,
-                    DisconnectReasonCode::UnspecifiedError,
-                    outcome,
-                )
-                .await);
+                return Err(
+                    refuse_after_connect(progress, framed_write, DisconnectReason::UnspecifiedError, outcome).await,
+                );
             }
         };
         // [MQTT-4.12.0-3] Continue authentication, [MQTT-4.12.0-5] with the CONNECT's method.
@@ -247,16 +237,14 @@ where
         let outcome = ConnectionOutcome::Application(crate::error::AppError::SessionPresentInconsistent(
             "broker set Session Present = 1 for a CONNECT without Client Identifier".into(),
         ));
-        return Err(refuse_after_connect(progress, framed_write, DisconnectReasonCode::ProtocolError, outcome).await);
+        return Err(refuse_after_connect(progress, framed_write, DisconnectReason::ProtocolError, outcome).await);
     }
     if let (Some(authenticator), Some(mut exchange)) = (authenticator, exchange) {
         // A broker that left the method out may never have run the exchange; `finish` would
         // then accept a client that was not authenticated with this method at all.
         if ack.auth_method.as_ref() != Some(authenticator.method()) {
             let outcome = protocol_violation("CONNACK without the CONNECT's Authentication Method ([MQTT-4.12.0-5])");
-            return Err(
-                refuse_after_connect(progress, framed_write, DisconnectReasonCode::ProtocolError, outcome).await,
-            );
+            return Err(refuse_after_connect(progress, framed_write, DisconnectReason::ProtocolError, outcome).await);
         }
         if let Err(error) = within_connect(
             deadline,
@@ -268,7 +256,7 @@ where
         {
             let outcome = auth_failed(ConnectionOutcome::Auth(error)).await;
             return Err(
-                refuse_after_connect(progress, framed_write, DisconnectReasonCode::UnspecifiedError, outcome).await,
+                refuse_after_connect(progress, framed_write, DisconnectReason::UnspecifiedError, outcome).await,
             );
         }
     } else if ack.auth_method.is_some() || ack.auth_data.is_some() {
@@ -276,7 +264,7 @@ where
         // means something only for a method.
         let outcome =
             protocol_violation("CONNACK Authentication Method or Data without a method in CONNECT ([MQTT-4.12.0-6])");
-        return Err(refuse_after_connect(progress, framed_write, DisconnectReasonCode::ProtocolError, outcome).await);
+        return Err(refuse_after_connect(progress, framed_write, DisconnectReason::ProtocolError, outcome).await);
     }
     apply_session_limits_to_codecs(framed_write, &session);
     Ok(session)
@@ -297,7 +285,7 @@ pub(crate) struct HandshakeProgress {
 async fn refuse_after_connect<W>(
     progress: &mut HandshakeProgress,
     framed_write: &mut FramedWrite<W, V5Codec>,
-    reason: DisconnectReasonCode,
+    reason: DisconnectReason,
     outcome: ConnectionOutcome,
 ) -> ConnectionOutcome
 where
@@ -655,7 +643,7 @@ enum HandshakePacket {
 
 /// The next handshake packet, or why there is none: with the DISCONNECT reason when the
 /// broker sent a packet that is broken or has no place before CONNACK.
-type ConnackRead = Result<HandshakePacket, (ConnectionOutcome, Option<DisconnectReasonCode>)>;
+type ConnackRead = Result<HandshakePacket, (ConnectionOutcome, Option<DisconnectReason>)>;
 
 async fn read_connack<R>(
     framed_read: &mut FramedRead<R, V5Codec>,
@@ -687,7 +675,7 @@ where
     let unexpected = |packet: String| {
         Err((
             ConnectionOutcome::Protocol(ProtocolError::Violation(format!("expected CONNACK, got {packet}"))),
-            Some(DisconnectReasonCode::ProtocolError),
+            Some(DisconnectReason::ProtocolError),
         ))
     };
     match framed_read.next().await {

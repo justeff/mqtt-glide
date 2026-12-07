@@ -93,6 +93,10 @@ impl Default for ConnectAck {
 }
 
 /// CONNACK reason codes (§3.2.2.2). Unlisted wire values decode as [`Unknown`](ConnectAckReason::Unknown).
+///
+/// Unlike the other reason codes this one has a variant for codes the client does not know: a
+/// broker that refuses the connection with a code newer than this client is still reported as
+/// a refusal with its code, not as a malformed packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectAckReason {
     /// 0x00: the connection is accepted.
@@ -204,6 +208,12 @@ impl From<ConnectAckReason> for u8 {
 }
 
 impl ConnectAckReason {
+    /// Whether the broker accepted the connection (0x00 Success).
+    #[inline]
+    pub fn is_success(self) -> bool {
+        self == Self::Success
+    }
+
     /// Short English label for logging and diagnostics (not a wire field).
     pub fn reason(self) -> &'static str {
         match self {
@@ -422,7 +432,7 @@ impl WireBodyEncode for ConnectAck {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::v5::{DisconnectReasonCode, ToReasonCode};
+    use crate::codec::v5::{DisconnectReason, ToReasonCode};
 
     #[test]
     fn connack_rejects_reserved_ack_flags_bits_7_through_1() {
@@ -455,7 +465,7 @@ mod tests {
     fn connack_protocol_errors_map_to_reason_0x82(#[case] wire: &'static [u8]) {
         let error = ConnectAck::decode(&mut Bytes::from_static(wire)).expect_err("Protocol Error");
         assert!(matches!(error, DecodeError::ProtocolViolation(_)), "{error:?}");
-        assert_eq!(error.to_reason_code(), DisconnectReasonCode::ProtocolError);
+        assert_eq!(error.to_reason_code(), DisconnectReason::ProtocolError);
     }
 
     #[test]
