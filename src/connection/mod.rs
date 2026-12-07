@@ -159,6 +159,10 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// How long the supervisor lets the read task finish after the write task failed on the
+/// socket, before cutting it off: enough to decode a DISCONNECT the broker sent before closing.
+const READ_GRACE_AFTER_WRITE_ERROR: Duration = Duration::from_millis(100);
+
 /// I/O driver: connect, read/write tasks, reconnect until shutdown.
 pub struct Connection<H: InboundSink = tokio::sync::mpsc::Sender<crate::codec::InboundMessage>> {
     options: ConnectOptions,
@@ -1158,9 +1162,29 @@ impl<H: InboundSink> Connection<H> {
                 (Self::map_read_outcome(read_result), redirect, broker_reason)
             }
             FirstResult::Write(write_result) => {
+                // A write that failed on the socket the broker is closing: the read task may
+                // still have the broker's DISCONNECT to decode, and a cancel would drop it.
+                // A link that broke both ways ends the read task as quickly.
+                let write_failed = matches!(&write_result, Ok(WriteOutcome::Transport(_)));
+                let read_result = if write_failed {
+                    tokio::time::timeout(READ_GRACE_AFTER_WRITE_ERROR, read_handle.as_mut())
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
                 read_cancel.cancel();
-                let read_result = read_handle.as_mut().await;
+                let read_result = match read_result {
+                    Some(read_result) => read_result,
+                    None => read_handle.as_mut().await,
+                };
                 let (redirect, broker_reason) = redirect_of(&read_result);
+                // The broker closed the connection with a reason the read task decoded, and the
+                // write failed on the closing socket: the reason decides (a takeover waits
+                // longer, 0x87 drops the credentials), not the write error it caused.
+                if write_failed && matches!(&read_result, Ok(ReadOutcome::BrokerDisconnect(_))) {
+                    return (Self::map_read_outcome(read_result), redirect, broker_reason);
+                }
                 (Self::map_write_outcome(write_result), redirect, broker_reason)
             }
         }

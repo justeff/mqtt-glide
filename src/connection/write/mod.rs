@@ -27,7 +27,7 @@ use tokio_util::codec::FramedWrite;
 
 use bytestring::ByteString;
 
-use crate::codec::{Disconnect, DisconnectReasonCode, Packet, PublishMessage, QoS, SubscriptionOptions, V5Codec};
+use crate::codec::{DisconnectReasonCode, Packet, PublishMessage, QoS, SubscriptionOptions, V5Codec};
 use crate::connection::packet_id::{InflightPots, PacketIdMap};
 use crate::connection::subscriptions::SubscriptionRegistry;
 use crate::connection::{
@@ -101,6 +101,10 @@ pub(crate) struct PendingAcks {
     queued: std::sync::atomic::AtomicUsize,
     /// The write task sent its last DISCONNECT: nothing may follow it ([MQTT-3.14.4-1]).
     closed: std::sync::atomic::AtomicBool,
+    /// Reason code of a DISCONNECT the read task asked for over a broken packet, from the
+    /// moment the write task took up the request (0: none). A `shutdown()` that cuts the
+    /// write short still sends it instead of a Normal Disconnection.
+    owed: std::sync::atomic::AtomicU8,
 }
 
 impl PendingAcks {
@@ -113,6 +117,19 @@ impl PendingAcks {
     /// Whether [`Self::close`] was called; read while holding the writer.
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Records that the connection ends with a DISCONNECT with `reason` (a protocol error).
+    pub(crate) fn owe_disconnect(&self, reason: DisconnectReasonCode) {
+        self.owed.store(u8::from(reason), std::sync::atomic::Ordering::Release);
+    }
+
+    /// The DISCONNECT recorded by [`Self::owe_disconnect`], if any.
+    pub(crate) fn owed_disconnect(&self) -> Option<DisconnectReasonCode> {
+        match self.owed.load(std::sync::atomic::Ordering::Acquire) {
+            0 => None,
+            code => DisconnectReasonCode::try_from(code).ok(),
+        }
     }
 
     /// Queues `ids` (emptied) behind the PUBACKs already waiting. `true` when the queue was
@@ -1038,7 +1055,7 @@ where
                         // DISCONNECT is terminal ([MQTT-3.14.4-1/2]) — do not process further control.
                         if let Err(outcome) = send_packet(
                             &mut framed,
-                            Packet::Disconnect(Disconnect::default()),
+                            Packet::Disconnect(crate::codec::Disconnect::default()),
                             flush_abort,
                         )
                         .await
@@ -1076,13 +1093,8 @@ where
                         // Nothing may follow it, also not the PUBACKs the read task writes once
                         // the writer is dropped below, nor a drain after a `shutdown()` that cuts
                         // its flush short (see `graceful_disconnect`).
-                        pending_acks.close();
-                        if let Err(outcome) = send_packet(
-                            &mut framed,
-                            Packet::Disconnect(Disconnect::new(reason)),
-                            flush_abort,
-                        )
-                        .await
+                        if let Err(outcome) =
+                            io::send_protocol_disconnect(&mut framed, reason, flush_abort, pending_acks).await
                         {
                             return finish_hot_path_write_outcome(
                                 &mut framed,

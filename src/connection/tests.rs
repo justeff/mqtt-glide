@@ -2218,3 +2218,54 @@ async fn inbound_pubacks_keep_publish_order_while_publishing() {
     );
     assert_eq!(seen, TOTAL);
 }
+
+/// The broker ends the connection with a DISCONNECT the read task decoded, and the write task
+/// fails on the closing socket first: the broker's reason decides the outcome (here a session
+/// takeover, which backs off longer), not the write error it caused.
+#[tokio::test]
+async fn a_broker_disconnect_wins_over_the_write_error_it_caused() {
+    use crate::codec::{Disconnect, DisconnectReasonCode};
+
+    let (_command_tx, command_rx) = tokio::sync::mpsc::channel(1);
+    let write_handle = tokio::spawn(async move {
+        (
+            WriteOutcome::Transport(TransportError::Connection("broken pipe".into())),
+            command_rx,
+        )
+    });
+    // Stops at once when cancelled, as the read task does, and decodes the broker's
+    // DISCONNECT a moment after the write failed.
+    let read_cancel = StopSignal::new();
+    let read_handle = tokio::spawn({
+        let cancel = read_cancel.clone();
+        async move {
+            tokio::select! {
+                () = cancel.cancelled() => read::ReadOutcome::Cancelled,
+                () = tokio::time::sleep(Duration::from_millis(20)) => read::ReadOutcome::BrokerDisconnect(
+                    Box::new(Disconnect::new(DisconnectReasonCode::SessionTakenOver)),
+                ),
+            }
+        }
+    });
+    let mut command_rx = None;
+    let (outcome, _redirect, broker_reason) = <Connection>::supervise_tasks(
+        read_handle,
+        write_handle,
+        read_cancel,
+        StopSignal::new(),
+        &mut command_rx,
+    )
+    .await;
+    assert_eq!(broker_reason, Some(DisconnectReasonCode::SessionTakenOver));
+    assert!(
+        matches!(
+            outcome,
+            ConnectionOutcome::Transport(TransportError::BrokerDisconnect {
+                reason: DisconnectReasonCode::SessionTakenOver,
+                ..
+            })
+        ),
+        "{outcome:?}"
+    );
+    assert!(command_rx.is_some(), "the command receiver goes back to the driver");
+}

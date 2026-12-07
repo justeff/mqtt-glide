@@ -117,15 +117,22 @@ where
     } = ctx;
 
     // Unless the read task reports a packet it could not accept.
-    let closing_reason =
-        crate::connection::closing_reason(will_on_drop.is_some_and(|dropped| dropped.load(Ordering::Acquire)));
-    let mut disconnect_reason = closing_reason;
-    // A closed PUBACK queue here means a protocol DISCONNECT is already in the buffer and
-    // `shutdown()` cut its flush short: it stays the last packet ([MQTT-3.14.4-1]), so only
-    // its flush and the close are left.
-    let disconnect_fed = pending_acks.is_closed();
+    // Fixed by now: only the write loop records one.
+    let owed = pending_acks.owed_disconnect();
+    let mut disconnect_reason = owed.unwrap_or_else(|| {
+        crate::connection::closing_reason(will_on_drop.is_some_and(|dropped| dropped.load(Ordering::Acquire)))
+    });
     let drain = async {
-        if disconnect_fed {
+        // A closed PUBACK queue here means a protocol DISCONNECT is already in the buffer and
+        // `shutdown()` cut its flush short: it stays the last packet ([MQTT-3.14.4-1]), so only
+        // its flush and the close are left. One owed but not yet fed goes out instead of the
+        // drain: after a protocol error nothing more is acknowledged.
+        if !pending_acks.is_closed()
+            && let Some(reason) = owed
+        {
+            feed_last_disconnect(framed, reason, flush_abort, pending_acks).await?;
+        }
+        if pending_acks.is_closed() {
             flush_writes(framed, flush_abort).await?;
             let _ = SinkExt::<Packet>::close(framed).await;
             return Ok(());
@@ -205,12 +212,8 @@ where
         )
         .await?;
         // Best-effort DISCONNECT so the broker sees a clean close after PUBACKs.
-        send_packet(
-            framed,
-            Packet::Disconnect(Disconnect::new(disconnect_reason)),
-            flush_abort,
-        )
-        .await?;
+        feed_last_disconnect(framed, disconnect_reason, flush_abort, pending_acks).await?;
+        flush_writes(framed, flush_abort).await?;
         // Then close the transport too, within the same budget: TLS sends its close_notify and
         // WebSocket its Close frame, which brokers and gateways otherwise log as an abrupt end.
         // Nothing follows the DISCONNECT on the MQTT level, so a failure here changes nothing.
@@ -239,13 +242,14 @@ where
         Ok(Err(WriteOutcome::Transport(_))) => WriteOutcome::Shutdown,
         Ok(Err(outcome)) => outcome,
         Err(_elapsed) => {
-            // Budget exhausted: still attempt DISCONNECT so the peer sees a clean reason.
+            // Budget exhausted: still attempt DISCONNECT so the peer sees a clean reason, unless
+            // the drain fed one already ([MQTT-3.14.4-1]: nothing after it, not a second one).
             // Bound the attempt so a stuck socket cannot hang past the graceful path.
-            if !disconnect_fed {
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(50),
-                    send_packet(framed, Packet::Disconnect(Disconnect::new(closing_reason)), flush_abort),
-                )
+            if !pending_acks.is_closed() {
+                let _ = tokio::time::timeout(Duration::from_millis(50), async {
+                    feed_last_disconnect(framed, disconnect_reason, flush_abort, pending_acks).await?;
+                    flush_writes(framed, flush_abort).await
+                })
                 .await;
             }
             // The read task may still run: `read_done` was not awaited.
@@ -582,6 +586,10 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let deferred = drain_ready_control_coalesce(ctx, fed_publish_acks).await?;
+    // Taken up before the flush: one that `shutdown()` cuts short must not lose it.
+    if let Some(ControlMessage::ProtocolDisconnect(reason)) = &deferred {
+        ctx.pending_acks.owe_disconnect(*reason);
+    }
     flush_writes(ctx.framed, ctx.flush_abort).await?;
     match deferred {
         // Deferred non-coalesceable control (PING / DISCONNECT / ...).
@@ -627,8 +635,7 @@ where
             }
         }
         ControlMessage::ProtocolDisconnect(reason) => {
-            pending_acks.close();
-            if let Err(outcome) = send_packet(framed, Packet::Disconnect(Disconnect::new(reason)), flush_abort).await {
+            if let Err(outcome) = send_protocol_disconnect(framed, reason, flush_abort, pending_acks).await {
                 return Some(outcome);
             }
             // Bounded: a TLS or WebSocket close waits for a peer that may have stopped reading.
@@ -765,6 +772,40 @@ where
     flush_before_feed(framed, flush_abort).await?;
     feed_packet(framed, packet).await?;
     flush_writes(framed, flush_abort).await
+}
+
+/// Sends the DISCONNECT the read task asked for over a broken packet, the last packet of the
+/// connection ([MQTT-3.14.4-1]). Recorded as owed first, so a `shutdown()` that cuts the flush
+/// of what is buffered before it still sends it with this reason (see [`graceful_disconnect`]);
+/// the PUBACK queue closes just before it is fed, so nothing follows it.
+pub(super) async fn send_protocol_disconnect<W>(
+    framed: &mut FramedWrite<W, V5Codec>,
+    reason: DisconnectReasonCode,
+    flush_abort: FlushAbort<'_>,
+    pending_acks: &PendingAcks,
+) -> Result<(), WriteOutcome>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    pending_acks.owe_disconnect(reason);
+    feed_last_disconnect(framed, reason, flush_abort, pending_acks).await?;
+    flush_writes(framed, flush_abort).await
+}
+
+/// Feeds the connection's last DISCONNECT after what is buffered, closing the PUBACK queue
+/// first: from then on [`PendingAcks::is_closed`] says it is in the buffer.
+async fn feed_last_disconnect<W>(
+    framed: &mut FramedWrite<W, V5Codec>,
+    reason: DisconnectReasonCode,
+    flush_abort: FlushAbort<'_>,
+    pending_acks: &PendingAcks,
+) -> Result<(), WriteOutcome>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    flush_before_feed(framed, flush_abort).await?;
+    pending_acks.close();
+    feed_packet(framed, Packet::Disconnect(Disconnect::new(reason))).await
 }
 
 /// Flushes what is still buffered before a `feed`: `feed` flushes inside `poll_ready` once the

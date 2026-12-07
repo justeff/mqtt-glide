@@ -58,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A successful CONNACK with Authentication Data to a client that sent no Authentication Method is a protocol error (DISCONNECT 0x82), like one naming a method ([MQTT-4.12.0-6])
 - `connect` refuses a Will whose User Properties make it longer than a CONNECT can carry (`InvalidRequest`) instead of failing every attempt with a protocol error; a CONNECT that cannot be encoded stops the driver instead of being retried
 - A `reauthenticate()` call queued just as its connection ended fails as `AppError::ConnectionLost` instead of running an exchange on the next connection
+- At most one DISCONNECT goes out, also when the `shutdown()` budget runs out while the drain's DISCONNECT waits for the socket ([MQTT-3.14.4-1]); a `shutdown()` that cuts short the flush in front of a protocol-error DISCONNECT still sends it with its reason (so the broker publishes the Will) instead of none or a Normal Disconnection
+- A broker DISCONNECT that the client read before its own write failed on the closing socket decides the outcome (a session takeover backs off longer, 0x87 drops the cached credentials) instead of the write error
 - An outbound Topic Alias holds its own copy of the topic: a bridge that republishes inbound messages no longer keeps each inbound PUBLISH (payload included) in memory for as long as its topic stays bound
 - Over WebSocket a large packet goes out in frames of at most 64 KiB, as the burst limit already promised, instead of one frame as large as the packet that a server's frame limit could refuse
 

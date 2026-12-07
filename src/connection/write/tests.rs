@@ -2161,6 +2161,179 @@ async fn a_queued_puback_completes_its_publish_when_the_budget_runs_out() {
     assert!(ticket.rx.await.expect("reply").is_ok(), "the queued PUBACK was dropped");
 }
 
+/// A writer that takes nothing until `open_at`, then everything, keeping a copy.
+struct OpensLater {
+    open_at: std::pin::Pin<Box<tokio::time::Sleep>>,
+    written: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl AsyncWrite for OpensLater {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::ready!(self.open_at.as_mut().poll(cx));
+        self.written.lock().expect("written").extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Reason codes of the DISCONNECTs in `bytes`, in order.
+fn disconnects_in(bytes: &[u8]) -> Vec<DisconnectReasonCode> {
+    use crate::codec::{DecodedFrame, Packet};
+    use tokio_util::codec::Decoder;
+
+    let mut codec = V5Codec::with_max_packet_size(0);
+    let mut buf = BytesMut::from(bytes);
+    let mut reasons = Vec::new();
+    while let Ok(Some((frame, _))) = codec.decode(&mut buf) {
+        if let DecodedFrame::Control(Packet::Disconnect(disconnect)) = frame {
+            reasons.push(disconnect.reason_code);
+        }
+    }
+    reasons
+}
+
+/// The graceful budget runs out while the drain's DISCONNECT waits for the socket: the last
+/// attempt does not add a second one once the socket moves ([MQTT-3.14.4-1]).
+#[tokio::test]
+async fn a_budget_that_runs_out_behind_the_disconnect_sends_no_second_one() {
+    let (_control_tx, control_rx) = mpsc::channel(8);
+    let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
+    let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = OpensLater {
+        open_at: Box::pin(tokio::time::sleep(Duration::from_millis(120))),
+        written: Arc::clone(&written),
+    };
+    let mut framed = FramedWrite::new(writer, V5Codec::with_max_packet_size(0));
+    let (read_done_tx, read_done) = oneshot::channel();
+    drop(read_done_tx);
+
+    let outcome = parts
+        .disconnect(&mut framed, Duration::from_millis(100), read_done)
+        .await;
+    assert_eq!(outcome, WriteOutcome::Shutdown);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = futures_util::SinkExt::<Packet>::flush(&mut framed).await;
+    assert_eq!(
+        disconnects_in(&written.lock().expect("written")),
+        [DisconnectReasonCode::NormalDisconnection]
+    );
+}
+
+/// `shutdown()` while the flush in front of a protocol DISCONNECT, coalesced behind inbound
+/// PUBACKs, waits for a full socket: the drain sends that DISCONNECT with its reason, so the
+/// broker still publishes the Will, and no Normal Disconnection instead.
+#[tokio::test]
+async fn shutdown_during_the_flush_before_a_protocol_disconnect_keeps_its_reason() {
+    use crate::codec::{DecodedFrame, Packet};
+
+    let (framed, peer_end) = duplex_framed_write();
+    let harness = spawn_write_task(framed, WriteSessionOverrides::default());
+    let delivery = PublishDelivery {
+        dup: false,
+        retain: false,
+        qos: QoS::AtMostOnce,
+        packet_id: None,
+    };
+    // A publish that fills the pipe exactly: the broker is slow to read.
+    let filling = (DUPLEX_BUFFER - 16..DUPLEX_BUFFER)
+        .map(|payload| PublishMessage {
+            topic: ByteString::from_static("t"),
+            payload: Bytes::from(vec![b'x'; payload]),
+            properties: Default::default(),
+        })
+        .find(|message| {
+            let mut buf = BytesMut::new();
+            encode_publish(message, delivery, 0, &mut buf).expect("encode");
+            buf.len() == DUPLEX_BUFFER
+        })
+        .expect("a publish of exactly the pipe size");
+    let (reply, _ticket) = publish_reply(true);
+    harness
+        .command_tx
+        .send(ClientCommand::Publish {
+            message: filling,
+            qos: QoS::AtMostOnce,
+            retain: false,
+            reply,
+        })
+        .await
+        .expect("publish");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.queue_inbound_acks(&[7]);
+    harness
+        .control_tx
+        .try_send(ControlMessage::ProtocolDisconnect(DisconnectReasonCode::ProtocolError))
+        .expect("protocol disconnect");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.shutdown_notify.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut peer = FramedRead::new(peer_end, V5Codec::with_max_packet_size(0));
+    let mut frames = Vec::new();
+    while let Ok(Some(Ok((frame, _)))) = timeout(Duration::from_secs(3), peer.next()).await {
+        frames.push(match frame {
+            DecodedFrame::Publish(_) => "PUBLISH".to_owned(),
+            DecodedFrame::Control(Packet::PublishAck(ack)) => format!("PUBACK({})", ack.packet_id),
+            DecodedFrame::Control(Packet::Disconnect(d)) => format!("DISCONNECT({:?})", d.reason_code),
+            DecodedFrame::Control(other) => format!("{:?}", other.packet_type()),
+        });
+    }
+    assert_eq!(frames, ["PUBLISH", "PUBACK(7)", "DISCONNECT(ProtocolError)"]);
+    let outcome = timeout(Duration::from_secs(3), harness.join)
+        .await
+        .expect("write task ends")
+        .expect("join");
+    assert_eq!(outcome, WriteOutcome::Shutdown);
+}
+
+/// The budget runs out while a protocol DISCONNECT the write task owes waits behind buffered
+/// bytes: the last attempt sends it with its reason, not a Normal Disconnection.
+#[tokio::test]
+async fn a_budget_that_runs_out_before_an_owed_disconnect_keeps_its_reason() {
+    let (_control_tx, control_rx) = mpsc::channel(8);
+    let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
+    let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = OpensLater {
+        open_at: Box::pin(tokio::time::sleep(Duration::from_millis(120))),
+        written: Arc::clone(&written),
+    };
+    let mut framed = FramedWrite::new(writer, V5Codec::with_max_packet_size(0));
+    framed.write_buffer_mut().extend_from_slice(&[0xC0, 0x00]); // a PINGREQ not yet written
+    parts
+        .pending_acks
+        .owe_disconnect(DisconnectReasonCode::TopicAliasInvalid);
+    let (read_done_tx, read_done) = oneshot::channel();
+    drop(read_done_tx);
+
+    let outcome = parts
+        .disconnect(&mut framed, Duration::from_millis(100), read_done)
+        .await;
+    assert_eq!(outcome, WriteOutcome::Shutdown);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = futures_util::SinkExt::<Packet>::flush(&mut framed).await;
+    assert_eq!(
+        disconnects_in(&written.lock().expect("written")),
+        [DisconnectReasonCode::TopicAliasInvalid]
+    );
+}
+
 /// A flush that stops because the task used up its cooperative budget found no full socket: it
 /// is no sign of a live broker, and counting it kept the watchdogs from ever firing under load.
 #[tokio::test]
