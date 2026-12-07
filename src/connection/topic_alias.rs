@@ -150,6 +150,9 @@ impl OutboundTopicAliases {
             OutboundTopicAlias::Reuse(alias) | OutboundTopicAlias::Assign(alias) => usize::from(alias.get()) - 1,
         };
         if let OutboundTopicAlias::Assign(alias) = alias {
+            // A copy, as on the inbound side: a bridge republishes inbound topics, and a slice
+            // would keep the whole frame it arrived in alive for as long as the binding.
+            let topic = &ByteString::from(&**topic);
             if index == self.slots.len() {
                 self.slots.push(AliasSlot {
                     topic: topic.clone(),
@@ -367,5 +370,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An outbound binding owns its topic: a topic sliced out of an inbound frame (a bridge
+    /// republishing it) must not keep that frame, payload included, in memory.
+    #[test]
+    fn outbound_binding_copies_a_topic_sliced_from_a_frame() {
+        let frame = Bytes::from(
+            b"a/b"
+                .iter()
+                .copied()
+                .chain(std::iter::repeat_n(0, 4096))
+                .collect::<Vec<u8>>(),
+        );
+        let topic = ByteString::try_from(frame.slice(0..3)).expect("utf-8");
+        let mut aliases = OutboundTopicAliases::new(1);
+        let assign = aliases.choose(&topic).expect("enabled");
+        aliases.commit(&topic, assign);
+        let in_frame = |text: &ByteString| frame.as_ref().as_ptr_range().contains(&text.as_ptr());
+        assert!(!in_frame(&aliases.slots[0].topic), "slot shares the frame");
+        assert!(
+            aliases.by_topic.keys().all(|key| !in_frame(key)),
+            "index shares the frame"
+        );
+        assert_eq!(aliases.choose(&topic), Some(OutboundTopicAlias::Reuse(NonZeroU16::MIN)));
     }
 }

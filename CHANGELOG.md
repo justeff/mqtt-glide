@@ -55,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An inbound PUBLISH (or a Will) whose Response Topic is empty or has a wildcard is a malformed packet (DISCONNECT 0x81) instead of reaching the application ([MQTT-3.3.2-14])
 - A successful CONNACK with Authentication Data to a client that sent no Authentication Method is a protocol error (DISCONNECT 0x82), like one naming a method ([MQTT-4.12.0-6])
 - `connect` refuses a Will whose User Properties make it longer than a CONNECT can carry (`InvalidRequest`) instead of failing every attempt with a protocol error; a CONNECT that cannot be encoded stops the driver instead of being retried
+- An outbound Topic Alias holds its own copy of the topic: a bridge that republishes inbound messages no longer keeps each inbound PUBLISH (payload included) in memory for as long as its topic stays bound
 
 ## [0.5.3] - 2026-11-30
 
