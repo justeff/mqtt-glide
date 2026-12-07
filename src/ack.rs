@@ -20,6 +20,8 @@ pub struct PublishRejection {
     pub reason_string: Option<ByteString>,
     /// User Properties of the PUBACK.
     pub user_properties: UserProperties,
+    /// The refused PUBLISH was a resend (DUP), so the publish fails with [`Delivery::Unknown`].
+    pub(crate) resent: bool,
 }
 
 impl fmt::Display for PublishRejection {
@@ -114,10 +116,12 @@ pub enum Delivery {
     /// write): the broker may or may not have it. A QoS 1 publish of a resumed session is
     /// still resent by the client; publishing it again yourself may duplicate it. Also every
     /// QoS 0 timeout: QoS 0 keeps no write state, so the client cannot tell whether it was
-    /// written (one that was not is not written afterwards).
+    /// written (one that was not is not written afterwards). And a resend (DUP) the broker
+    /// refused: it may have taken the first transmission.
     Unknown,
     /// The broker refused it ([`AppError::PublishRejected`](crate::AppError::PublishRejected)):
-    /// it is not delivered.
+    /// it is not delivered. A refused resend (DUP) after a reconnect is
+    /// [`Unknown`](Self::Unknown) instead: the first transmission may have been delivered.
     Rejected,
 }
 
@@ -272,6 +276,7 @@ mod tests {
             reason: PublishAckReason::QuotaExceeded,
             reason_string: Some("too many messages".into()),
             user_properties: Vec::new(),
+            resent: false,
         };
         assert_eq!(rejection.to_string(), "QuotaExceeded (too many messages)");
     }
@@ -282,6 +287,7 @@ mod tests {
             reason: PublishAckReason::QuotaExceeded,
             reason_string: Some("a\nb\u{1b}[2J".into()),
             user_properties: Vec::new(),
+            resent: false,
         };
         assert_eq!(rejection.to_string(), "QuotaExceeded (a\\nb\\u{1b}[2J)");
     }

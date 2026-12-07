@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use mqtt_glide::testing::{FaultProxy, TestBroker};
+use mqtt_glide::testing::{FaultProxy, PubAck, TestBroker};
 use mqtt_glide::{
-    AppError, ClientBuilder, ConnectError, InboundMessage, MqttClient, Publish, QoS, StandardReconnectPolicy,
+    AppError, ClientBuilder, ConnectError, Delivery, InboundMessage, MqttClient, Publish, QoS, StandardReconnectPolicy,
     Subscription,
 };
 use mqtt_glide::{ConnectAckReason, PublishAckReason, SubscribeAckReason, TransportError};
@@ -532,6 +532,35 @@ async fn a_resumed_session_receives_what_arrived_while_away() {
     assert_eq!(broker.subscriptions("worker"), ["jobs/#"], "restored with the session");
 }
 
+/// A resend the broker refuses says nothing about the first transmission, which it may have
+/// delivered: the publish fails as `Delivery::Unknown`, not `Rejected`.
+#[tokio::test]
+async fn a_refused_resend_may_have_been_delivered() {
+    let broker = TestBroker::start().await.expect("broker");
+    let (dispatcher, _rx) = persistent_client(&broker.url(), "dispatcher").await;
+
+    broker.withhold_pubacks(true);
+    let completion = dispatcher
+        .publish("vehicle/1/cmd", "unlock")
+        .qos(QoS::AtLeastOnce)
+        .ack_timeout(None)
+        .start()
+        .await
+        .expect("queued");
+    assert_eq!(broker.wait_for_publishes(1, WAIT).await.len(), 1);
+
+    broker.withhold_pubacks(false);
+    broker.ack_publishes(|_| PubAck::new(PublishAckReason::QuotaExceeded));
+    broker.drop_client("dispatcher");
+    let error = tokio::time::timeout(WAIT, completion.wait_for(None))
+        .await
+        .expect("answered after the resend")
+        .expect_err("refused");
+    assert_eq!(error.delivery, Delivery::Unknown);
+    assert!(error.may_have_been_delivered());
+    assert!(matches!(error.error, AppError::PublishRejected(_)), "{error:?}");
+}
+
 /// A PUBACK lost on the way: the client resends the publish with DUP into its resumed
 /// session, and the broker sees it twice.
 #[tokio::test]
@@ -713,6 +742,30 @@ async fn requester_refuses_shared_topics_and_requests_after_close() {
     .expect("fails at once")
     .expect_err("closed");
     assert!(matches!(failed, AppError::InvalidRequest(_)), "{failed:?}");
+}
+
+/// A request waiting for its response ends with `ShuttingDown` once `shutdown()` stopped the
+/// driver, not after its timeout: nothing would route the response any more.
+#[tokio::test]
+async fn a_waiting_request_ends_when_the_driver_shuts_down() {
+    let broker = TestBroker::start().await.expect("broker");
+    let (asking, _rx) = client(&broker.url(), "asking").await;
+    let requester = asking.requester("replies/nobody").await.expect("requester");
+    let request = tokio::spawn(async move {
+        requester
+            .request("service/silent", "ping")
+            .timeout(Duration::from_secs(30))
+            .await
+    });
+    let sent = broker.wait_for_publishes(1, Duration::from_secs(5)).await;
+    assert_eq!(sent.len(), 1, "request sent");
+    asking.shutdown().await.expect("shutdown");
+    let failed = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("ends with the driver, not after 30 s")
+        .expect("task")
+        .expect_err("no response");
+    assert_eq!(failed, AppError::ShuttingDown);
 }
 
 /// A broker that refuses the response topic's SUBSCRIBE or UNSUBSCRIBE says so with its reason

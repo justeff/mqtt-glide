@@ -56,6 +56,7 @@ pub(super) fn publish_ack_to_result(ack: PublishAck, resent: bool) -> Result<cra
             reason,
             reason_string: ack.reason_string,
             user_properties: ack.properties,
+            resent,
         }))),
     }
 }

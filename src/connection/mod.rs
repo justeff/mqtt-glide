@@ -425,6 +425,8 @@ impl<H: InboundSink> Connection<H> {
     pub async fn run(mut self) -> Result<(), ConnectionOutcome> {
         // Stops with the driver, however it ends (returned or dropped).
         let _sweeper = AbortOnDrop(tokio::spawn(self.ack_deadlines.sweep()));
+        // Nothing routes responses once the driver is gone: the waiting requests end now.
+        let _requests = FailRequestsOnDrop(Arc::clone(&self.channels.response_router));
         // Dropping this future ends the session (see `CancelOnDrop`), but then nothing would
         // say so: `is_connected()` and the phase watch would show a session that is gone.
         let _ended_on_drop = DisconnectedOnDrop {
@@ -1282,6 +1284,15 @@ pub(crate) fn broker_detail(reason_string: Option<&str>, server_reference: Optio
 
 /// The longest part of a broker's Reason String or Server Reference that goes into an error.
 const BROKER_TEXT_MAX: usize = 512;
+
+/// Ends the requests still waiting for a response when the driver stops (see [`Connection::run`]).
+struct FailRequestsOnDrop(Arc<crate::request::ResponseRouter>);
+
+impl Drop for FailRequestsOnDrop {
+    fn drop(&mut self) {
+        self.0.fail_all();
+    }
+}
 
 /// Reports a session the dropped driver ended (see [`Connection::run`]) as `Disconnected`.
 struct DisconnectedOnDrop {

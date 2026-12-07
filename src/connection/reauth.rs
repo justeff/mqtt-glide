@@ -35,7 +35,8 @@ const REQUEST_CAPACITY: usize = 4;
 /// (a stalled consumer), or a few given-up calls refused every later one as backpressure.
 #[derive(Debug, Default)]
 pub(crate) struct ReauthRequests {
-    waiting: std::sync::Mutex<VecDeque<ReauthReply>>,
+    /// Each with the generation of the connection it was made on.
+    waiting: std::sync::Mutex<VecDeque<(u64, ReauthReply)>>,
     /// `waiting.len()`: the idle read task looks at it on every pass, without the lock.
     len: std::sync::atomic::AtomicUsize,
     added: futures_util::task::AtomicWaker,
@@ -47,22 +48,23 @@ pub(crate) struct ReauthRequests {
 impl std::panic::RefUnwindSafe for ReauthRequests {}
 
 impl ReauthRequests {
-    /// Queues `reply`, or hands it back when [`REQUEST_CAPACITY`] callers still wait.
-    pub(crate) fn push(&self, reply: ReauthReply) -> Result<(), ReauthReply> {
+    /// Queues `reply` for the connection of `generation`, or hands it back when
+    /// [`REQUEST_CAPACITY`] callers still wait.
+    pub(crate) fn push(&self, generation: u64, reply: ReauthReply) -> Result<(), ReauthReply> {
         let mut waiting = self.lock();
-        waiting.retain(|reply| !reply.is_closed());
+        waiting.retain(|(_, reply)| !reply.is_closed());
         if waiting.len() >= REQUEST_CAPACITY {
             self.len.store(waiting.len(), std::sync::atomic::Ordering::Release);
             return Err(reply);
         }
-        waiting.push_back(reply);
+        waiting.push_back((generation, reply));
         self.len.store(waiting.len(), std::sync::atomic::Ordering::Release);
         drop(waiting);
         self.added.wake();
         Ok(())
     }
 
-    fn pop(&self) -> Option<ReauthReply> {
+    fn pop(&self) -> Option<(u64, ReauthReply)> {
         if self.len.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return None;
         }
@@ -72,20 +74,35 @@ impl ReauthRequests {
         reply
     }
 
-    /// The next request. Cancel-safe: a request is taken only when this returns it.
-    async fn next(&self) -> ReauthReply {
+    /// The next request made on the connection of `generation`; one made on an earlier
+    /// connection (queued after that one's read task stopped taking requests) fails as
+    /// `ConnectionLost` instead of running here.
+    fn pop_for(&self, generation: u64) -> Option<ReauthReply> {
+        while let Some((made_on, reply)) = self.pop() {
+            if made_on == generation {
+                return Some(reply);
+            }
+            let _ = reply.send(Err(AppError::ConnectionLost));
+        }
+        None
+    }
+
+    /// The next request for the connection of `generation`. Cancel-safe: a request is taken
+    /// only when this returns it.
+    async fn next(&self, generation: u64) -> ReauthReply {
         std::future::poll_fn(|cx| {
-            if let Some(reply) = self.pop() {
+            if let Some(reply) = self.pop_for(generation) {
                 return std::task::Poll::Ready(reply);
             }
             // Registered before looking again: a push in between wakes this task.
             self.added.register(cx.waker());
-            self.pop().map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+            self.pop_for(generation)
+                .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
         })
         .await
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<ReauthReply>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(u64, ReauthReply)>> {
         self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
@@ -182,6 +199,8 @@ pub(crate) struct Failure {
 pub(crate) struct Reauth {
     authenticator: SharedAuthenticator,
     requests: Arc<ReauthRequests>,
+    /// The connection this read task serves; requests made on another one do not run here.
+    generation: u64,
     _taken: OwnedMutexGuard<()>,
     ack_timeout: Duration,
     state: State,
@@ -202,7 +221,7 @@ pub(crate) struct Reauth {
 impl Reauth {
     /// Takes the request queue for this connection. `None` if another read task still holds
     /// it, which the supervisor rules out (it joins a session's tasks before the next starts).
-    pub(crate) fn new(link: &ReauthLink) -> Option<Self> {
+    pub(crate) fn new(link: &ReauthLink, generation: u64) -> Option<Self> {
         let Ok(taken) = Arc::clone(&link.taken).try_lock_owned() else {
             tracing::warn!("re-authentication requests still held by the previous connection");
             return None;
@@ -210,6 +229,7 @@ impl Reauth {
         Some(Self {
             authenticator: link.authenticator.clone(),
             requests: Arc::clone(&link.requests),
+            generation,
             _taken: taken,
             ack_timeout: link.ack_timeout,
             state: State::Idle,
@@ -258,12 +278,13 @@ impl Reauth {
         let Self {
             state,
             requests,
+            generation,
             timer,
             held_up,
             ..
         } = self;
         match state {
-            State::Idle => Event::Request(requests.next().await),
+            State::Idle => Event::Request(requests.next(*generation).await),
             // Every step is bounded like the broker's answer: a hung token endpoint must not
             // hold the caller (or, mid-exchange, the broker) forever.
             State::Starting { step, .. } => match bounded(step, timer, held_up).await {
@@ -446,7 +467,7 @@ impl Reauth {
             let _ = reply.send(Err(error));
         }
         // Queued requests asked about this connection; the next one authenticates afresh.
-        while let Some(reply) = self.requests.pop() {
+        while let Some((_, reply)) = self.requests.pop() {
             let _ = reply.send(Err(AppError::ConnectionLost));
         }
     }
@@ -561,6 +582,9 @@ mod tests {
     use crate::auth::{AuthExchange, Authenticator};
     use crate::codec::Disconnect;
 
+    /// The connection the test's read task serves.
+    const GENERATION: u64 = 7;
+
     /// Sends "first", answers a challenge `c` with `answer:c`, and trusts the broker only when
     /// its final data is `server-ok`.
     #[derive(Default)]
@@ -638,8 +662,11 @@ mod tests {
     fn rig_with_max_packet_size(authenticator: Scripted, ack_timeout: Duration, max: Option<u32>) -> Rig {
         let (requests, link) = reauth_channel(SharedAuthenticator::new(authenticator), ack_timeout);
         let link = link.for_connection(max);
-        let reauth = Reauth::new(&link).expect("request queue free");
-        assert!(Reauth::new(&link).is_none(), "one read task at a time holds the queue");
+        let reauth = Reauth::new(&link, GENERATION).expect("request queue free");
+        assert!(
+            Reauth::new(&link, GENERATION).is_none(),
+            "one read task at a time holds the queue"
+        );
         let (control_tx, control_rx) = mpsc::channel(8);
         Rig {
             requests,
@@ -652,7 +679,7 @@ mod tests {
     impl Rig {
         fn request(&self) -> oneshot::Receiver<Result<(), AppError>> {
             let (reply, answer) = oneshot::channel();
-            self.requests.push(reply).expect("queued");
+            self.requests.push(GENERATION, reply).expect("queued");
             answer
         }
 
@@ -687,6 +714,20 @@ mod tests {
         }
     }
 
+    /// A request made on an earlier connection, queued after that connection's read task
+    /// stopped taking requests, fails as `ConnectionLost` instead of running on this one; the
+    /// next request of this connection runs.
+    #[tokio::test]
+    async fn a_request_made_on_an_earlier_connection_does_not_run_here() {
+        let mut rig = rig(Scripted::default(), Duration::from_secs(5));
+        let (stale, stale_answer) = oneshot::channel();
+        rig.requests.push(GENERATION - 1, stale).expect("queued");
+        let answer = rig.started().await;
+        assert_eq!(stale_answer.await.expect("answered"), Err(AppError::ConnectionLost));
+        assert!(matches!(rig.sent().reason_code, AuthReasonCode::ReAuth));
+        drop(answer);
+    }
+
     /// A few callers still waiting refuse the next one, but callers that gave up (their future
     /// dropped while the read task was held up) do not hold their place.
     #[test]
@@ -695,16 +736,21 @@ mod tests {
         let mut waiting: Vec<_> = (0..REQUEST_CAPACITY)
             .map(|_| {
                 let (reply, answer) = oneshot::channel();
-                requests.push(reply).expect("room");
+                requests.push(GENERATION, reply).expect("room");
                 answer
             })
             .collect();
         let (reply, _answer) = oneshot::channel();
-        assert!(requests.push(reply).is_err(), "full while every caller waits");
+        assert!(
+            requests.push(GENERATION, reply).is_err(),
+            "full while every caller waits"
+        );
 
         waiting.truncate(1);
         let (reply, _answer) = oneshot::channel();
-        requests.push(reply).expect("room after three callers gave up");
+        requests
+            .push(GENERATION, reply)
+            .expect("room after three callers gave up");
         assert_eq!(requests.lock().len(), 2);
     }
 

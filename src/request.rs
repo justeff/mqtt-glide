@@ -73,6 +73,12 @@ impl ResponseRouter {
         self.lock().pending.remove(correlation);
     }
 
+    /// Ends every request still waiting for its response: the driver stopped, so none will come.
+    pub(crate) fn fail_all(&self) {
+        let pending = std::mem::take(&mut self.lock().pending);
+        drop(pending);
+    }
+
     /// Takes `message` if it is a response on a requester topic (handing it to its request,
     /// or dropping a late one); otherwise gives it back for normal delivery.
     #[inline]
@@ -307,6 +313,14 @@ impl RequestBuilder<'_> {
     }
 
     /// Publishes the request and waits for its response (same as `.await`, without boxing).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`MqttClient::send`]; [`AppError::ResponseTimeout`] when no response came in
+    /// time; [`AppError::ShuttingDown`] or [`AppError::ConnectionLost`] as soon as the driver
+    /// stops for good (after [`MqttClient::shutdown`], or when its reconnect policy gives up),
+    /// not after the timeout. A response may still arrive after a reconnect, so a lost
+    /// connection alone does not end the wait.
     pub async fn send(self) -> Result<InboundMessage, AppError> {
         let requester = self.requester;
         // After `close()` nobody routes the response topic: the request would only time out.
@@ -329,6 +343,8 @@ impl RequestBuilder<'_> {
         requester.client.send(publish).await?;
         match tokio::time::timeout(self.timeout, reply_rx).await {
             Ok(Ok(response)) => Ok(response),
+            // The driver stopped and dropped every waiting request.
+            Ok(Err(_closed)) if requester.client.is_shutting_down() => Err(AppError::ShuttingDown),
             Ok(Err(_closed)) => Err(AppError::ConnectionLost),
             Err(_elapsed) => Err(AppError::ResponseTimeout(self.timeout)),
         }

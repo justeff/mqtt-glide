@@ -127,7 +127,10 @@ where
         counter: session.inbound_publish_ack_counter.clone(),
         window: usize::from(session.receive_maximum.get()),
     };
-    let mut reauth = session.reauth.as_ref().and_then(Reauth::new);
+    let mut reauth = session
+        .reauth
+        .as_ref()
+        .and_then(|link| Reauth::new(link, session.generation.0));
     let outcome = read_frames(
         session,
         #[cfg(test)]

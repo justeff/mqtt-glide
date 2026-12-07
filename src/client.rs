@@ -486,8 +486,13 @@ fn completed(
     use crate::ack::{Delivery, PublishError};
 
     result.map_err(|error| {
-        let delivery = if matches!(error, AppError::PublishRejected(_)) {
-            Delivery::Rejected
+        let delivery = if let AppError::PublishRejected(rejection) = &error {
+            // A refused resend says nothing about the first transmission.
+            if rejection.resent {
+                Delivery::Unknown
+            } else {
+                Delivery::Rejected
+            }
         } else if ticket.written() {
             Delivery::Unknown
         } else {
@@ -718,7 +723,7 @@ impl MqttClient {
         };
         let (reply, answer) = oneshot::channel();
         requests
-            .push(reply)
+            .push(generation, reply)
             .map_err(|_| AppError::Backpressure("re-authentications are waiting already".into()))?;
         let ended = phase.wait_for(
             |phase| !matches!(phase, SessionPhase::Connected { generation: current, .. } if *current == generation),
@@ -1202,6 +1207,11 @@ impl MqttClient {
         self.handles.shutting_down.store(true, Ordering::Release);
         self.handles.shut_down();
         Ok(())
+    }
+
+    /// Whether [`Self::shutdown`] was called.
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.handles.shutting_down.load(Ordering::Acquire)
     }
 
     /// Test hook: fills the command channel with no-op commands.
