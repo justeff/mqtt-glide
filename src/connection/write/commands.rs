@@ -330,16 +330,22 @@ where
     encode_qos1_publish(framed, inflight, publish_waiters, publish)
 }
 
-/// Feeds parked QoS-1 publishes (FIFO) while the publish window has room. Caller flushes.
-pub(super) fn send_parked_publishes<W>(
+/// Feeds parked QoS-1 publishes (FIFO) while the publish window has room, flushing mid-way at
+/// [`WRITE_BUFFER_HARD_FLUSH_BYTES`] as a burst of commands does: a large window freed at once
+/// would otherwise buffer all of it. Caller flushes the rest.
+pub(super) async fn send_parked_publishes<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     inflight: &mut InflightPots,
     publish_waiters: &mut PublishWaiters,
+    flush_abort: FlushAbort<'_>,
 ) -> Result<(), WriteOutcome>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     while inflight.has_publish_capacity() {
+        if framed.write_buffer().len() >= WRITE_BUFFER_HARD_FLUSH_BYTES {
+            flush_writes(framed, flush_abort).await?;
+        }
         if let Some(entry) = publish_waiters.resend_parked.pop_front() {
             resend_unacked(framed, inflight, publish_waiters, entry)?;
             continue;

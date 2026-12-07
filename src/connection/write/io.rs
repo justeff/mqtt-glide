@@ -139,7 +139,7 @@ where
         }
         // A PUBACK handled just before shutdown may have freed slots; the publishes parked
         // behind it are older than anything queued and no later PUBACK would send them.
-        super::commands::send_parked_publishes(framed, inflight, publish_waiters)?;
+        super::commands::send_parked_publishes(framed, inflight, publish_waiters, flush_abort).await?;
         drain_queued_commands(framed, command_rx, inflight, publish_waiters, publish_limits).await?;
         flush_writes(framed, flush_abort).await?;
 
@@ -150,7 +150,7 @@ where
                 msg = control_rx.recv() => match msg {
                     Some(ControlMessage::PublishAck { ack, generation: ack_generation }) => {
                         complete_publish_ack(publish_waiters, inflight, generation, ack_generation, ack);
-                        super::commands::send_parked_publishes(framed, inflight, publish_waiters)?;
+                        super::commands::send_parked_publishes(framed, inflight, publish_waiters, flush_abort).await?;
                         flush_writes(framed, flush_abort).await?;
                     }
                     Some(ControlMessage::AcksPending) => {

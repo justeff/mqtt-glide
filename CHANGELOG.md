@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A refused subscription is not asked for again while an UNSUBSCRIBE or SUBSCRIBE of the application for the same filter waits for its answer: sent behind it, the retry undid the application's request on the broker. Retries go out at most ten at a time
 - A retry whose SUBACK waits unread behind messages the application is slow to take no longer ends the connection after `ack_timeout`: as for the ack watchdog, time in which the client held the answer up does not count
 - A connection lost while it restored subscriptions no longer loses the filters the broker had not answered yet: the next connection asks for them also when it resumes the session the restore created (Session Present = 1), and `Connected` waits for their answer
+- Publishes parked behind the broker's Receive Maximum go out in writes of at most about 1 MiB when a large window frees at once, as a burst of new publishes does, instead of all in one buffer
 - An outbound Topic Alias holds its own copy of the topic: a bridge that republishes inbound messages no longer keeps each inbound PUBLISH (payload included) in memory for as long as its topic stays bound
 - Over WebSocket a large packet goes out in frames of at most 64 KiB, as the burst limit already promised, instead of one frame as large as the packet that a server's frame limit could refuse
 

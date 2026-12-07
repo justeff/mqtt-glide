@@ -845,7 +845,8 @@ where
         // A PUBACK handled in the previous iteration may have freed window slots.
         if publish_waiters.waiting_for_window() > 0 && inflight.has_publish_capacity() {
             let mut framed = lock_writer(&shared).await;
-            let sent = match send_parked_publishes(&mut framed, &mut inflight, &mut publish_waiters) {
+            let sent = match send_parked_publishes(&mut framed, &mut inflight, &mut publish_waiters, flush_abort).await
+            {
                 Ok(()) => flush_writes(&mut framed, flush_abort).await,
                 Err(outcome) => Err(outcome),
             };

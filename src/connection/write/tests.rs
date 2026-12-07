@@ -1571,6 +1571,130 @@ async fn queued_pubacks_send_the_parked_publishes_in_one_write() {
     let _ = timeout(Duration::from_secs(2), peer).await;
 }
 
+/// Records the largest slice one `poll_write` was handed: what the write buffer held.
+struct LargestWrite<W> {
+    inner: W,
+    largest: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for LargestWrite<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.largest.fetch_max(buf.len(), Ordering::Relaxed);
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// A large window freed at once does not put all of its parked publishes into one buffer:
+/// they are flushed at the hard limit, as a burst of commands is.
+#[tokio::test]
+async fn a_freed_window_of_large_publishes_is_flushed_at_the_hard_limit() {
+    use crate::codec::{DecodedFrame, PublishAck};
+
+    const WINDOW: u16 = 8;
+    const PAYLOAD: usize = 256 * 1024;
+    let (task_end, peer_end) = tokio::io::duplex(8 * 1024 * 1024);
+    let largest = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let framed = FramedWrite::new(
+        LargestWrite {
+            inner: task_end,
+            largest: Arc::clone(&largest),
+        },
+        V5Codec::with_max_packet_size(0),
+    );
+    let (wired_tx, mut wired_rx) = mpsc::unbounded_channel::<NonZeroU16>();
+    let peer = tokio::spawn(async move {
+        let mut framed = FramedRead::new(peer_end, V5Codec::with_max_packet_size(0));
+        while let Some(Ok((frame, _))) = framed.next().await {
+            if let DecodedFrame::Publish(p) = frame {
+                let _ = wired_tx.send(p.meta.packet_id.expect("QoS1 packet id"));
+            }
+        }
+    });
+    let harness = spawn_write_task(
+        framed,
+        WriteSessionOverrides {
+            inflight_capacity: NonZeroU16::new(WINDOW).expect("nz"),
+            ..Default::default()
+        },
+    );
+    let mut replies = Vec::new();
+    for _ in 0..2 * WINDOW {
+        let (tx, ticket) = publish_reply(true);
+        replies.push(ticket.rx);
+        let command = ClientCommand::Publish {
+            message: PublishMessage {
+                topic: ByteString::from_static("t/large"),
+                payload: Bytes::from(vec![b'x'; PAYLOAD]),
+                properties: Default::default(),
+            },
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            reply: tx,
+        };
+        harness.command_tx.send(command).await.expect("publish command");
+    }
+    let mut in_flight = Vec::new();
+    for _ in 0..WINDOW {
+        in_flight.push(
+            timeout(Duration::from_secs(2), wired_rx.recv())
+                .await
+                .expect("wire timeout")
+                .expect("wired packet id"),
+        );
+    }
+    // The rest is taken from the channel and parked behind the window.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for packet_id in in_flight {
+        harness
+            .control_tx
+            .try_send(ControlMessage::PublishAck {
+                ack: PublishAck {
+                    packet_id,
+                    reason_code: PublishAckReason::Success,
+                    properties: Vec::new(),
+                    reason_string: None,
+                },
+                generation: Generation(1),
+            })
+            .expect("puback");
+    }
+    for _ in 0..WINDOW {
+        timeout(Duration::from_secs(2), wired_rx.recv())
+            .await
+            .expect("parked publish must reach the wire")
+            .expect("wired packet id");
+    }
+    let largest = largest.load(Ordering::Relaxed);
+    assert!(
+        largest <= WRITE_BUFFER_HARD_FLUSH_BYTES + PAYLOAD + 64,
+        "one write of {largest} bytes"
+    );
+
+    drop(harness.command_tx);
+    drop(harness.control_tx);
+    harness.cancel.cancel();
+    let _ = timeout(Duration::from_secs(2), harness.join).await;
+    let _ = timeout(Duration::from_secs(2), peer).await;
+}
+
 /// Runs [`graceful_disconnect`] with a free window and one publish still parked, the read
 /// task already gone.
 async fn graceful_disconnect_with_one_parked_publish<W>(framed: &mut FramedWrite<W, V5Codec>) -> WriteOutcome
