@@ -283,19 +283,24 @@ pub enum ShutdownError {
 /// Shares the same category taxonomy as [`ConnectError`] (auth / transport / protocol /
 /// application / shutdown). Prefer this type for session-lifetime and reconnect decisions;
 /// use [`ConnectError`] for the synchronous [`crate::connect`] precondition path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ConnectionOutcome {
     /// Authentication failure — reconnect per policy; invalidate credentials only for
     /// [`AuthError::NotAuthorized`].
+    #[error(transparent)]
     Auth(AuthError),
     /// Transport failure — reconnect per policy.
+    #[error(transparent)]
     Transport(TransportError),
     /// Protocol error — disconnect and reconnect per policy.
+    #[error(transparent)]
     Protocol(ProtocolError),
     /// Application-level failure — connection ends.
+    #[error(transparent)]
     Application(AppError),
     /// Graceful shutdown — stop reconnecting.
+    #[error(transparent)]
     Shutdown(ShutdownError),
 }
 
@@ -313,18 +318,6 @@ impl ConnectionOutcome {
     }
 }
 
-impl fmt::Display for ConnectionOutcome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Auth(error) => fmt::Display::fmt(error, formatter),
-            Self::Transport(error) => fmt::Display::fmt(error, formatter),
-            Self::Protocol(error) => fmt::Display::fmt(error, formatter),
-            Self::Application(error) => fmt::Display::fmt(error, formatter),
-            Self::Shutdown(error) => fmt::Display::fmt(error, formatter),
-        }
-    }
-}
-
 /// Error returned by [`crate::connect`] when the initial session cannot be established.
 ///
 /// Connect-time subset of the same category taxonomy as [`ConnectionOutcome`].
@@ -335,7 +328,7 @@ impl fmt::Display for ConnectionOutcome {
 /// [`crate::connect`] currently returns this only for synchronous preconditions
 /// (for example a closed handoff); TCP + CONNECT/CONNACK failures surface later via
 /// [`Connection::run`](crate::Connection::run) as [`ConnectionOutcome`].
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ConnectError {
     /// Authentication failed before or during CONNECT/CONNACK.
@@ -382,6 +375,19 @@ impl From<ConnectError> for ConnectionOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What callers of `run()` and `connect()` combine errors with: `?` into
+    /// `Box<dyn Error>`, clone and compare.
+    #[test]
+    fn outcomes_are_errors_and_connect_errors_compare() {
+        fn boxed(outcome: ConnectionOutcome) -> Box<dyn std::error::Error + Send + Sync> {
+            Box::new(outcome)
+        }
+        let outcome = ConnectionOutcome::Shutdown(ShutdownError::Cancelled);
+        assert_eq!(boxed(outcome.clone()).to_string(), outcome.to_string());
+        let error = ConnectError::from(outcome);
+        assert_eq!(error.clone(), error);
+    }
 
     #[test]
     fn connection_outcome_categories() {

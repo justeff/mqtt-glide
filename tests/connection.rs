@@ -326,7 +326,7 @@ async fn first_connect_resumes_an_existing_broker_session() {
         encode_publish(
             &PublishMessage::new("queued/while/offline", "hello"),
             delivery,
-            DEFAULT_MAX_PACKET_SIZE,
+            DEFAULT_MAX_PACKET_SIZE.get(),
             session.write.write_buffer_mut(),
         )
         .expect("encode");

@@ -123,7 +123,7 @@ impl PersistentPublisher {
                 qos,
                 packet_id,
             };
-            encode_publish(&message, delivery, DEFAULT_MAX_PACKET_SIZE, &mut buf).expect("encode publish");
+            encode_publish(&message, delivery, DEFAULT_MAX_PACKET_SIZE.get(), &mut buf).expect("encode publish");
         }
         self.framed_write
             .get_mut()
@@ -185,7 +185,7 @@ impl PersistentPublisher {
             packet_id,
         };
         let mut buf = BytesMut::new();
-        encode_publish(&message, delivery, DEFAULT_MAX_PACKET_SIZE, &mut buf).expect("encode publish");
+        encode_publish(&message, delivery, DEFAULT_MAX_PACKET_SIZE.get(), &mut buf).expect("encode publish");
         self.framed_write
             .get_mut()
             .write_all(&buf)

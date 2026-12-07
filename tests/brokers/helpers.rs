@@ -456,7 +456,7 @@ pub async fn publish_qos0_via_raw_session(port: u16, client_id: &str, topic: &st
         packet_id: None,
     };
     let mut buf = BytesMut::new();
-    encode_publish(&message, delivery, DEFAULT_MAX_PACKET_SIZE, &mut buf).expect("encode QoS0 publish");
+    encode_publish(&message, delivery, DEFAULT_MAX_PACKET_SIZE.get(), &mut buf).expect("encode QoS0 publish");
     framed_write
         .get_mut()
         .write_all(&buf)
@@ -517,7 +517,7 @@ pub async fn publish_qos1_via_raw_session(port: u16, client_id: &str, topic: &st
         packet_id: Some(NonZeroU16::new(1).expect("nz")),
     };
     let mut buf = BytesMut::new();
-    encode_publish(&message, delivery, DEFAULT_MAX_PACKET_SIZE, &mut buf).expect("encode QoS1 publish");
+    encode_publish(&message, delivery, DEFAULT_MAX_PACKET_SIZE.get(), &mut buf).expect("encode QoS1 publish");
     framed_write
         .get_mut()
         .write_all(&buf)

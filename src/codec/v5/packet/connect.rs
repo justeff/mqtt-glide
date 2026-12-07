@@ -60,6 +60,7 @@ pub struct Connect {
 
 /// Will Message fields carried in CONNECT (§3.1.2.5, §3.1.3.2–§3.1.3.4).
 #[derive(Debug, PartialEq, Eq, Clone)]
+#[non_exhaustive]
 pub struct WillMessage {
     /// Will QoS (§3.1.2.6).
     pub qos: QoS,

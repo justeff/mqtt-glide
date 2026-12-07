@@ -247,6 +247,7 @@ impl std::fmt::Debug for PublishMessage {
 /// dropped long ago. To keep only what you need, copy it out, for example
 /// `Bytes::copy_from_slice(&message.payload)`.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct InboundMessage {
     /// Topic Name (aliases already resolved).
     pub topic: ByteString,
@@ -269,6 +270,21 @@ pub struct InboundMessage {
 }
 
 impl InboundMessage {
+    /// A message as the broker would deliver it on a QoS 0 subscription, without properties:
+    /// for testing an [`InboundSink`](crate::InboundSink) or a handler. Set the public fields for
+    /// anything else.
+    pub fn new(topic: impl Into<ByteString>, payload: impl Into<Bytes>) -> Self {
+        Self {
+            topic: topic.into(),
+            payload: payload.into(),
+            properties: Properties::default(),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            dup: false,
+            subscription_ids: Vec::new(),
+        }
+    }
+
     /// Topic, payload and properties as a [`PublishMessage`] (flags dropped).
     #[inline]
     pub fn into_message(self) -> PublishMessage {

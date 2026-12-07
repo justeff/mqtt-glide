@@ -77,6 +77,9 @@ pub mod testing;
 mod tls;
 mod util;
 
+// The byte types in this API (`Bytes` payloads, `ByteString` topics), at the versions it uses.
+pub use bytes;
+pub use bytestring;
 pub use client::{
     AnonymousCredentials, ClientBuilder, CredentialsProvider, MqttClient, NoReconnect, Password, Publish,
     PublishBuilder, PublishCompletion, PublishWindow, ReconnectContext, ReconnectPolicy, StaticCredentials,
@@ -90,9 +93,9 @@ pub use ack::{
 };
 pub use auth::{AuthExchange, Authenticator};
 pub use codec::{
-    ConnectAckReason, DEFAULT_MAX_PACKET_SIZE, DisconnectReasonCode, InboundMessage, Properties, PublishAckReason,
-    PublishMessage, PublishProperties, QoS, RetainHandling, SubscribeAckReason, SubscriptionOptions, UnknownCode,
-    UnsubscribeAckReason, UserProperties, UserProperty, WillMessage,
+    ConnectAckReason, DisconnectReasonCode, InboundMessage, Properties, PublishAckReason, PublishMessage,
+    PublishProperties, QoS, RetainHandling, SubscribeAckReason, SubscriptionOptions, UnknownCode, UnsubscribeAckReason,
+    UserProperties, UserProperty, WillMessage,
 };
 pub use connection::{Connection, LifecycleHook, NoopLifecycle, SessionParams, SessionPhase};
 pub use error::{
@@ -100,8 +103,9 @@ pub use error::{
 };
 pub use inbound_sink::{InboundSink, InboundSinkClosed, InboundTrySendError, OnInboundSink};
 pub use options::{
-    COMMAND_CHANNEL_CAPACITY, ConnectOptions, DEFAULT_ACK_STALL_TIMEOUT, DEFAULT_ACK_TIMEOUT, DEFAULT_CONNECT_TIMEOUT,
-    DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT, DEFAULT_RECEIVE_MAXIMUM, TcpKeepalive,
+    ConnectOptions, DEFAULT_ACK_STALL_TIMEOUT, DEFAULT_ACK_TIMEOUT, DEFAULT_COMMAND_CHANNEL_CAPACITY,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT, DEFAULT_MAX_PACKET_SIZE, DEFAULT_RECEIVE_MAXIMUM,
+    TcpKeepalive,
 };
 pub use policies::{DEFAULT_FIRST_DELAY, DEFAULT_MAX_DELAY, StandardReconnectPolicy};
 pub use request::{DEFAULT_REQUEST_TIMEOUT, RequestBuilder, Requester};
@@ -118,8 +122,9 @@ pub use util::{
 #[doc = include_str!("../README.md")]
 mod readme_doctests {}
 
-/// Paths that must stay closed: the helpers' modules are internal, only the items are re-exported
-/// at the crate root.
+/// What the public API keeps open for later, checked from outside the crate.
+///
+/// The helpers' modules are internal, only the items are re-exported at the crate root:
 ///
 /// ```compile_fail
 /// use mqtt_glide::shared_filter::ShareNameError;
@@ -128,8 +133,54 @@ mod readme_doctests {}
 /// ```
 /// use mqtt_glide::{ShareNameError, shared_filter};
 /// ```
+///
+/// The byte types in signatures come with the crate, at the version it was built with:
+///
+/// ```
+/// let topic: mqtt_glide::bytestring::ByteString = "t".into();
+/// let payload = mqtt_glide::bytes::Bytes::from_static(b"x");
+/// let _ = mqtt_glide::Publish::new(topic, payload);
+/// ```
+///
+/// `InboundMessage` and `WillMessage` may gain fields: they are built with `new`, then fields
+/// or setters, not with a struct literal.
+///
+/// ```compile_fail
+/// let _ = mqtt_glide::InboundMessage {
+///     topic: "t".into(),
+///     payload: mqtt_glide::bytes::Bytes::new(),
+///     properties: Default::default(),
+///     qos: mqtt_glide::QoS::AtMostOnce,
+///     retain: false,
+///     dup: false,
+///     subscription_ids: Vec::new(),
+/// };
+/// ```
+///
+/// ```compile_fail
+/// let _ = mqtt_glide::WillMessage {
+///     qos: mqtt_glide::QoS::AtMostOnce,
+///     retain: false,
+///     topic: "t".into(),
+///     payload: mqtt_glide::bytes::Bytes::new(),
+///     will_delay_interval: None,
+///     correlation_data: None,
+///     message_expiry_interval: None,
+///     content_type: None,
+///     user_properties: Vec::new(),
+///     payload_format_indicator: None,
+///     response_topic: None,
+/// };
+/// ```
+///
+/// ```
+/// let mut message = mqtt_glide::InboundMessage::new("t", "x");
+/// message.retain = true;
+/// let will = mqtt_glide::WillMessage::new("status", "offline").retain(true);
+/// assert!(message.retain && will.retain);
+/// ```
 #[cfg(doctest)]
-pub struct ClosedPaths;
+pub struct ApiGuards;
 
 // The public handles stay unwind-safe (0.5.1 shipped them so). Checked by CI only: a dependency
 // graph that enables tokio's `parking_lot` (ours with dev-dependencies, or a user's) takes it

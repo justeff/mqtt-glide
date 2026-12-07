@@ -75,6 +75,12 @@ pub struct InboundSinkReady<S: InboundSink> {
     sink: S,
 }
 
+impl<S: InboundSink> std::fmt::Debug for InboundSinkReady<S> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("InboundSinkReady").finish_non_exhaustive()
+    }
+}
+
 /// Builder state: inbound messages are dropped, set with [`ClientBuilder::discard_inbound`].
 #[derive(Debug)]
 pub struct InboundSinkDiscard;

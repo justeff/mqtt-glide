@@ -18,9 +18,9 @@ pub mod publish;
 pub mod types;
 pub mod v5;
 
-/// Default Maximum Packet Size (1 MiB) the client advertises in CONNECT and enforces on inbound
-/// packets; see `ConnectOptions::max_packet_size`.
-pub const DEFAULT_MAX_PACKET_SIZE: u32 = 1024 * 1024;
+/// [`crate::DEFAULT_MAX_PACKET_SIZE`] as the codec takes it.
+#[cfg(any(test, feature = "__internals"))]
+pub const DEFAULT_MAX_PACKET_SIZE: u32 = crate::options::DEFAULT_MAX_PACKET_SIZE.get();
 
 pub use error::{DecodeError, EncodeError, UnknownCode};
 #[cfg_attr(

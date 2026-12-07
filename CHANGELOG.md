@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `InboundMessage` and `WillMessage` are `#[non_exhaustive]`, so they can carry more later. Migration: build them with `InboundMessage::new(topic, payload)` (new) or `WillMessage::new`, then set fields or call setters, instead of a struct literal
+- `COMMAND_CHANNEL_CAPACITY` is `DEFAULT_COMMAND_CHANNEL_CAPACITY`, and it and `DEFAULT_MAX_PACKET_SIZE` have the types of the options they default (`NonZeroUsize`, `NonZeroU32`). Migration: rename, and `.get()` where a plain number is needed
 - `ReconnectPolicy::delay_after` takes a `ReconnectContext` (the attempt in a row, how long the session lasted), and `stable_after` says when a session ends the streak. Migration: add `_ctx: &ReconnectContext`
 - `StandardReconnectPolicy` holds no state and is `Copy`: `new(delay, max_auth_backoff)` is now `backoff(first, max)`, whose delays grow; `DEFAULT_RECONNECT_DELAY` is `DEFAULT_FIRST_DELAY`, plus `DEFAULT_MAX_DELAY`
 - `MqttClient::requester` reports a refused response topic as `AppError::SubscribeRefused` instead of `InvalidRequest`
@@ -38,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `mqtt_glide::bytes` and `mqtt_glide::bytestring`: the crates behind `Bytes` payloads and `ByteString` topics, at the versions the API uses
+- `ConnectionOutcome` implements `std::error::Error` (so `run()`'s error goes into `Box<dyn Error>` with `?`); `ConnectError` is `Clone`, `PartialEq` and `Eq`; the builder state `InboundSinkReady` is `Debug`
 - `ReconnectContext` (with `same_in_row`), `StandardReconnectPolicy::backoff`, `DEFAULT_FIRST_DELAY`, `DEFAULT_MAX_DELAY`
 - `TransportError::Unresponsive` with `Awaited`
 - `ConnectOptions::ack_stall_timeout` and `DEFAULT_ACK_STALL_TIMEOUT`, `AppError::PublishUnanswered`

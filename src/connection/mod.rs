@@ -41,7 +41,7 @@ use crate::inbound_sink::InboundSink;
 use crate::options::ConnectOptions;
 
 #[cfg(test)]
-pub(crate) use crate::options::COMMAND_CHANNEL_CAPACITY;
+pub(crate) const COMMAND_CHANNEL_CAPACITY: usize = crate::options::DEFAULT_COMMAND_CHANNEL_CAPACITY.get();
 pub(crate) use ack_deadlines::AckDeadlines;
 #[cfg(test)]
 use channels::CONTROL_CHANNEL_CAPACITY;

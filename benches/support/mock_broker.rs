@@ -689,7 +689,7 @@ fn encode_delivery(
         qos,
         packet_id,
     };
-    encode_publish(message, delivery, DEFAULT_MAX_PACKET_SIZE, buf).map_err(|_| "encode PUBLISH")
+    encode_publish(message, delivery, DEFAULT_MAX_PACKET_SIZE.get(), buf).map_err(|_| "encode PUBLISH")
 }
 
 /// QoS the mock delivers at: it never runs PUBREL/PUBCOMP, so QoS 2 becomes QoS 1.

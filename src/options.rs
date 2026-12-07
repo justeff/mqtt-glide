@@ -8,7 +8,7 @@ use std::time::Duration;
 use nonzero_ext::nonzero;
 
 use crate::auth::{Authenticator, SharedAuthenticator};
-use crate::codec::{DEFAULT_MAX_PACKET_SIZE, QoS, WillMessage};
+use crate::codec::{QoS, WillMessage};
 use crate::tls::TlsConfig;
 use crate::util::{BrokerUrl, ClientId, HttpProxy};
 
@@ -22,7 +22,11 @@ use crate::util::{BrokerUrl, ClientId, HttpProxy};
 /// [`crate::MqttClient::try_start_publish`] fails at once.
 ///
 /// Used as [`ConnectOptions::command_channel_capacity`] when not overridden.
-pub const COMMAND_CHANNEL_CAPACITY: usize = 32;
+pub const DEFAULT_COMMAND_CHANNEL_CAPACITY: NonZeroUsize = nonzero!(32usize);
+
+/// Default Maximum Packet Size (1 MiB) the client advertises in CONNECT and enforces on inbound
+/// packets ([`ConnectOptions::max_packet_size`]).
+pub const DEFAULT_MAX_PACKET_SIZE: NonZeroU32 = nonzero!(1_048_576u32);
 
 /// Default inbound QoS-1 pipelining window ([`ConnectOptions::receive_maximum`]).
 ///
@@ -221,7 +225,7 @@ pub struct ConnectOptions {
     /// once. This queue is independent of MQTT **Receive Maximum** (inbound QoS-1 pipelining)
     /// and outbound publish inflight limits.
     ///
-    /// Default: [`COMMAND_CHANNEL_CAPACITY`] (32). Zero is rejected (`NonZeroUsize`).
+    /// Default: [`DEFAULT_COMMAND_CHANNEL_CAPACITY`] (32). Zero is rejected (`NonZeroUsize`).
     pub command_channel_capacity: NonZeroUsize,
     /// Optional Will Message published by the broker on abnormal disconnect (§3.1.2.5).
     ///
@@ -309,10 +313,9 @@ impl ConnectOptions {
             ack_stall_timeout: Some(DEFAULT_ACK_STALL_TIMEOUT),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             graceful_disconnect_timeout: DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT,
-            command_channel_capacity: NonZeroUsize::new(COMMAND_CHANNEL_CAPACITY)
-                .expect("COMMAND_CHANNEL_CAPACITY is non-zero"),
+            command_channel_capacity: DEFAULT_COMMAND_CHANNEL_CAPACITY,
             will_message: None,
-            max_packet_size: NonZeroU32::new(DEFAULT_MAX_PACKET_SIZE).expect("DEFAULT_MAX_PACKET_SIZE non-zero"),
+            max_packet_size: DEFAULT_MAX_PACKET_SIZE,
             fail_fast_when_disconnected: false,
             follow_server_redirects: false,
             request_response_information: false,
@@ -514,7 +517,7 @@ impl ConnectOptions {
 
     /// Sets the bounded application → write-task command channel capacity.
     ///
-    /// Default: [`COMMAND_CHANNEL_CAPACITY`] (32). Zero is rejected (`NonZeroUsize`).
+    /// Default: [`DEFAULT_COMMAND_CHANNEL_CAPACITY`] (32). Zero is rejected (`NonZeroUsize`).
     pub fn command_channel_capacity(mut self, command_channel_capacity: NonZeroUsize) -> Self {
         self.command_channel_capacity = command_channel_capacity;
         self
@@ -605,8 +608,9 @@ mod tests {
         assert_eq!(options.graceful_disconnect_timeout, DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT);
         assert_eq!(DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT, Duration::from_secs(2));
 
-        assert_eq!(options.command_channel_capacity.get(), COMMAND_CHANNEL_CAPACITY);
-        assert_eq!(COMMAND_CHANNEL_CAPACITY, 32);
+        assert_eq!(options.command_channel_capacity, DEFAULT_COMMAND_CHANNEL_CAPACITY);
+        assert_eq!(DEFAULT_COMMAND_CHANNEL_CAPACITY.get(), 32);
+        assert_eq!(options.max_packet_size, DEFAULT_MAX_PACKET_SIZE);
     }
 
     /// Each setter overrides its own field, and only that one: every value differs from its

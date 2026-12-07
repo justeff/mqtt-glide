@@ -592,18 +592,16 @@ fn arb_will_message() -> impl Strategy<Value = WillMessage> {
                     payload_format_indicator,
                     response_topic,
                 ),
-            )| WillMessage {
-                qos,
-                retain,
-                topic,
-                payload,
-                will_delay_interval,
-                correlation_data,
-                message_expiry_interval,
-                content_type,
-                user_properties,
-                payload_format_indicator,
-                response_topic,
+            )| {
+                let mut will = WillMessage::new(topic, payload).qos(qos).retain(retain);
+                will.will_delay_interval = will_delay_interval;
+                will.correlation_data = correlation_data;
+                will.message_expiry_interval = message_expiry_interval;
+                will.content_type = content_type;
+                will.user_properties = user_properties;
+                will.payload_format_indicator = payload_format_indicator;
+                will.response_topic = response_topic;
+                will
             },
         )
 }

@@ -266,7 +266,7 @@ pub(super) const WRITE_BUFFER_HARD_FLUSH_BYTES: usize = 1024 * 1024;
 pub(super) use crate::connection::io_batch::MAX_READY_DRAIN;
 
 /// Upper bound on QoS-1 PUBLISHes held while the broker's Receive Maximum window is full.
-pub(super) const MAX_PARKED_PUBLISHES: usize = crate::options::COMMAND_CHANNEL_CAPACITY;
+pub(super) const MAX_PARKED_PUBLISHES: usize = crate::options::DEFAULT_COMMAND_CHANNEL_CAPACITY.get();
 
 /// How often the write task looks whether callers of parked publishes gave up while the
 /// command gate is closed ([`PublishWaiters::parked_full`]).
