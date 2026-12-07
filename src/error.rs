@@ -244,13 +244,20 @@ pub enum AppError {
     #[error("publish given up: the broker did not acknowledge it on three connections")]
     PublishUnanswered,
     /// [`MqttClient::requester`](crate::MqttClient::requester): the broker refused the
-    /// subscription to the response topic.
-    #[error("subscription refused by broker: {0:?}")]
-    SubscribeRefused(crate::codec::SubscribeAckReason),
+    /// subscription to the response topic, with its reason code and Reason String (boxed, as
+    /// [`Self::PublishRejected`]: it is rare and would make every `ClientError` larger).
+    #[error("subscription to {} refused by broker: {:?}", .0.filter, .0.reason)]
+    SubscribeRefused(Box<crate::RefusedSubscription>),
     /// [`Requester::close`](crate::Requester::close): the broker refused to unsubscribe the
     /// response topic, so it keeps sending there; those messages now reach the inbound sink.
-    #[error("unsubscribe refused by broker: {0:?}")]
-    UnsubscribeRefused(crate::codec::UnsubscribeAckReason),
+    #[error("unsubscribe refused by broker: {reason:?}")]
+    #[non_exhaustive]
+    UnsubscribeRefused {
+        /// UNSUBACK reason code, e.g. [`UnsubscribeAckReason::NotAuthorized`](crate::UnsubscribeAckReason::NotAuthorized).
+        reason: crate::codec::UnsubscribeAckReason,
+        /// The broker's diagnostic text, if it sent one.
+        reason_string: Option<bytestring::ByteString>,
+    },
 }
 
 /// Graceful or requested shutdown.

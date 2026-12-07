@@ -161,11 +161,13 @@ impl From<PublishError> for AppError {
     }
 }
 
-/// A subscription the broker refused to restore after a reconnect, as listed by
-/// [`MqttClient::refused_subscriptions`](crate::MqttClient::refused_subscriptions).
+/// A subscription the broker refused.
 ///
-/// The client keeps asking for it on the same connection, with backoff, until the broker
-/// grants it or the application unsubscribes.
+/// Listed by [`MqttClient::refused_subscriptions`](crate::MqttClient::refused_subscriptions)
+/// when the broker refused to restore it after a reconnect: the client keeps asking for it on
+/// the same connection, with backoff, until the broker grants it or the application
+/// unsubscribes. Also the payload of [`AppError::SubscribeRefused`](crate::AppError::SubscribeRefused)
+/// when a requester's response topic is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RefusedSubscription {

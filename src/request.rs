@@ -191,9 +191,13 @@ impl Requester {
             route.topic = None;
         }
         drop(route);
-        subscribed?;
+        let response = subscribed?;
         if let Some(reason) = refused {
-            return Err(AppError::SubscribeRefused(reason));
+            return Err(AppError::SubscribeRefused(Box::new(crate::RefusedSubscription {
+                filter: response_topic,
+                reason,
+                reason_string: response.reason_string,
+            })));
         }
         Ok(Self {
             client: client.clone(),
@@ -240,7 +244,10 @@ impl Requester {
         }
         let response = self.client.unsubscribe([self.response_topic]).await?;
         match response.iter().find(|reason| !reason.is_success()) {
-            Some(&reason) => Err(AppError::UnsubscribeRefused(reason)),
+            Some(&reason) => Err(AppError::UnsubscribeRefused {
+                reason,
+                reason_string: response.reason_string,
+            }),
             None => Ok(()),
         }
     }

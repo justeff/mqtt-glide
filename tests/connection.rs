@@ -1537,6 +1537,75 @@ async fn a_broker_that_drops_a_request_is_left_after_the_ack_stall_timeout(#[cas
     peer.abort();
 }
 
+/// A response topic the broker refuses to subscribe or to unsubscribe: the error carries the
+/// broker's Reason String along with its reason code.
+#[tokio::test]
+async fn a_refused_response_topic_carries_the_reason_string() {
+    use mqtt_glide::codec::{SubscribeAck, UnsubscribeAck, UnsubscribeAckReason};
+
+    let (port, peer) = spawn_peer_broker(|broker| async move {
+        let mut session = broker.accept_connected().await;
+        let denied = session.next_subscribe().await.expect("SUBSCRIBE");
+        session
+            .write
+            .send(Packet::SubscribeAck(SubscribeAck {
+                packet_id: denied.packet_id,
+                status: vec![SubscribeAckReason::NotAuthorized],
+                properties: Default::default(),
+                reason_string: Some("acl: replies/denied".into()),
+            }))
+            .await
+            .expect("SUBACK");
+        let kept = session.next_subscribe().await.expect("SUBSCRIBE");
+        session.grant_qos1(&kept).await;
+        while let Some(Ok((frame, _))) = session.read.next().await {
+            if let DecodedFrame::Control(Packet::Unsubscribe(unsubscribe)) = frame {
+                session
+                    .write
+                    .send(Packet::UnsubscribeAck(UnsubscribeAck {
+                        packet_id: unsubscribe.packet_id,
+                        properties: Default::default(),
+                        reason_string: Some("acl: keep replies/kept".into()),
+                        status: vec![UnsubscribeAckReason::NotAuthorized],
+                    }))
+                    .await
+                    .expect("UNSUBACK");
+            }
+        }
+    })
+    .await;
+    let (tx, _rx) = mpsc::channel(4);
+    let started = TestClient::connected(
+        local_options(port, "refused-reply"),
+        static_credentials(),
+        NoReconnect,
+        tx,
+    )
+    .await;
+
+    let refused = started.client.requester("replies/denied").await.expect_err("refused");
+    let mqtt_glide::AppError::SubscribeRefused(refusal) = &refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(refusal.filter, "replies/denied");
+    assert_eq!(refusal.reason, SubscribeAckReason::NotAuthorized);
+    assert_eq!(refusal.reason_string.as_deref(), Some("acl: replies/denied"));
+
+    let requester = started.client.requester("replies/kept").await.expect("requester");
+    let refused = requester.close().await.expect_err("refused");
+    let mqtt_glide::AppError::UnsubscribeRefused {
+        reason, reason_string, ..
+    } = &refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(*reason, UnsubscribeAckReason::NotAuthorized);
+    assert_eq!(reason_string.as_deref(), Some("acl: keep replies/kept"));
+
+    started.shutdown().await;
+    peer.abort();
+}
+
 /// A connection lost while it restored subscriptions leaves the broker's new session without
 /// the filters it had not answered yet. The next connection resumes that session (Session
 /// Present = 1) and subscribes to exactly those again, and `Connected` waits for their answer.

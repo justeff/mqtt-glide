@@ -42,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TransportError::Unresponsive` with `Awaited`
 - `ConnectOptions::ack_stall_timeout` and `DEFAULT_ACK_STALL_TIMEOUT`, `AppError::PublishUnanswered`
 - `ShutdownError::ClientDropped`
-- `AppError::SubscribeRefused`, `AppError::UnsubscribeRefused`
+- `AppError::SubscribeRefused` (a `RefusedSubscription`: filter, reason code, Reason String) and `AppError::UnsubscribeRefused { reason, reason_string }`
 - `TransportError::ProxyRefused`, `AuthError::BadAuthenticationMethod`, `ProtocolError::ReceiveMaximumExceeded`, `ClientIdError::DisallowedCharacter`
 - `SessionParams::client_id`, `SessionParams::session_expiry`
 - `TestBroker::refuse_unsubscribe`, `TestBroker::session_expiry`, `UnsubscribeAckReason::is_success`

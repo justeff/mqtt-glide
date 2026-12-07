@@ -779,14 +779,27 @@ async fn a_refused_response_topic_subscribe_or_unsubscribe_is_reported() {
     let (asking, mut asking_rx) = client(&broker.url(), "asking").await;
     broker.refuse_subscription("replies/denied", Some(SubscribeAckReason::NotAuthorized));
     let refused = asking.requester("replies/denied").await.expect_err("refused");
-    assert_eq!(refused, AppError::SubscribeRefused(SubscribeAckReason::NotAuthorized));
+    assert!(
+        matches!(
+            &refused,
+            AppError::SubscribeRefused(refusal)
+                if refusal.filter == "replies/denied" && refusal.reason == SubscribeAckReason::NotAuthorized
+        ),
+        "{refused:?}"
+    );
 
     let requester = asking.requester("replies/kept").await.expect("requester");
     broker.refuse_unsubscribe("replies/kept", Some(UnsubscribeAckReason::NotAuthorized));
     let refused = requester.close().await.expect_err("refused");
-    assert_eq!(
-        refused,
-        AppError::UnsubscribeRefused(UnsubscribeAckReason::NotAuthorized)
+    assert!(
+        matches!(
+            refused,
+            AppError::UnsubscribeRefused {
+                reason: UnsubscribeAckReason::NotAuthorized,
+                ..
+            }
+        ),
+        "{refused:?}"
     );
     assert_eq!(broker.subscriptions("asking"), ["replies/kept"]);
     broker.publish(Publish::new("replies/kept", "late").correlation_data("c-1"));
