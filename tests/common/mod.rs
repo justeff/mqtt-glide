@@ -1,12 +1,5 @@
-//! Shared test doubles and helpers for `mqtt-glide` integration tests.
-//!
-//! Included via `#[path = "../common/mod.rs"] mod common;` in each integration
-//! binary (`tests/connection.rs`, `tests/brokers/main.rs`) since Cargo builds
-//! every file under `tests/` as an independent binary and does not share
-//! modules across them automatically.
-//!
-//! Not every helper is used by every binary; allow unused items so `-D warnings`
-//! stays green when Mosquitto brokers tests omit the PeerBroker path.
+//! Shared test doubles and helpers for the integration test binaries, each of which includes
+//! this module.
 #![allow(dead_code, reason = "each test crate uses only part of the helpers")]
 
 use std::future::Future;
@@ -54,15 +47,6 @@ impl CredentialsProvider for CountingInvalidate {
 
     async fn invalidate(&self) {
         self.invalidations.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-/// Reconnect policy that never reconnects — a single connect attempt.
-pub struct NoReconnect;
-
-impl ReconnectPolicy for NoReconnect {
-    fn delay_after(&self, _outcome: &ConnectionOutcome, _ctx: &mqtt_glide::ReconnectContext) -> Option<Duration> {
-        None
     }
 }
 

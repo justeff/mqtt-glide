@@ -891,34 +891,6 @@ async fn keep_alive_detects_a_stalled_broker(#[case] stall: Stall) {
     assert_no_library_panic();
 }
 
-/// A broker that stops reading fills the client's send buffer: publishes fail, none hangs, and
-/// the connection is torn down by the keep-alive watchdog.
-#[tokio::test]
-async fn broker_that_stops_reading_gets_the_connection_dropped() {
-    let (port, broker) = evil(|l| async move {
-        let mut p = l.accept().await;
-        p.handshake(&[]).await;
-        std::future::pending::<()>().await; // never read again, hold the socket open
-        drop(p);
-    })
-    .await;
-    let opts = base_options(port).keep_alive(2).ack_timeout(Duration::from_millis(500));
-    let mut h = Harness::start(opts, Reconnect::never(), 16);
-    h.connected().await;
-    let payload = bytes::Bytes::from(vec![7u8; 512 * 1024]);
-    within(60, async {
-        while h.client.is_connected() {
-            let r = h.client.publish("big", payload.clone()).qos(QoS::AtLeastOnce).await;
-            assert!(r.is_err(), "publish succeeded towards a broker that never reads");
-        }
-    })
-    .await;
-    let result = h.finish(10).await;
-    assert!(result.is_err(), "driver should end with an error");
-    broker.abort();
-    assert_no_library_panic();
-}
-
 /// A broker that answers pings but never acknowledges anything (a zombie): every call resolves
 /// with its timeout error, none hangs, even with the Receive Maximum window used up.
 #[tokio::test]

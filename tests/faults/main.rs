@@ -21,9 +21,10 @@ use mqtt_glide::{
     ClientError, ClientId, ConnectOptions, ConnectionOutcome, InboundMessage, MqttClient, Publish, QoS,
     ReconnectPolicy, SessionPhase,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+use common::wait_for_phase;
 use helpers::Client as Session;
 use mqtt_glide::testing::FaultProxy;
 
@@ -45,17 +46,6 @@ fn options(port: u16) -> ConnectOptions {
 
 async fn start(options: ConnectOptions) -> Session {
     helpers::connected(options, FastReconnect, 10_000).await
-}
-
-async fn await_phase(
-    phase: &mut watch::Receiver<SessionPhase>,
-    label: &str,
-    predicate: impl Fn(&SessionPhase) -> bool,
-) {
-    timeout(Duration::from_secs(10), phase.wait_for(|p| predicate(p)))
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
-        .unwrap_or_else(|_| panic!("phase watch closed while waiting for {label}"));
 }
 
 /// Observer connected straight to the broker, subscribed to `filter` at QoS 1.
@@ -232,7 +222,7 @@ async fn stalled_link_is_detected_by_keep_alive() {
 
     let stalled_at = Instant::now();
     proxy.set_stalled(true);
-    await_phase(&mut session.phase, "stall detected", |p| {
+    wait_for_phase(&mut session.phase, Duration::from_secs(10), |p| {
         matches!(p, SessionPhase::Disconnected(_))
     })
     .await;
@@ -244,7 +234,7 @@ async fn stalled_link_is_detected_by_keep_alive() {
     assert!(!session.client.is_connected());
 
     proxy.set_stalled(false);
-    await_phase(&mut session.phase, "reconnected", |p| {
+    wait_for_phase(&mut session.phase, Duration::from_secs(10), |p| {
         matches!(p, SessionPhase::Connected { .. })
     })
     .await;
@@ -340,7 +330,7 @@ async fn refused_reconnects_recover() {
 
     proxy.set_refusing(true);
     proxy.reset_all();
-    await_phase(&mut session.phase, "dropped", |p| {
+    wait_for_phase(&mut session.phase, Duration::from_secs(10), |p| {
         matches!(p, SessionPhase::Disconnected(_))
     })
     .await;
@@ -352,7 +342,7 @@ async fn refused_reconnects_recover() {
     .await;
 
     proxy.set_refusing(false);
-    await_phase(&mut session.phase, "recovered", |p| {
+    wait_for_phase(&mut session.phase, Duration::from_secs(10), |p| {
         matches!(p, SessionPhase::Connected { .. })
     })
     .await;
@@ -400,15 +390,15 @@ async fn reset_with_topic_aliases_rebinds_on_the_new_connection() {
     watcher.stop().await;
 }
 
-/// Subscribes and publishes 20 messages of growing size over `url` after `slice` was
-/// applied, and checks every echo arrives intact.
+/// Subscribes and publishes 20 messages of growing size over `url` through a proxy that passes
+/// one byte at a time, and checks every echo arrives intact.
 #[cfg(feature = "websocket")]
-async fn websocket_roundtrip_over_sliced_link(url: String, proxy: &FaultProxy, slice: impl FnOnce(&FaultProxy)) {
+async fn websocket_roundtrip_over_sliced_link(url: String, proxy: &FaultProxy) {
     let mut session = start(ConnectOptions::new(mqtt_glide::BrokerUrl::parse(&url).expect("ws url"))).await;
     // Slice only after the HTTP upgrade: tungstenite rejects a handshake that arrives in
     // more than 64 reads averaging under 128 bytes as a slowloris attempt. Everything after
     // the upgrade (WebSocket frames, MQTT packets) is what these tests are about.
-    slice(proxy);
+    proxy.set_slice(Some(1));
     session
         .client
         .subscribe([("faults/ws/#", QoS::AtLeastOnce)])
@@ -448,7 +438,7 @@ async fn websocket_byte_by_byte_link_round_trips_hivemq() {
         .await
         .expect("fault proxy");
     let url = format!("ws://127.0.0.1:{}/mqtt", proxy.port());
-    websocket_roundtrip_over_sliced_link(url, &proxy, |proxy| proxy.set_slice(Some(1))).await;
+    websocket_roundtrip_over_sliced_link(url, &proxy).await;
 }
 
 /// Same against Mosquitto's WebSocket listener (the 2.0 line, see
@@ -463,7 +453,7 @@ async fn websocket_byte_by_byte_link_round_trips_mosquitto() {
         .await
         .expect("fault proxy");
     let url = format!("ws://127.0.0.1:{}/mqtt", proxy.port());
-    websocket_roundtrip_over_sliced_link(url, &proxy, |proxy| proxy.set_slice(Some(1))).await;
+    websocket_roundtrip_over_sliced_link(url, &proxy).await;
 }
 
 /// Resumed session over WebSocket: an RST mid-burst loses nothing (reconnect redoes the

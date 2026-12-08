@@ -6,8 +6,8 @@ use std::time::Duration;
 use mqtt_glide::{BrokerUrl, ConnectOptions, Publish, QoS};
 use tokio::time::timeout;
 
-use crate::common::NoReconnect;
 use crate::helpers::{Client, connected, start_mosquitto_websockets};
+use mqtt_glide::NoReconnect;
 
 async fn client(url: &str) -> Client {
     connected(

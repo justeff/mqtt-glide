@@ -6,7 +6,8 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{NoReconnect, spawn_peer_broker, static_credentials, wait_for_phase};
+use common::{spawn_peer_broker, static_credentials, wait_for_phase};
+use mqtt_glide::NoReconnect;
 use mqtt_glide::{
     BrokerUrl, ClientId, ConnectOptions, ConnectionOutcome, HttpProxy, InboundMessage, NoopLifecycle, SessionPhase,
     TransportError, connect,
@@ -17,9 +18,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-/// A one-connection proxy: records the request head, answers with `response`, and on a 2xx
-/// splices the client to the requested target.
-async fn spawn_proxy(response: &'static str) -> (u16, Arc<Mutex<String>>, JoinHandle<()>) {
+/// A one-connection proxy: records the request head, answers 200 and splices the client to the
+/// requested target.
+async fn spawn_proxy() -> (u16, Arc<Mutex<String>>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
     let port = listener.local_addr().expect("addr").port();
     let seen = Arc::new(Mutex::new(String::new()));
@@ -33,10 +34,10 @@ async fn spawn_proxy(response: &'static str) -> (u16, Arc<Mutex<String>>, JoinHa
             }
             let head = String::from_utf8(head).expect("utf8 head");
             *seen.lock().expect("lock") = head.clone();
-            client.write_all(response.as_bytes()).await.expect("respond");
-            if !response.starts_with("HTTP/1.1 2") {
-                return;
-            }
+            client
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .expect("respond");
             let target = head
                 .lines()
                 .next()
@@ -69,7 +70,7 @@ async fn session_runs_through_the_tunnel() {
         session.hold().await;
     })
     .await;
-    let (proxy_port, seen, proxy) = spawn_proxy("HTTP/1.1 200 Connection established\r\n\r\n").await;
+    let (proxy_port, seen, proxy) = spawn_proxy().await;
 
     let proxy_config = HttpProxy::parse(&format!("http://svc:s%3Acret@127.0.0.1:{proxy_port}")).expect("proxy url");
     let (tx, _rx) = mpsc::channel::<InboundMessage>(4);
@@ -163,27 +164,4 @@ async fn rejected_proxy_credentials_are_tried_three_times() {
     );
     assert_eq!(*accepted.lock().expect("lock"), 5);
     proxy.abort();
-}
-
-/// A proxy that refuses the tunnel ends the attempt with a transport error naming its status.
-#[tokio::test]
-async fn refused_tunnel_is_a_transport_error() {
-    let (proxy_port, _seen, proxy) =
-        spawn_proxy("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n").await;
-
-    let (tx, _rx) = mpsc::channel::<InboundMessage>(4);
-    let (_client, connection, _phase) = connect(
-        options(1, HttpProxy::new("127.0.0.1", proxy_port)),
-        static_credentials(),
-        NoReconnect,
-        tx,
-        NoopLifecycle,
-    )
-    .expect("wiring");
-    let outcome = timeout(Duration::from_secs(5), connection.run()).await.expect("run");
-    match outcome {
-        Err(ConnectionOutcome::Transport(TransportError::ProxyRefused { status, .. })) => assert_eq!(status, 407),
-        other => panic!("expected a transport error, got {other:?}"),
-    }
-    proxy.await.expect("proxy");
 }

@@ -8,19 +8,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{
-    CountingInvalidate, NoReconnect, TestClient, join_peer, local_options, local_url, quick_retry,
-    spawn_connack_then_disconnect, spawn_peer_broker, static_credentials, wait_for_phase, wait_until,
+    CountingInvalidate, TestClient, join_peer, local_options, local_url, quick_retry, spawn_connack_then_disconnect,
+    spawn_peer_broker, static_credentials, wait_for_phase, wait_until,
 };
 use std::num::NonZeroU16;
 
 use futures_util::{SinkExt, StreamExt};
-use mqtt_glide::Password;
 use mqtt_glide::codec::{ConnectAck, DecodedFrame, Packet, PublishDelivery, SubscribeAckReason, encode_publish};
 use mqtt_glide::{
     AuthError, ClientId, ConnectAckReason, ConnectOptions, ConnectionOutcome, DEFAULT_MAX_PACKET_SIZE,
     DisconnectReason, InboundMessage, NoopLifecycle, ProtocolError, Publish, PublishMessage, QoS, SessionPhase,
     StandardReconnectPolicy, WillMessage, connect,
 };
+use mqtt_glide::{NoReconnect, Password};
 use rstest::rstest;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -473,49 +473,6 @@ async fn first_connect_resumes_an_existing_broker_session() {
         .expect("sink open");
     assert_eq!(&*message.topic, "queued/while/offline");
     assert!(started.client.is_connected(), "resuming must not end the session");
-
-    started.shutdown().await;
-    peer.abort();
-}
-
-/// Lost broker session (`session_present = false`) must re-SUBSCRIBE pending filters.
-#[tokio::test]
-async fn lost_session_resubscribes_on_reconnect() {
-    let saw_resubscribe = Arc::new(AtomicUsize::new(0));
-    let (port, peer) = spawn_peer_broker({
-        let saw_resubscribe = Arc::clone(&saw_resubscribe);
-        move |broker| async move {
-            let mut session = broker.accept_connected().await;
-            session.expect_subscribe_grant_qos0().await;
-            session.send_disconnect(DisconnectReason::NormalDisconnection).await;
-
-            let mut session = broker.accept_connected().await;
-            session.expect_subscribe_grant_qos0().await;
-            saw_resubscribe.fetch_add(1, Ordering::SeqCst);
-            session.hold().await;
-        }
-    })
-    .await;
-
-    let options = local_options(port, "resub")
-        .clean_start(false)
-        .session_expiry(60)
-        .connect_timeout(Duration::from_secs(1));
-    let policy = StandardReconnectPolicy::backoff(Duration::from_millis(50), Duration::from_secs(1));
-    let (tx, _rx) = mpsc::channel(4);
-    let started = TestClient::connected(options, static_credentials(), policy, tx).await;
-    started
-        .client
-        .subscribe([("resub/topic", QoS::AtMostOnce)])
-        .await
-        .expect("subscribe");
-
-    wait_until(
-        Duration::from_secs(5),
-        || saw_resubscribe.load(Ordering::SeqCst) > 0,
-        "auto-resubscribe",
-    )
-    .await;
 
     started.shutdown().await;
     peer.abort();

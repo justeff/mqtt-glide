@@ -8,8 +8,8 @@ use std::time::Duration;
 use mqtt_glide::{ConnectOptions, Publish, QoS, shared_filter};
 use tokio::time::timeout;
 
-use crate::common::NoReconnect;
 use crate::helpers::{Client, connected, start_hivemq, tcp_url};
+use mqtt_glide::NoReconnect;
 
 async fn client(port: u16) -> Client {
     connected(ConnectOptions::new(tcp_url(port)), NoReconnect, 10_000).await

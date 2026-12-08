@@ -4,7 +4,7 @@
 //! malformed-input / reject-path coverage here (see the codec module unit tests under
 //! `src/codec/` for that).
 //!
-//! Generators cover the full valid input space of the codec (it also serves the broker side):
+//! Generators cover (the codec also serves the broker side):
 //! - Every reason code of every packet, listed explicitly (not via `TryFrom<u8>`), plus
 //!   unassigned CONNACK codes as `Unknown`
 //! - Every property of CONNECT (incl. Will and its properties), CONNACK, PUBLISH, SUBSCRIBE,

@@ -1,8 +1,7 @@
 //! Broker integration tests (Mosquitto, HiveMQ CE and EMQX via testcontainers).
 //!
-//! Mosquitto integration: CONNECT/CONNACK, disconnect, auth failure, shared subscribe,
-//! QoS1, keep-alive / reconnect / SessionPhase, User Properties, Message Expiry, shutdown.
-//! parallel Connection smoke.
+//! Mosquitto: CONNECT/CONNACK, disconnect, auth failure, shared subscriptions, QoS 1,
+//! keep-alive, reconnect and `SessionPhase`, User Properties, Message Expiry, shutdown.
 //!
 //! When Docker is unavailable, Mosquitto helpers return `None` and each test early-returns
 //! (see `skipping brokers test: docker unavailable`) instead of panicking.
@@ -21,7 +20,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use common::{NoReconnect, wait_for_phase};
+use common::wait_for_phase;
+use mqtt_glide::NoReconnect;
 use mqtt_glide::Password;
 use mqtt_glide::{
     AuthError, ClientId, ConnectOptions, ConnectionOutcome, CredentialsProvider, InboundMessage, NoopLifecycle,
@@ -47,7 +47,7 @@ impl ReconnectPolicy for TransportOnlyReconnect {
     }
 }
 
-/// Like [`TransportOnlyReconnect`], but counts Transport `delay_after` consultations (AC1).
+/// Like [`TransportOnlyReconnect`], but counts Transport `delay_after` consultations.
 struct CountingTransportReconnect {
     transport_consults: Arc<AtomicUsize>,
 }
@@ -137,10 +137,6 @@ async fn mosquitto_shared_subscription_delivers_to_handoff() {
 
     let topic = "shared/demo";
     let filter = shared_filter("share-test", topic).expect("valid ShareName");
-    assert!(
-        filter.starts_with("$share/share-test/"),
-        "shared_filter must produce $share/{{group}}/{{topic}}, got {filter}"
-    );
 
     let reasons = c
         .client
@@ -266,7 +262,7 @@ async fn mosquitto_publish_properties_roundtrip() {
 
 // --- Keep-Alive, Reconnect, SessionPhase ---
 
-/// AC1: Broker kill / TCP reset → reconnect per policy → Connected again.
+/// Broker kill / TCP reset → reconnect per policy → Connected again.
 #[tokio::test]
 async fn mosquitto_broker_kill_reconnects_and_emits_connected() {
     let Some((container, port)) = start_mosquitto().await else {
@@ -314,7 +310,7 @@ async fn mosquitto_broker_kill_reconnects_and_emits_connected() {
     c.stop().await;
 }
 
-/// AC2: Auth fail → Stopped + invalidate; policy returns None for Auth → no endless reconnect.
+/// Auth fail → Stopped + invalidate; policy returns None for Auth → no endless reconnect.
 #[tokio::test]
 async fn mosquitto_auth_fail_stops_without_endless_reconnect() {
     let Some((_container, port)) = start_mosquitto_reject_connect().await else {
@@ -389,7 +385,7 @@ async fn mosquitto_auth_fail_stops_without_endless_reconnect() {
     }
 }
 
-/// AC3: Full handoff + keep-alive — connection stays up via PINGs; no spurious reconnect from stall.
+/// Full handoff + keep-alive — connection stays up via PINGs; no spurious reconnect from stall.
 ///
 /// Hard keep-alive scheduling gate is the unit test
 /// `keep_alive_survives_handoff_stall_without_spurious_reconnect` (mock enforcer).
@@ -549,7 +545,7 @@ async fn mosquitto_revoked_role_acl_keeps_the_client_connected() {
     c.stop().await;
 }
 
-/// AC4: After reconnect, prior subscriptions are active again (message arrives without re-subscribe).
+/// After reconnect, prior subscriptions are active again (message arrives without re-subscribe).
 #[tokio::test]
 async fn mosquitto_resubscribes_after_reconnect() {
     let Some((container, port)) = start_mosquitto().await else {

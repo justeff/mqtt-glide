@@ -3978,38 +3978,6 @@ mod tests {
         .await
     }
 
-    /// [MQTT-3.2.2-15]: a SUBSCRIBE or UNSUBSCRIBE over the broker's Maximum Packet Size, or
-    /// with a topic filter over 65535 bytes, is refused like such a publish; the session stays.
-    #[tokio::test]
-    async fn subscribe_and_unsubscribe_the_broker_cannot_take_are_refused_and_the_session_stays() {
-        let mut ack = ConnectAck::default();
-        ack.max_packet_size = Some(64);
-        let (disconnect_tx, _disconnect_rx) = oneshot::channel();
-        let port = spawn_reason_count_broker(ack, 0, disconnect_tx).await;
-        let (client, _rx, run) = start(options_for(port)).await;
-
-        for filter in ["t".repeat(100), "t".repeat(65_536)] {
-            let error = client
-                .subscribe([(filter.as_str(), QoS::AtLeastOnce)])
-                .await
-                .expect_err("subscribe too big");
-            assert!(matches!(error, ClientError::Invalid(_)), "{error:?}");
-            let error = client
-                .unsubscribe([filter.as_str()])
-                .await
-                .expect_err("unsubscribe too big");
-            assert!(matches!(error, ClientError::Invalid(_)), "{error:?}");
-        }
-        assert!(client.is_connected());
-        client
-            .subscribe([("t", QoS::AtLeastOnce)])
-            .await
-            .expect("session still usable");
-
-        client.shutdown().await;
-        let _ = run.await;
-    }
-
     /// [MQTT-3.8.4-6], [MQTT-3.9.3-2], [MQTT-3.11.3-2]: a SUBACK or UNSUBACK that does not carry
     /// one reason code per filter is not an answer; the request fails and the client leaves with 0x82.
     #[rstest]

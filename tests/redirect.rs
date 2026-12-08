@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use common::{NoReconnect, PeerSession, join_peer, spawn_peer_broker, static_credentials, wait_for_phase};
+use common::{PeerSession, join_peer, spawn_peer_broker, static_credentials, wait_for_phase};
 use futures_util::SinkExt;
+use mqtt_glide::NoReconnect;
 use mqtt_glide::codec::{ConnectAck, ConnectAckReason, Disconnect, Packet};
 use mqtt_glide::{
     BrokerUrl, ClientBuilder, ClientId, ConnectOptions, ConnectionOutcome, DisconnectReason, InboundMessage,
