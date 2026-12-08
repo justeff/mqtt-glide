@@ -1172,10 +1172,20 @@ impl<H: InboundSink> Connection<H> {
                     None => read_handle.as_mut().await,
                 };
                 let (redirect, broker_reason) = redirect_of(&read_result);
-                // The broker closed the connection with a reason the read task decoded, and the
-                // write failed on the closing socket: the reason decides (a takeover waits
-                // longer, 0x87 drops the credentials), not the write error it caused.
-                if write_failed && matches!(&read_result, Ok(ReadOutcome::BrokerDisconnect(_))) {
+                // The read task knows why the link ended, and the write failed on the closing
+                // socket: that reason decides, not the write error it caused. A broker's
+                // DISCONNECT (a takeover waits longer, 0x87 drops the credentials), a refused
+                // re-authentication, an inbound sink the application closed, which must stop
+                // the client rather than reconnect, or a protocol violation of the broker.
+                if write_failed
+                    && matches!(
+                        &read_result,
+                        Ok(ReadOutcome::BrokerDisconnect(_)
+                            | ReadOutcome::Auth(_)
+                            | ReadOutcome::InboundSinkClosed
+                            | ReadOutcome::Protocol(_))
+                    )
+                {
                     return (Self::map_read_outcome(read_result), redirect, broker_reason);
                 }
                 (Self::map_write_outcome(write_result), redirect, broker_reason)

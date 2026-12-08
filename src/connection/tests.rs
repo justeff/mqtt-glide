@@ -2324,6 +2324,50 @@ fn shutdown_of_a_finished_driver_needs_no_timer() {
     runtime.block_on(client.shutdown());
 }
 
+/// The same for the other reasons only the read task knows: the inbound sink the application
+/// closed stops the client instead of reconnecting, a refused re-authentication stays `Auth`,
+/// and the broker's protocol violation stays `Protocol`.
+#[rstest::rstest]
+#[case::inbound_sink_closed(
+    ReadOutcome::InboundSinkClosed,
+    ConnectionOutcome::Fatal(FatalError::InboundSinkClosed)
+)]
+#[case::auth(
+    ReadOutcome::Auth(AuthError::NotAuthorized),
+    ConnectionOutcome::Auth(AuthError::NotAuthorized)
+)]
+#[case::protocol(
+    ReadOutcome::Protocol(ProtocolError::Violation("malformed packet".into())),
+    ConnectionOutcome::Protocol(ProtocolError::Violation("malformed packet".into()))
+)]
+#[tokio::test(start_paused = true)]
+async fn a_read_side_reason_wins_over_the_write_error(
+    #[case] read_outcome: ReadOutcome,
+    #[case] expected: ConnectionOutcome,
+) {
+    let (_command_tx, command_rx) = mpsc::channel(1);
+    let write_handle = tokio::spawn(async move {
+        (
+            WriteOutcome::Transport(TransportError::Connection("broken pipe".into())),
+            command_rx,
+        )
+    });
+    let read_handle = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        read_outcome
+    });
+    let mut command_rx = None;
+    let (outcome, _, _) = <Connection>::supervise_tasks(
+        read_handle,
+        write_handle,
+        StopSignal::new(),
+        StopSignal::new(),
+        &mut command_rx,
+    )
+    .await;
+    assert_eq!(outcome, expected);
+}
+
 /// The filters of each SUBSCRIBE, and whether an UNSUBSCRIBE was then unanswered.
 type UnsubscribeRaceLog = Arc<std::sync::Mutex<Vec<(Vec<String>, bool)>>>;
 
