@@ -360,7 +360,7 @@ async fn wait_until_connected(
 }
 
 #[cfg(test)]
-#[allow(clippy::field_reassign_with_default)]
+#[allow(clippy::field_reassign_with_default, reason = "tests change one option at a time")]
 mod tests {
     use std::num::NonZeroU16;
     use std::sync::Arc;
@@ -515,7 +515,7 @@ mod tests {
             .client_id(ClientId::from_prefix("custom"))
             .connect_timeout(Duration::from_secs(30));
 
-        let client = tokio::time::timeout(
+        let client = timeout(
             Duration::from_secs(2),
             ClientBuilder::from_options(options)
                 .wait_connected(false)
@@ -589,7 +589,7 @@ mod tests {
             .await
             .expect("connect");
 
-        let acked = tokio::time::timeout(Duration::from_secs(2), async {
+        let acked = timeout(Duration::from_secs(2), async {
             loop {
                 if let Some(id) = puback_ids.lock().await.first().copied() {
                     break id;
@@ -695,7 +695,7 @@ mod tests {
         let mut phase = client.session_phase();
         assert!(matches!(*phase.borrow(), SessionPhase::Connected { .. }));
         assert!(client.is_connected());
-        tokio::time::timeout(
+        timeout(
             Duration::from_secs(2),
             phase.wait_for(|p| matches!(p, SessionPhase::Disconnected(_))),
         )

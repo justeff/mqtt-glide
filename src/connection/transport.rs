@@ -543,7 +543,7 @@ pub(crate) async fn dial_tls(
 pub(crate) async fn dial_ws(
     options: &ConnectOptions,
     deadline: Instant,
-    activity: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    activity: Arc<std::sync::atomic::AtomicBool>,
     written: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<
     (
@@ -562,7 +562,7 @@ pub(crate) async fn dial_ws(
 pub(crate) async fn dial_wss(
     options: &ConnectOptions,
     deadline: Instant,
-    activity: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    activity: Arc<std::sync::atomic::AtomicBool>,
     written: Arc<std::sync::atomic::AtomicBool>,
     load: &mut TlsConfigLoad,
 ) -> Result<(ReadHalf<WsIo<TlsIo>>, WriteHalf<WsIo<TlsIo>>), ConnectionOutcome> {
@@ -887,7 +887,7 @@ mod tests {
                     message.message().contains("CONNACK timed out"),
                     "unexpected message: {message}"
                 );
-                assert_eq!(message.kind(), Some(std::io::ErrorKind::TimedOut));
+                assert_eq!(message.kind(), Some(io::ErrorKind::TimedOut));
             }
             other => panic!("expected Transport CONNACK timeout, got {other:?}"),
         }
@@ -909,7 +909,7 @@ mod tests {
                     message.message().contains("TCP connect timed out"),
                     "unexpected message: {message}"
                 );
-                assert_eq!(message.kind(), Some(std::io::ErrorKind::TimedOut));
+                assert_eq!(message.kind(), Some(io::ErrorKind::TimedOut));
             }
             other => panic!("expected Transport TCP timeout, got {other:?}"),
         }
@@ -1026,10 +1026,10 @@ mod tests {
         // TEST-NET-1 (RFC 5737): never routed, so SYNs go unanswered or fail at once.
         let silent: SocketAddr = format!("192.0.2.1:{}", working.port()).parse().expect("addr");
         let options =
-            ConnectOptions::new(crate::BrokerUrl::parse(&format!("mqtt://127.0.0.1:{}", working.port())).expect("url"));
-        let started = std::time::Instant::now();
+            ConnectOptions::new(BrokerUrl::parse(&format!("mqtt://127.0.0.1:{}", working.port())).expect("url"));
+        let started = Instant::now();
         let deadline = Instant::now() + Duration::from_secs(1);
-        let stream = super::connect_any(&[silent, working], &options, deadline)
+        let stream = connect_any(&[silent, working], &options, deadline)
             .await
             .expect("the second address connects");
         assert_eq!(stream.peer_addr().expect("peer"), working);

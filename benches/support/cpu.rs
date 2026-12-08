@@ -3,7 +3,7 @@
 //! Uses `getrusage` (POSIX). Allowed here despite crate `unsafe_code = deny`
 //! because benches need process CPU attribution and this is the standard API.
 
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "reads process CPU time through libc")]
 
 use std::time::Duration;
 

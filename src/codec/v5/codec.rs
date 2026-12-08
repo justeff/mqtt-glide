@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn outbound_max_size_allows_minimal_puback() {
-        let ack = Packet::PublishAck(crate::codec::v5::PublishAck {
+        let ack = Packet::PublishAck(PublishAck {
             packet_id: NonZeroU16::new(1).unwrap(),
             ..Default::default()
         });
@@ -405,7 +405,7 @@ mod tests {
         assert_eq!(len, 2);
         assert_eq!(
             fast,
-            DecodedFrame::Control(Packet::PublishAck(crate::codec::v5::PublishAck {
+            DecodedFrame::Control(Packet::PublishAck(PublishAck {
                 packet_id: NonZeroU16::new(0x1234).unwrap(),
                 ..Default::default()
             }))

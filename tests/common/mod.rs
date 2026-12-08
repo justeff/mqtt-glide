@@ -7,7 +7,7 @@
 //!
 //! Not every helper is used by every binary; allow unused items so `-D warnings`
 //! stays green when Mosquitto brokers tests omit the PeerBroker path.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test crate uses only part of the helpers")]
 
 use std::future::Future;
 use std::num::NonZeroU16;

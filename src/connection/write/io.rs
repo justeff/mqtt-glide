@@ -180,7 +180,7 @@ where
                         break;
                     }
                     None => break,
-                    #[allow(unreachable_patterns)] // test-only control variants
+                    #[allow(unreachable_patterns, reason = "covers test-only control variants")]
                     Some(_) => {}
                 },
                 result = &mut read_done, if !read_finished => {
@@ -305,7 +305,7 @@ where
             ClientCommand::InsertPublishWaiter { packet_id, reply } if !reply.is_closed() => {
                 publish_waiters.insert(packet_id, reply);
             }
-            #[allow(unreachable_patterns)] // Shutdown + test-only commands
+            #[allow(unreachable_patterns, reason = "covers Shutdown and test-only commands")]
             _ => {}
         }
     }

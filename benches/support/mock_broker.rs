@@ -40,7 +40,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::codec::{FramedRead, FramedWrite};
 
-type FramedWr = FramedWrite<tokio::net::tcp::OwnedWriteHalf, mqtt_glide::codec::V5Codec>;
+type FramedWr = FramedWrite<tokio::net::tcp::OwnedWriteHalf, V5Codec>;
 
 /// Ready line printed to stdout by the child (`MQTT_COMPARE_ROLE=mock_broker`).
 ///

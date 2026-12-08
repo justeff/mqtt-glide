@@ -87,7 +87,7 @@ pub enum TransportError {
         /// What the client waited for.
         awaited: Awaited,
         /// How long it waited.
-        after: std::time::Duration,
+        after: Duration,
     },
     /// The HTTP proxy ([`ConnectOptions::http_proxy`](crate::ConnectOptions::http_proxy))
     /// refused the tunnel to the broker, for example 407 Proxy Authentication Required.

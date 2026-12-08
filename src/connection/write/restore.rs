@@ -471,7 +471,7 @@ mod tests {
         /// An application UNSUBSCRIBE of `filter` on the wire; returns its Packet Identifier.
         fn unsubscribe(&mut self, filter: &str) -> std::num::NonZeroU16 {
             let packet_id = self.inflight.alloc_subscribe().expect("id");
-            let (reply, _) = tokio::sync::oneshot::channel();
+            let (reply, _) = oneshot::channel();
             self.waiters.unsubscribe.insert(
                 packet_id,
                 super::super::PendingUnsubscribe::new(reply, vec![ByteString::from(filter)]),
@@ -619,7 +619,7 @@ mod tests {
         let mut harness = Harness::new(&["restore/acl"], Duration::from_secs(30));
         harness.change().await.expect("start");
         let packet_id = harness.inflight.alloc_subscribe().expect("id");
-        let (reply, _) = tokio::sync::oneshot::channel();
+        let (reply, _) = oneshot::channel();
         harness.waiters.subscribe.insert(
             packet_id,
             PendingSubscribe::new(Some(reply), filters(&["restore/acl"]), None),
@@ -669,7 +669,7 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(20)).await;
         let packet_id = harness.inflight.alloc_subscribe().expect("id");
-        let (reply, _) = tokio::sync::oneshot::channel();
+        let (reply, _) = oneshot::channel();
         harness.waiters.subscribe.insert(
             packet_id,
             PendingSubscribe::new(Some(reply), filters(&["other/topic"]), None),
@@ -692,7 +692,7 @@ mod tests {
             registry.upsert(filters(&["restore/b"]));
             registry.begin_session(true);
         }
-        let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel();
+        let (ready_tx, mut ready_rx) = oneshot::channel();
         harness.restore = Restore::new(Some(ready_tx), Duration::from_secs(30), FilterSupport::default(), true);
         harness.change().await.expect("start");
         assert_eq!(harness.sent(), ["restore/a", "restore/b"]);
@@ -718,7 +718,7 @@ mod tests {
             registry.begin_session(true);
         }
         let unsubscribe = harness.unsubscribe("restore/b");
-        let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel();
+        let (ready_tx, mut ready_rx) = oneshot::channel();
         harness.restore = Restore::new(Some(ready_tx), Duration::from_secs(30), FilterSupport::default(), true);
         harness.change().await.expect("start");
         assert_eq!(harness.sent(), ["restore/a"]);

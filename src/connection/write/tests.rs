@@ -891,7 +891,7 @@ async fn complete_publish_ack_ignores_stale_generation_without_releasing_waiter(
     );
     assert!(inflight.publish_contains(id));
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut rx).await.is_err(),
+        timeout(Duration::from_millis(20), &mut rx).await.is_err(),
         "waiter must stay pending after stale-generation PUBACK"
     );
 
@@ -1378,31 +1378,28 @@ async fn full_parked_queue_leaves_commands_in_the_channel() {
 /// Counts the `poll_write` calls that reach the transport.
 struct CountingWriter<W> {
     inner: W,
-    writes: Arc<std::sync::atomic::AtomicUsize>,
+    writes: Arc<AtomicUsize>,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
     fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         self.writes.fetch_add(1, Ordering::Relaxed);
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -1411,24 +1408,18 @@ struct StalledClose<W>(W);
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for StalledClose<W> {
     fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        Pin::new(&mut self.0).poll_write(cx, buf)
     }
 
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
     }
 
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        _: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         std::task::Poll::Pending
     }
 }
@@ -1478,7 +1469,7 @@ async fn queued_pubacks_send_the_parked_publishes_in_one_write() {
 
     const WINDOW: u16 = 4;
     let (task_end, peer_end) = tokio::io::duplex(64 * 1024);
-    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
     let framed = FramedWrite::new(
         CountingWriter {
             inner: task_end,
@@ -1572,31 +1563,28 @@ async fn queued_pubacks_send_the_parked_publishes_in_one_write() {
 /// Records the largest slice one `poll_write` was handed: what the write buffer held.
 struct LargestWrite<W> {
     inner: W,
-    largest: Arc<std::sync::atomic::AtomicUsize>,
+    largest: Arc<AtomicUsize>,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for LargestWrite<W> {
     fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         self.largest.fetch_max(buf.len(), Ordering::Relaxed);
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -1609,7 +1597,7 @@ async fn a_freed_window_of_large_publishes_is_flushed_at_the_hard_limit() {
     const WINDOW: u16 = 8;
     const PAYLOAD: usize = 256 * 1024;
     let (task_end, peer_end) = tokio::io::duplex(8 * 1024 * 1024);
-    let largest = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let largest = Arc::new(AtomicUsize::new(0));
     let framed = FramedWrite::new(
         LargestWrite {
             inner: task_end,
@@ -1819,7 +1807,7 @@ async fn large_publishes_of_one_burst_share_a_write() {
     // The harness's command channel holds 8.
     const PUBLISHES: usize = 8;
     let (task_end, peer_end) = tokio::io::duplex(4 * 1024 * 1024);
-    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
     let framed = FramedWrite::new(
         CountingWriter {
             inner: task_end,
@@ -2105,14 +2093,14 @@ async fn control_packet_behind_a_full_buffer_still_obeys_the_cancel() {
     framed.write_buffer_mut().extend_from_slice(&[0u8; 16 * 1024]);
     let cancel = StopSignal::new();
     let shutdown_notify = StopSignal::new();
-    let abort = io::FlushAbort::Hot {
+    let abort = FlushAbort::Hot {
         cancel: &cancel,
         shutdown_notify: &shutdown_notify,
         stall_limit: None,
         socket_written: None,
-        blocked_progress: &std::sync::atomic::AtomicU32::new(0),
+        blocked_progress: &AtomicU32::new(0),
     };
-    let send = io::send_packet(&mut framed, crate::codec::Packet::PingRequest, abort);
+    let send = send_packet(&mut framed, Packet::PingRequest, abort);
     let cancel_soon = async {
         tokio::time::sleep(Duration::from_millis(50)).await;
         cancel.cancel();
@@ -2183,7 +2171,7 @@ async fn a_full_socket_the_broker_keeps_draining_is_no_dead_broker() {
     broker.abort();
 }
 
-fn subscribe_ack(packet_id: std::num::NonZeroU16) -> ControlMessage {
+fn subscribe_ack(packet_id: NonZeroU16) -> ControlMessage {
     ControlMessage::SubscribeAck {
         ack: crate::codec::SubscribeAck {
             packet_id,
@@ -2195,11 +2183,11 @@ fn subscribe_ack(packet_id: std::num::NonZeroU16) -> ControlMessage {
     }
 }
 
-fn publish_ack(packet_id: std::num::NonZeroU16) -> ControlMessage {
+fn publish_ack(packet_id: NonZeroU16) -> ControlMessage {
     ControlMessage::PublishAck {
-        ack: crate::codec::PublishAck {
+        ack: PublishAck {
             packet_id,
-            reason_code: crate::codec::PublishAckReason::Success,
+            reason_code: PublishAckReason::Success,
             properties: Vec::new(),
             reason_string: None,
         },
@@ -2237,7 +2225,7 @@ impl GracefulParts {
     }
 
     /// A SUBSCRIBE of `t/1` on the wire; `None` once its caller gave up.
-    fn subscribe(&mut self, caller: bool) -> (std::num::NonZeroU16, Option<oneshot::Receiver<SubscribeResult>>) {
+    fn subscribe(&mut self, caller: bool) -> (NonZeroU16, Option<oneshot::Receiver<SubscribeResult>>) {
         let packet_id = self.inflight.alloc_subscribe().expect("alloc subscribe");
         let (reply, reply_rx) = oneshot::channel();
         self.waiters.subscribe.insert(
@@ -2468,13 +2456,13 @@ async fn a_queued_puback_completes_its_publish_when_the_budget_runs_out() {
 
 /// A writer that takes nothing until `open_at`, then everything, keeping a copy.
 struct OpensLater {
-    open_at: std::pin::Pin<Box<tokio::time::Sleep>>,
+    open_at: Pin<Box<tokio::time::Sleep>>,
     written: Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
 impl AsyncWrite for OpensLater {
     fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
@@ -2483,17 +2471,11 @@ impl AsyncWrite for OpensLater {
         std::task::Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         std::task::Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         std::task::Poll::Ready(Ok(()))
     }
 }
@@ -2534,7 +2516,7 @@ async fn a_budget_that_runs_out_behind_the_disconnect_sends_no_second_one() {
         .await;
     assert_eq!(outcome, WriteOutcome::Shutdown);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let _ = futures_util::SinkExt::<Packet>::flush(&mut framed).await;
+    let _ = SinkExt::<Packet>::flush(&mut framed).await;
     assert_eq!(
         disconnects_in(&written.lock().expect("written")),
         [DisconnectReason::NormalDisconnection]
@@ -2630,7 +2612,7 @@ async fn a_budget_that_runs_out_before_an_owed_disconnect_keeps_its_reason() {
         .await;
     assert_eq!(outcome, WriteOutcome::Shutdown);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let _ = futures_util::SinkExt::<Packet>::flush(&mut framed).await;
+    let _ = SinkExt::<Packet>::flush(&mut framed).await;
     assert_eq!(
         disconnects_in(&written.lock().expect("written")),
         [DisconnectReason::TopicAliasInvalid]

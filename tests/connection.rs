@@ -925,7 +925,7 @@ async fn resubscribe_held_by_a_full_sink_keeps_pinging() {
 async fn hanging_credentials_provider_is_bounded_by_the_connect_timeout() {
     struct Hangs;
     impl mqtt_glide::CredentialsProvider for Hangs {
-        async fn credentials(&self) -> Result<(String, mqtt_glide::Password), AuthError> {
+        async fn credentials(&self) -> Result<(String, Password), AuthError> {
             std::future::pending().await
         }
     }
@@ -1348,12 +1348,9 @@ async fn restore_leaves_out_filters_the_broker_does_not_accept() {
         [
             (
                 "$share/group/shared/topic",
-                mqtt_glide::SubscribeAckReason::SharedSubscriptionNotSupported
+                SubscribeAckReason::SharedSubscriptionNotSupported
             ),
-            (
-                "wild/#",
-                mqtt_glide::SubscribeAckReason::WildcardSubscriptionsNotSupported
-            ),
+            ("wild/#", SubscribeAckReason::WildcardSubscriptionsNotSupported),
         ]
     );
     assert!(started.client.is_connected(), "the restore kept the connection");

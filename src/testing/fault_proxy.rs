@@ -159,7 +159,10 @@ async fn serve(client: TcpStream, upstream: TcpStream, faults: Arc<Faults>, epoc
     let _ = client.set_nodelay(true);
     let _ = upstream.set_nodelay(true);
     // Linger 0 → dropping the socket sends RST instead of FIN, like a crashed peer.
-    #[allow(deprecated)] // tokio marks set_linger deprecated (blocking close); the RST is the point
+    #[allow(
+        deprecated,
+        reason = "tokio deprecates set_linger for its blocking close; the RST is the point"
+    )]
     let _ = client.set_linger(Some(Duration::ZERO));
     let (client_read, client_write) = client.into_split();
     let (upstream_read, upstream_write) = upstream.into_split();

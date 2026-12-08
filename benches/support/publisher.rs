@@ -16,8 +16,8 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 
 use crate::compare::harness::BenchQos;
 
-type FramedRd = FramedRead<tokio::net::tcp::OwnedReadHalf, mqtt_glide::codec::V5Codec>;
-type FramedWr = FramedWrite<tokio::net::tcp::OwnedWriteHalf, mqtt_glide::codec::V5Codec>;
+type FramedRd = FramedRead<tokio::net::tcp::OwnedReadHalf, V5Codec>;
+type FramedWr = FramedWrite<tokio::net::tcp::OwnedWriteHalf, V5Codec>;
 
 /// Long-lived publisher session used for latency + sustained-load ingress.
 pub struct PersistentPublisher {

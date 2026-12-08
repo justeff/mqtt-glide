@@ -97,11 +97,11 @@ impl<W> SharedWriter<W> {
 /// every holder of the writer that feeds PUBACKs feeds these first.
 #[derive(Default)]
 pub(crate) struct PendingAcks {
-    ids: std::sync::Mutex<Vec<std::num::NonZeroU16>>,
+    ids: std::sync::Mutex<Vec<NonZeroU16>>,
     /// `ids.len()`, readable without the lock: the read task checks it per QoS 1 publish.
-    queued: std::sync::atomic::AtomicUsize,
+    queued: AtomicUsize,
     /// The write task sent its last DISCONNECT: nothing may follow it ([MQTT-3.14.4-1]).
-    closed: std::sync::atomic::AtomicBool,
+    closed: AtomicBool,
     /// Reason code of a DISCONNECT the read task asked for over a broken packet, from the
     /// moment the write task took up the request (0: none). A `shutdown()` that cuts the
     /// write short still sends it instead of a Normal Disconnection.
@@ -112,22 +112,22 @@ impl PendingAcks {
     /// Called by the write task, holding the writer, after its last DISCONNECT. A read task
     /// still running (a graceful drain whose budget ran out) then writes no PUBACK after it.
     pub(crate) fn close(&self) {
-        self.closed.store(true, std::sync::atomic::Ordering::Release);
+        self.closed.store(true, Ordering::Release);
     }
 
     /// Whether [`Self::close`] was called; read while holding the writer.
     pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(std::sync::atomic::Ordering::Acquire)
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Records that the connection ends with a DISCONNECT with `reason` (a protocol error).
     pub(crate) fn owe_disconnect(&self, reason: DisconnectReason) {
-        self.owed.store(u8::from(reason), std::sync::atomic::Ordering::Release);
+        self.owed.store(u8::from(reason), Ordering::Release);
     }
 
     /// The DISCONNECT recorded by [`Self::owe_disconnect`], if any.
     pub(crate) fn owed_disconnect(&self) -> Option<DisconnectReason> {
-        match self.owed.load(std::sync::atomic::Ordering::Acquire) {
+        match self.owed.load(Ordering::Acquire) {
             0 => None,
             code => DisconnectReason::try_from(code).ok(),
         }
@@ -135,17 +135,17 @@ impl PendingAcks {
 
     /// Queues `ids` (emptied) behind the PUBACKs already waiting. `true` when the queue was
     /// empty: the write task has no [`ControlMessage::AcksPending`] for them yet.
-    pub(crate) fn push(&self, ids: &mut Vec<std::num::NonZeroU16>) -> bool {
+    pub(crate) fn push(&self, ids: &mut Vec<NonZeroU16>) -> bool {
         let mut queue = self.ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let was_empty = queue.is_empty();
-        self.queued.fetch_add(ids.len(), std::sync::atomic::Ordering::AcqRel);
+        self.queued.fetch_add(ids.len(), Ordering::AcqRel);
         queue.append(ids);
         was_empty
     }
 
     /// PUBACKs queued and not yet fed to the writer.
     pub(crate) fn len(&self) -> usize {
-        self.queued.load(std::sync::atomic::Ordering::Acquire)
+        self.queued.load(Ordering::Acquire)
     }
 
     /// Feeds every queued PUBACK into `framed`, without flushing; returns how many. The caller
@@ -154,7 +154,7 @@ impl PendingAcks {
     pub(crate) fn feed<W>(
         &self,
         framed: &mut FramedWrite<W, V5Codec>,
-        counter: Option<&Arc<std::sync::atomic::AtomicUsize>>,
+        counter: Option<&Arc<AtomicUsize>>,
     ) -> Result<usize, WriteOutcome>
     where
         W: AsyncWrite + Unpin + Send + 'static,
@@ -163,20 +163,20 @@ impl PendingAcks {
         for (fed, &packet_id) in queue.iter().enumerate() {
             if let Err(outcome) = feed_inbound_publish_ack(framed, packet_id, counter) {
                 queue.drain(..fed);
-                self.queued.fetch_sub(fed, std::sync::atomic::Ordering::AcqRel);
+                self.queued.fetch_sub(fed, Ordering::AcqRel);
                 return Err(outcome);
             }
         }
         let fed = queue.len();
         if fed > 0 {
             queue.clear();
-            self.queued.fetch_sub(fed, std::sync::atomic::Ordering::AcqRel);
+            self.queued.fetch_sub(fed, Ordering::AcqRel);
         }
         Ok(fed)
     }
 
     #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> Vec<std::num::NonZeroU16> {
+    pub(crate) fn snapshot(&self) -> Vec<NonZeroU16> {
         self.ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -193,26 +193,26 @@ async fn lock_writer<W>(shared: &SharedWriter<W>) -> tokio::sync::MutexGuard<'_,
     }
 }
 
-#[allow(unused_imports)] // re-exported for crate callers / write::tests via super::*
+#[allow(unused_imports, reason = "re-exported for crate callers and write::tests")]
 pub(crate) use self::acks::{ack_generation_applies, complete_publish_ack};
 
 // Bring submodule helpers into this module's namespace so `write::tests` can `use super::*`.
 #[cfg(test)]
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "write::tests reaches these through super::*")]
 use self::acks::{app_error_from_write_outcome, fail_all_waiters};
 #[cfg(test)]
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "write::tests reaches these through super::*")]
 use self::commands::{
     finish_publish_encode_error, handle_publish, validate_subscribe_request, validate_unsubscribe_request,
 };
 #[cfg(test)]
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "write::tests reaches these through super::*")]
 use crate::codec::PublishAck;
 #[cfg(test)]
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "write::tests reaches these through super::*")]
 use crate::error::AppError;
 #[cfg(test)]
-#[allow(unused_imports)]
+#[allow(unused_imports, reason = "write::tests reaches these through super::*")]
 use tokio::sync::mpsc;
 
 /// Soft threshold: flush the write buffer once it reaches this many encoded bytes
@@ -363,14 +363,14 @@ impl SubUnsubWaiters {
     }
 
     /// Takes the SUBSCRIBE waiter of `packet_id` out, if any.
-    pub(super) fn remove_subscribe(&mut self, packet_id: std::num::NonZeroU16) -> Option<PendingSubscribe> {
+    pub(super) fn remove_subscribe(&mut self, packet_id: NonZeroU16) -> Option<PendingSubscribe> {
         let removed = self.subscribe.remove(&packet_id);
         self.changed |= removed.is_some();
         removed
     }
 
     /// Takes the UNSUBSCRIBE waiter of `packet_id` out, if any.
-    pub(super) fn remove_unsubscribe(&mut self, packet_id: std::num::NonZeroU16) -> Option<PendingUnsubscribe> {
+    pub(super) fn remove_unsubscribe(&mut self, packet_id: NonZeroU16) -> Option<PendingUnsubscribe> {
         let removed = self.unsubscribe.remove(&packet_id);
         self.changed |= removed.is_some();
         removed
@@ -697,7 +697,7 @@ pub(crate) struct WriteSession {
     /// CONNACK Wildcard and Shared Subscription Available.
     pub filter_support: crate::connection::subscriptions::FilterSupport,
     /// Set when bytes leave the socket under TLS or WebSocket; `None` on plain TCP.
-    pub socket_written: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub socket_written: Option<Arc<AtomicBool>>,
     /// Counters behind [`crate::MqttClient::stats`].
     pub stats: crate::stats::Stats,
     /// [`crate::ConnectOptions::ack_timeout`]: a retried restore SUBSCRIBE unanswered for
@@ -1442,7 +1442,7 @@ pub(crate) mod shutdown_test_hook {
 
     /// Pause points around the write-task Shutdown arm.
     #[derive(Debug, Default)]
-    pub struct Gate {
+    pub(crate) struct Gate {
         /// Signalled when the write task enters `ClientCommand::Shutdown`.
         pub entered: Notify,
         /// Test notifies this after queuing a late `AckInboundPublish`.
@@ -1452,7 +1452,7 @@ pub(crate) mod shutdown_test_hook {
     static INSTALLED: Mutex<Option<Arc<Gate>>> = Mutex::new(None);
 
     /// Installs a gate for the next Shutdown handled by the write task.
-    pub fn install(gate: Arc<Gate>) {
+    pub(crate) fn install(gate: Arc<Gate>) {
         *INSTALLED.lock().expect("shutdown test hook lock") = Some(gate);
     }
 

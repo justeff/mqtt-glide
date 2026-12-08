@@ -214,11 +214,15 @@ mod tests {
     }
 
     /// A proxy's status line reaches the error shortened and with control characters escaped.
-    #[test]
-    fn status_line_is_made_printable() {
-        let hostile = format!("HTTP/1.1 403 \u{1b}[2J{}", "x".repeat(500));
-        let shown = crate::util::printable(&hostile, super::STATUS_LINE_MAX);
-        assert!(!shown.contains('\u{1b}'), "{shown}");
-        assert!(shown.chars().count() <= 130, "{}", shown.len());
+    #[tokio::test]
+    async fn status_line_is_made_printable() {
+        let hostile = format!("HTTP/1.1 403 \u{1b}[2J{}\r\n\r\n", "x".repeat(500));
+        let (result, _, _) = run_proxy(hostile.leak().as_bytes(), HttpProxy::new("proxy", 3128)).await;
+        let Err(TransportError::ProxyRefused { status, status_line }) = result else {
+            panic!("refused: {result:?}");
+        };
+        assert_eq!(status, 403);
+        assert!(!status_line.contains('\u{1b}'), "{status_line}");
+        assert!(status_line.chars().count() <= 130, "{}", status_line.len());
     }
 }

@@ -73,7 +73,7 @@ pub struct SessionParams {
 
 /// Whether the connector negotiates TLS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TlsMode {
+pub(crate) enum TlsMode {
     /// Plain TCP (`mqtt://` without explicit TLS config).
     PlainTcp,
     /// TLS via rustls (`mqtts`/`ssl`/`wss` URL or [`crate::TlsConfig`] set).
@@ -311,7 +311,7 @@ pub(crate) fn connack_failure_outcome(
 }
 
 /// Resolves whether the transport must use TLS.
-pub fn resolve_tls_mode(options: &ConnectOptions) -> TlsMode {
+pub(crate) fn resolve_tls_mode(options: &ConnectOptions) -> TlsMode {
     if options.tls.is_some() || options.broker_url.use_tls() {
         TlsMode::Rustls
     } else {

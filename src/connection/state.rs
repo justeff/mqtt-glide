@@ -2,7 +2,7 @@
 
 /// Coordinator lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectionState {
+pub(crate) enum ConnectionState {
     /// A connect attempt is in progress.
     Connecting,
     /// Session is active after a successful connect.
@@ -17,18 +17,18 @@ pub enum ConnectionState {
 
 /// Monotonic connection generation — incremented on each successful connect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Generation(pub u64);
+pub(crate) struct Generation(pub u64);
 
 impl Generation {
     /// Returns the next generation value.
-    pub fn next(self) -> Self {
+    pub(crate) fn next(self) -> Self {
         Self(self.0.saturating_add(1))
     }
 
     /// Returns whether `observed` matches the active generation.
     ///
     /// Frames, ACKs, and waiters from a stale generation are discarded.
-    pub fn accepts(self, observed: Self) -> bool {
+    pub(crate) fn accepts(self, observed: Self) -> bool {
         self == observed
     }
 }

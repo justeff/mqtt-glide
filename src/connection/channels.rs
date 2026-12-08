@@ -18,7 +18,7 @@ use super::Generation;
 ///
 /// Used as [`control_channel_capacity`] when `receive_maximum` is smaller. Keeps a
 /// modest queue for read-burst PUBACK coalescing under default session windows.
-pub const CONTROL_CHANNEL_CAPACITY: usize = 128;
+pub(super) const CONTROL_CHANNEL_CAPACITY: usize = 128;
 
 /// Capacity of the read→write control channel for a session.
 ///
@@ -26,7 +26,7 @@ pub const CONTROL_CHANNEL_CAPACITY: usize = 128;
 /// to one full MQTT receive window without parking the read task, while default sessions stay
 /// at the 128 floor.
 #[inline]
-pub fn control_channel_capacity(receive_maximum: NonZeroU16) -> usize {
+pub(crate) fn control_channel_capacity(receive_maximum: NonZeroU16) -> usize {
     CONTROL_CHANNEL_CAPACITY.max(usize::from(receive_maximum.get()))
 }
 
@@ -286,7 +286,7 @@ pub(crate) enum ClientCommand {
     #[doc(hidden)]
     InsertPublishWaiter {
         /// Packet identifier the subsequent PUBACK will target.
-        packet_id: std::num::NonZeroU16,
+        packet_id: NonZeroU16,
         /// Oneshot completed only by a matching current-generation PUBACK.
         reply: PublishReply,
     },
@@ -297,7 +297,7 @@ pub(crate) enum ClientCommand {
     #[doc(hidden)]
     InsertSubscribeWaiter {
         /// Packet identifier the subsequent SUBACK will target.
-        packet_id: std::num::NonZeroU16,
+        packet_id: NonZeroU16,
         /// Oneshot completed only by a matching current-generation SUBACK.
         reply: SubscribeReply,
     },
@@ -308,7 +308,7 @@ pub(crate) enum ClientCommand {
     #[doc(hidden)]
     InsertUnsubscribeWaiter {
         /// Packet identifier the subsequent UNSUBACK will target.
-        packet_id: std::num::NonZeroU16,
+        packet_id: NonZeroU16,
         /// Oneshot completed only by a matching current-generation UNSUBACK.
         reply: UnsubscribeReply,
     },
@@ -343,7 +343,7 @@ pub(crate) fn fail_queued_commands(command_rx: &mut CommandReceiver, refused: &A
             ClientCommand::Unsubscribe { reply, .. } => {
                 let _ = reply.send(Err(refused.clone()));
             }
-            #[allow(unreachable_patterns)] // test-only commands
+            #[allow(unreachable_patterns, reason = "covers test-only commands")]
             _ => {}
         }
     }

@@ -874,7 +874,7 @@ mod tests {
             let wire_len = buf.len();
             let mut codec = crate::codec::V5Codec::with_max_packet_size(0);
             let (frame, _) = codec.decode(&mut buf).expect("decode").expect("one frame");
-            let crate::codec::DecodedFrame::Publish(packet) = frame else {
+            let DecodedFrame::Publish(packet) = frame else {
                 panic!("expected PUBLISH, got {frame:?}");
             };
             assert_eq!(&*packet.message.topic, expect_topic, "{mode:?}");
@@ -922,7 +922,7 @@ mod tests {
         .expect("encode");
         let mut codec = crate::codec::V5Codec::with_max_packet_size(0);
         let (frame, _) = codec.decode(&mut buf).expect("decode").expect("frame");
-        let crate::codec::DecodedFrame::Publish(packet) = frame else {
+        let DecodedFrame::Publish(packet) = frame else {
             panic!("expected PUBLISH");
         };
         assert!(packet.message.topic.is_empty());
@@ -1150,7 +1150,7 @@ mod tests {
         // `vec![0; n]` is lazily zero-mapped; the rejected encode never touches the pages.
         let message = PublishMessage {
             topic: ByteString::from_static("t"),
-            payload: Bytes::from(vec![0u8; crate::codec::utils::MAX_VARIABLE_LENGTH as usize]),
+            payload: Bytes::from(vec![0u8; MAX_VARIABLE_LENGTH as usize]),
             properties: Default::default(),
         };
         let delivery = PublishDelivery {
@@ -1251,7 +1251,7 @@ mod tests {
                 .decode_frame(&mut wire)
                 .unwrap()
                 .expect("one whole frame");
-            let crate::codec::v5::DecodedFrame::Control(decoded) = decoded else {
+            let DecodedFrame::Control(decoded) = decoded else {
                 panic!("control packet expected");
             };
             assert_eq!(reason_string_of(&decoded), reason_string_of(&packet).filter(|_| kept));
@@ -1285,13 +1285,10 @@ mod tests {
         // lazily zero-mapped payload is never touched).
         let body_overhead = 2 + 1 + 1; // topic length + "t" + Property Length
         let message = PublishMessage {
-            payload: Bytes::from(vec![
-                0u8;
-                crate::codec::utils::MAX_VARIABLE_LENGTH as usize - body_overhead
-            ]),
+            payload: Bytes::from(vec![0u8; MAX_VARIABLE_LENGTH as usize - body_overhead]),
             ..message
         };
         let wire_len = publish_wire_len(&message, delivery, 0).expect("body at the ceiling");
-        assert_eq!(wire_len, 1 + 4 + crate::codec::utils::MAX_VARIABLE_LENGTH as usize);
+        assert_eq!(wire_len, 1 + 4 + MAX_VARIABLE_LENGTH as usize);
     }
 }

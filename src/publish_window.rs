@@ -129,7 +129,7 @@ impl<'a> PublishWindow<'a> {
 }
 
 #[cfg(test)]
-#[allow(clippy::field_reassign_with_default)]
+#[allow(clippy::field_reassign_with_default, reason = "tests change one option at a time")]
 mod tests {
     use std::num::{NonZeroU16, NonZeroUsize};
 

@@ -6,7 +6,7 @@
 //! Podman like the `brokers` tests; without it every test returns early.
 
 #[path = "../brokers/helpers.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, reason = "not every fault test uses every helper")]
 mod helpers;
 
 #[path = "../common/mod.rs"]

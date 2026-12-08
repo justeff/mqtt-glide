@@ -137,6 +137,7 @@ impl OutboundTopicAliases {
             // Least recently used binding gets rebound.
             self.oldest
         };
+        #[allow(clippy::expect_used, reason = "the index stays below the u16 capacity")]
         let alias = u16::try_from(index + 1)
             .ok()
             .and_then(NonZeroU16::new)

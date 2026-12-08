@@ -173,7 +173,7 @@ async fn commands_queued_in_the_backoff_fail_when_shutdown_stops_the_driver() {
 async fn run_returns_ok_after_shutdown_in_every_phase(#[case] drop_client: bool) {
     async fn run_until_shutdown(
         port: u16,
-        before_shutdown: impl std::future::Future<Output = ()>,
+        before_shutdown: impl Future<Output = ()>,
         early: bool,
         drop_client: bool,
     ) -> SessionPhase {
@@ -365,9 +365,9 @@ async fn reconnect_attempts_count_until_a_session_lasts() {
 async fn a_token_expiring_after_every_long_session_never_escalates() {
     let (policy, _client, mut connection) = recording_driver(local_options());
     for _ in 0..12 {
-        let expired = map_broker_disconnect_outcome(&crate::codec::Disconnect {
-            reason_code: crate::codec::DisconnectReason::NotAuthorized,
-            ..crate::codec::Disconnect::default()
+        let expired = map_broker_disconnect_outcome(&Disconnect {
+            reason_code: DisconnectReason::NotAuthorized,
+            ..Disconnect::default()
         });
         assert!(matches!(expired, ConnectionOutcome::Auth(_)));
         connection.end_session_after(STABLE * 2, expired).await;
@@ -837,7 +837,7 @@ async fn inbound_topic_alias_on_read_path_disconnects() {
         .await
         .expect("broker result timeout")
         .expect("broker result");
-    assert_eq!(reason, Some(crate::codec::DisconnectReason::TopicAliasInvalid));
+    assert_eq!(reason, Some(DisconnectReason::TopicAliasInvalid));
 }
 
 // --- inbound enqueue-before-ack / flow-control contracts ---
@@ -947,7 +947,7 @@ async fn inbound_qos1_same_packet_id_after_puback_is_new_message() {
 
     let puback_ids = Arc::new(tokio::sync::Mutex::new(Vec::<NonZeroU16>::new()));
     let pubacks = Arc::clone(&puback_ids);
-    let (second_tx, mut second_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (second_tx, mut second_rx) = mpsc::channel::<()>(1);
     let port = spawn_broker_once(move |mut framed_read, mut framed_write| async move {
         if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
             return;
@@ -1311,7 +1311,7 @@ fn replenish_session_channels_replaces_a_lost_command_receiver() {
 
 fn test_channels() -> (
     ConnectionChannels<flume::Sender<InboundMessage>>,
-    Arc<ArcSwap<crate::connection::CommandSender>>,
+    Arc<ArcSwap<CommandSender>>,
 ) {
     let (control_tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
     let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
@@ -1324,8 +1324,7 @@ fn test_channels() -> (
         control_rx,
         command_tx: Arc::clone(&shared),
         command_rx: Some(command_rx),
-        handoff: handoff.clone(),
-        handoff_anchor: handoff,
+        handoff,
         phase_tx: watch::channel(SessionPhase::initial()).0,
         lifecycle: Arc::new(NoopLifecycle),
         connected: Arc::default(),
@@ -1615,7 +1614,7 @@ async fn connect_and_lose_session(
     filter: &str,
 ) -> (
     crate::MqttClient,
-    tokio::task::JoinHandle<Result<(), ConnectionOutcome>>,
+    JoinHandle<Result<(), ConnectionOutcome>>,
     watch::Receiver<SessionPhase>,
 ) {
     use crate::client::Subscription;
@@ -1845,7 +1844,7 @@ async fn a_bad_packet_before_the_session_runs_gets_its_disconnect_reason(
     use tokio::io::AsyncWriteExt;
 
     let sessions = Arc::new(AtomicU32::new(0));
-    let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (seen_tx, seen_rx) = mpsc::unbounded_channel();
     let port = spawn_broker_loop(move |mut framed_read, mut framed_write| {
         let session = sessions.fetch_add(1, Ordering::SeqCst) + 1;
         let seen_tx = seen_tx.clone();
@@ -2140,7 +2139,7 @@ async fn inbound_pubacks_keep_publish_order_while_publishing() {
             return;
         }
         let window = Arc::new(tokio::sync::Semaphore::new(WINDOW));
-        let (order_tx, mut order_rx) = tokio::sync::mpsc::unbounded_channel::<u16>();
+        let (order_tx, mut order_rx) = mpsc::unbounded_channel::<u16>();
         let writer_window = Arc::clone(&window);
         let writer = tokio::spawn(async move {
             for id in (1..=u16::MAX).cycle().take(TOTAL) {
@@ -2235,7 +2234,7 @@ async fn inbound_pubacks_keep_publish_order_while_publishing() {
 async fn a_broker_disconnect_wins_over_the_write_error_it_caused() {
     use crate::codec::{Disconnect, DisconnectReason};
 
-    let (_command_tx, command_rx) = tokio::sync::mpsc::channel(1);
+    let (_command_tx, command_rx) = mpsc::channel(1);
     let write_handle = tokio::spawn(async move {
         (
             WriteOutcome::Transport(TransportError::Connection("broken pipe".into())),
@@ -2249,8 +2248,8 @@ async fn a_broker_disconnect_wins_over_the_write_error_it_caused() {
         let cancel = read_cancel.clone();
         async move {
             tokio::select! {
-                () = cancel.cancelled() => read::ReadOutcome::Cancelled,
-                () = tokio::time::sleep(Duration::from_millis(20)) => read::ReadOutcome::BrokerDisconnect(
+                () = cancel.cancelled() => ReadOutcome::Cancelled,
+                () = tokio::time::sleep(Duration::from_millis(20)) => ReadOutcome::BrokerDisconnect(
                     Box::new(Disconnect::new(DisconnectReason::SessionTakenOver)),
                 ),
             }
@@ -2373,7 +2372,7 @@ async fn no_restore_retry_while_the_filter_is_being_unsubscribed() {
     assert!(refused.borrow().is_empty(), "UNSUBACK clears the list");
 
     let before = log.lock().unwrap().len();
-    tokio::time::sleep(super::subscriptions::restore_retry_delay(8) * 2).await;
+    tokio::time::sleep(subscriptions::restore_retry_delay(8) * 2).await;
     let log = log.lock().unwrap().clone();
     assert_eq!(log.len(), before, "no SUBSCRIBE after the unsubscribe");
     assert!(

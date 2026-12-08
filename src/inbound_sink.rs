@@ -29,7 +29,10 @@ pub struct InboundSinkClosed;
 /// full-buffer path can await [`InboundSink::send`] without an extra heap allocation.
 /// Clippy `result_large_err` is allowed: `Ok(())` is the hot path; `Err` is stall/close.
 #[derive(Debug, thiserror::Error)]
-#[allow(clippy::result_large_err)] // message must round-trip by value on Full/Closed
+#[allow(
+    clippy::result_large_err,
+    reason = "the message round-trips by value on Full and Closed"
+)]
 pub enum InboundTrySendError {
     /// Channel is at capacity; message is returned for a blocking [`InboundSink::send`].
     #[error("inbound sink full")]
@@ -61,7 +64,10 @@ pub trait InboundSink: Clone + Send + Sync + 'static {
     fn is_closed(&self) -> bool;
 
     /// Non-blocking push. On [`InboundTrySendError::Full`], call [`Self::send`].
-    #[allow(clippy::result_large_err)] // see [`InboundTrySendError`]
+    #[allow(
+        clippy::result_large_err,
+        reason = "the message round-trips by value on Full and Closed"
+    )]
     fn try_send(&self, message: InboundMessage) -> Result<(), InboundTrySendError>;
 
     /// Async push with backpressure until capacity is available or the sink closes.

@@ -76,7 +76,7 @@ fn assert_no_library_panic() {
 }
 
 /// Bounds a step so a hang fails the test instead of stalling CI.
-async fn within<T>(secs: u64, fut: impl std::future::IntoFuture<Output = T>) -> T {
+async fn within<T>(secs: u64, fut: impl IntoFuture<Output = T>) -> T {
     install_panic_hook();
     timeout(Duration::from_secs(secs), fut.into_future())
         .await

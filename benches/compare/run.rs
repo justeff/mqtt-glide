@@ -281,11 +281,7 @@ async fn load_outbound_rate(ctx: MatrixCtx, client: &dyn BenchClient, cell: &Sce
 }
 
 /// Warms the session; on mock, drains PUBLISHes to the broker then resets the counter.
-async fn warmup_outbound(
-    mock_stats: Option<MockStatsPort>,
-    session: &dyn super::harness::OutboundSession,
-    payload: &[u8],
-) {
+async fn warmup_outbound(mock_stats: Option<MockStatsPort>, session: &dyn OutboundSession, payload: &[u8]) {
     if let Some(stats) = mock_stats {
         stats.reset().await;
     }

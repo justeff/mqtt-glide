@@ -115,14 +115,8 @@ async fn broker_that_stops_reading_ends_the_session(#[case] keep_alive: Duration
         .ack_timeout(Duration::from_millis(500))
         .ack_stall_timeout(ack_stall);
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
-    let (client, connection, mut phase) = connect(
-        options,
-        static_test_credentials(),
-        crate::NoReconnect,
-        tx,
-        NoopLifecycle,
-    )
-    .expect("wiring");
+    let (client, connection, mut phase) =
+        connect(options, static_test_credentials(), NoReconnect, tx, NoopLifecycle).expect("wiring");
     let run = tokio::spawn(connection.run());
     await_connected(&mut phase).await;
 
@@ -199,7 +193,7 @@ async fn disconnect_reasons_with(
         let (_client, connection, _phase) = connect(
             configure(ConnectOptions::new(url.clone())),
             static_test_credentials(),
-            crate::NoReconnect,
+            NoReconnect,
             tx,
             NoopLifecycle,
         )

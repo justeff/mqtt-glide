@@ -42,6 +42,17 @@
     html_logo_url = "https://raw.githubusercontent.com/justeff/mqtt-glide/main/assets/icon.svg",
     html_favicon_url = "https://raw.githubusercontent.com/justeff/mqtt-glide/main/assets/icon.svg"
 )]
+// The library alone; tests, benches and examples may unwrap and print (clippy.toml).
+#![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
+#![warn(
+    clippy::dbg_macro,
+    clippy::expect_used,
+    clippy::print_stderr,
+    clippy::print_stdout,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unwrap_used
+)]
 
 #[cfg(not(any(feature = "tls-rustls-aws-lc", feature = "tls-rustls-ring")))]
 compile_error!("enable `tls-rustls-aws-lc` or `tls-rustls-ring`");
@@ -56,11 +67,13 @@ mod client;
 #[doc(hidden)]
 pub mod codec;
 #[cfg(not(feature = "__internals"))]
+#[allow(unreachable_pub, reason = "public with the __internals feature")]
 mod codec;
 #[cfg(feature = "__internals")]
 #[doc(hidden)]
 pub mod connection;
 #[cfg(not(feature = "__internals"))]
+#[allow(unreachable_pub, reason = "public with the __internals feature")]
 mod connection;
 mod error;
 mod inbound_sink;

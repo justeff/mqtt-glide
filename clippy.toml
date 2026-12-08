@@ -1,0 +1,5 @@
+# Tests may unwrap, expect and print; the library itself may not (see src/lib.rs).
+allow-dbg-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+allow-unwrap-in-tests = true

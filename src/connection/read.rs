@@ -60,7 +60,7 @@ pub(crate) struct ReadSession {
     /// Counters behind [`crate::MqttClient::stats`].
     pub stats: crate::stats::Stats,
     /// Re-authentication requests and the authenticator, when one is configured.
-    pub reauth: Option<super::reauth::ReauthLink>,
+    pub reauth: Option<reauth::ReauthLink>,
     /// Bench-only count of PUBACKs written (see `ConnectOptions`); shared with the write task.
     pub inbound_publish_ack_counter: Option<Arc<AtomicUsize>>,
     /// The Receive Maximum the client announced in CONNECT.
@@ -105,7 +105,7 @@ impl Drop for ReadDoneSignal {
 ///
 /// `read_done` is dropped when this task returns so the write task can finish PUBACK drain
 /// before sending DISCONNECT.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the read task's links, passed once at spawn")]
 pub(crate) async fn run<H: InboundSink, R, W>(
     session: ReadSession,
     #[cfg(test)] stub_exit_rx: mpsc::Receiver<()>,
@@ -515,7 +515,7 @@ enum Written {
 }
 
 /// `packet` must already have its Topic Alias resolved.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "hot path: borrows instead of a context struct")]
 async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + 'static>(
     packet: PublishPacket,
     stats: &crate::stats::Stats,
@@ -677,7 +677,7 @@ impl HandoffStall {
 /// After a stalled push finally accepts, sets `inbound_activity` once as catch-up grace:
 /// broker replies may already sit in the TCP/codec buffer while `handoff_stalled` drops —
 /// without grace the next ping tick could spuriously time out before read catches up.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "hot path: borrows instead of a context struct")]
 async fn accept_publish_preferring_completed_push<H: InboundSink, W: AsyncWrite + Unpin + Send + 'static>(
     handoff: &H,
     message: InboundMessage,

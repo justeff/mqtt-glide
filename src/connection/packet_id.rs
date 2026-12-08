@@ -99,6 +99,7 @@ impl InflightPots {
     /// Allocates a Packet Identifier for an outbound QoS > 0 PUBLISH.
     ///
     /// IDs are chosen from `1..=publish_capacity` only (dense slot table).
+    #[allow(clippy::expect_used, reason = "the publish window starts at 1")]
     pub(crate) fn alloc_publish(&mut self) -> Result<NonZeroU16, AppError> {
         if !self.has_publish_capacity() {
             return Err(AppError::Backpressure(BackpressureKind::PacketIdentifiers));
@@ -161,6 +162,7 @@ impl InflightPots {
 
     /// Allocates a Packet Identifier for SUBSCRIBE or UNSUBSCRIBE: above the publish window
     /// when one is free there, inside it only when the space above is exhausted.
+    #[allow(clippy::expect_used, reason = "the window and the ids above it start at 1")]
     pub(crate) fn alloc_subscribe(&mut self) -> Result<NonZeroU16, AppError> {
         let above = self.publish_capacity.saturating_add(1);
         if above > self.publish_capacity {
@@ -203,6 +205,7 @@ impl InflightPots {
     /// Does not evict outstanding IDs; only affects subsequent [`Self::alloc_publish`] calls.
     /// Growing extends the slot table and migrates overlapping [`Self::subscribe_high`]
     /// entries into slots; shrinking leaves existing slots in place.
+    #[allow(clippy::expect_used, reason = "the window holds at most u16::MAX slots")]
     pub(crate) fn set_publish_capacity(&mut self, publish_capacity: NonZeroU16) {
         let cap = publish_capacity.get();
         self.publish_capacity = cap;
@@ -217,8 +220,8 @@ impl InflightPots {
         self.subscribe_in_window = u16::try_from(in_window).expect("window holds at most u16::MAX slots");
     }
 
-    /// Current publish soft-cap (for tests / observability).
-    #[allow(dead_code)] // unit tests
+    /// Current publish soft-cap.
+    #[cfg(test)]
     pub(crate) fn publish_capacity(&self) -> u16 {
         self.publish_capacity
     }
@@ -237,14 +240,14 @@ impl InflightPots {
     }
 
     /// Returns whether `id` is currently held in the publish pot.
-    #[allow(dead_code)] // unit tests
+    #[cfg(test)]
     pub(crate) fn publish_contains(&self, id: NonZeroU16) -> bool {
         let index = usize::from(id.get());
         index < self.slots.len() && self.slots[index] == Slot::Publish
     }
 
     /// Returns whether `id` is currently held in the subscribe pot.
-    #[allow(dead_code)] // unit tests
+    #[cfg(test)]
     pub(crate) fn subscribe_contains(&self, id: NonZeroU16) -> bool {
         let index = usize::from(id.get());
         if index < self.slots.len() && self.slots[index] == Slot::Subscribe {

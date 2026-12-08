@@ -148,7 +148,7 @@ pub(crate) fn reauth_channel(
     (requests, link)
 }
 
-type Step<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
+type Step<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// A finished [`AuthExchange::respond`](crate::AuthExchange::respond): the exchange back, and
 /// the answer.
@@ -325,16 +325,17 @@ impl Reauth {
             }
             (State::Starting { reply, .. }, Event::Started(started)) => match started {
                 // [MQTT-4.12.1-1] Re-authenticate with the CONNECT's method.
-                Ok((exchange, data)) if check_auth_data(&data).is_ok() => {
-                    self.send(AuthReasonCode::ReAuth, data, reply, exchange, control_tx)
-                        .await
-                }
-                // Nothing went out: the connection carries on.
-                Ok((_, data)) => {
-                    let error = check_auth_data(&data).expect_err("checked above");
-                    let _ = reply.send(Err(AppError::Auth(error)));
-                    Ok(())
-                }
+                Ok((exchange, data)) => match check_auth_data(&data) {
+                    Ok(()) => {
+                        self.send(AuthReasonCode::ReAuth, data, reply, exchange, control_tx)
+                            .await
+                    }
+                    // Nothing went out: the connection carries on.
+                    Err(error) => {
+                        let _ = reply.send(Err(AppError::Auth(error)));
+                        Ok(())
+                    }
+                },
                 Err(error) => {
                     let _ = reply.send(Err(AppError::Auth(error)));
                     Ok(())

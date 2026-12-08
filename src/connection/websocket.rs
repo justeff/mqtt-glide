@@ -247,7 +247,7 @@ mod tests {
     }
 
     /// In-process WebSocket server; `subprotocol` is echoed in the handshake response.
-    #[allow(clippy::result_large_err)] // tungstenite's handshake callback signature
+    #[allow(clippy::result_large_err, reason = "tungstenite's handshake callback signature")]
     async fn server(
         subprotocol: Option<&'static str>,
         script: impl FnOnce(WebSocketStream<TcpStream>) -> futures_util::future::BoxFuture<'static, ()> + Send + 'static,
@@ -453,10 +453,10 @@ mod tests {
     #[test]
     fn frame_limits_follow_the_maximum_packet_size() {
         const MIB: usize = 1024 * 1024;
-        let small = super::ws_config(64 * 1024);
+        let small = ws_config(64 * 1024);
         assert_eq!(small.max_frame_size, Some(16 * MIB));
         assert_eq!(small.max_message_size, Some(64 * MIB));
-        let large = super::ws_config(48 * 1024 * 1024);
+        let large = ws_config(48 * 1024 * 1024);
         assert_eq!(large.max_frame_size, Some(96 * MIB));
         assert_eq!(large.max_message_size, Some(96 * MIB));
     }

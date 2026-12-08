@@ -349,7 +349,7 @@ impl fmt::Debug for TlsConfig {
 /// `tls-rustls-ring` chose ring anyway, so the client keeps offering it.
 pub(crate) fn selected_crypto_provider() -> rustls::crypto::CryptoProvider {
     #[cfg(feature = "tls-rustls-ring")]
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "ring lacks post-quantum key exchange; chosen on purpose")]
     {
         rustls::crypto::ring::default_provider()
     }

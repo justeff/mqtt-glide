@@ -25,7 +25,11 @@
 //! `MQTT_COMPARE_CLIENT_RM`, `MQTT_COMPARE_OUT` and the CPU pinning variables of `mqtt_compare`.
 //! Results go to `<out>/fanin.jsonl` and `<out>/meta.json` (default `target/ingress_fanin/<ts>`).
 
-#![allow(dead_code, unused_imports)]
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "shares the compare harness; uses only part of it"
+)]
 
 mod compare;
 mod support;

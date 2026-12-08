@@ -126,11 +126,10 @@ fn percent_decode(input: &str) -> Vec<u8> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
-            && let Some(hex) = bytes.get(i + 1..i + 3)
-            && hex.iter().all(u8::is_ascii_hexdigit)
+            && let Some(&[high, low]) = bytes.get(i + 1..i + 3)
+            && let (Some(high), Some(low)) = (hex_value(high), hex_value(low))
         {
-            let hex = std::str::from_utf8(hex).expect("ASCII hex digits");
-            out.push(u8::from_str_radix(hex, 16).expect("two hex digits"));
+            out.push(high << 4 | low);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -138,6 +137,16 @@ fn percent_decode(input: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+/// The value of one ASCII hex digit.
+fn hex_value(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

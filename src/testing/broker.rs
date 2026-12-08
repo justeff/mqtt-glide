@@ -236,6 +236,7 @@ impl Conn {
         let packet_id = (delivery.qos != QoS::AtMostOnce).then(|| {
             loop {
                 self.next_packet_id = self.next_packet_id.checked_add(1).unwrap_or(1);
+                #[allow(clippy::expect_used, reason = "the counter wraps to 1, not 0")]
                 let id = NonZeroU16::new(self.next_packet_id).expect("non-zero");
                 if !self.unacked.iter().any(|(used, _)| *used == id) {
                     break id;

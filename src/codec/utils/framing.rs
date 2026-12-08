@@ -72,7 +72,6 @@ pub(crate) fn decode_variable_length(src: &[u8]) -> Result<Option<(u32, usize)>,
 /// Minimality ([MQTT-1.5.5-1]): an encoding is non-minimal iff its final byte
 /// contributes no bits — i.e. a multi-byte encoding whose last byte is `0x00`.
 #[inline]
-#[allow(clippy::cast_lossless)]
 pub(crate) fn decode_variable_length_cursor<B: Buf>(src: &mut B) -> Result<u32, DecodeError> {
     let mut shift: u32 = 0;
     let mut len: u32 = 0;

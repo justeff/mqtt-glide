@@ -249,6 +249,7 @@ pub(super) fn fail_waiters_for_outcome(
                 continue;
             };
             inflight.release_publish(id);
+            #[allow(clippy::expect_used, reason = "the ids were filtered on a resend")]
             let (message, retain) = entry.resend.expect("filtered on resend");
             slot.unacked.push(CarriedPublish {
                 packet_id: id,

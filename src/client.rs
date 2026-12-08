@@ -827,6 +827,7 @@ impl MqttClient {
             None => Ok(self.ack_timeout),
             // Boxed so the rare wait state (timer + reserve) does not inflate every
             // publish future on the hot path.
+            #[allow(clippy::expect_used, reason = "a limit leaves a rest")]
             Some(command) => Ok(Box::pin(self.wait_for_room(command, Some(self.ack_timeout)))
                 .await?
                 .expect("a limit leaves a rest")),
@@ -1390,14 +1391,12 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
         fail_fast_when_disconnected: options.fail_fast_when_disconnected,
     };
 
-    let handoff_anchor = inbound.clone();
     let channels = ConnectionChannels {
         control_tx,
         control_rx,
         command_tx: Arc::clone(&command_tx),
         command_rx: Some(command_rx),
         handoff: inbound,
-        handoff_anchor,
         phase_tx,
         lifecycle,
         connected: Arc::clone(&connected),
@@ -1462,7 +1461,8 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     clippy::box_default,
     clippy::field_reassign_with_default,
     clippy::manual_async_fn,
-    clippy::type_complexity
+    clippy::type_complexity,
+    reason = "test fixtures favour spelling things out"
 )]
 mod tests {
     use std::num::{NonZeroU16, NonZeroUsize};
@@ -1510,12 +1510,12 @@ mod tests {
         struct Rotating(std::sync::atomic::AtomicUsize);
         impl CredentialsProvider for Rotating {
             async fn credentials(&self) -> Result<(String, Password), AuthError> {
-                let round = self.0.load(std::sync::atomic::Ordering::SeqCst);
+                let round = self.0.load(Ordering::SeqCst);
                 Ok((format!("user-{round}"), Password::from("token")))
             }
 
             async fn invalidate(&self) {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.0.fetch_add(1, Ordering::SeqCst);
             }
         }
         let shared = Arc::new(Rotating(std::sync::atomic::AtomicUsize::new(0)));
@@ -1626,7 +1626,7 @@ mod tests {
     struct ImmediateReconnect;
 
     impl ReconnectPolicy for ImmediateReconnect {
-        fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &crate::ReconnectContext) -> Option<Duration> {
+        fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &ReconnectContext) -> Option<Duration> {
             match outcome {
                 ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
                 _ => Some(Duration::ZERO),
@@ -2340,7 +2340,7 @@ mod tests {
             // Withhold PUBACKs so the outbound QoS1 window stays full; signal each PUBLISH on wire.
             while let Some(Ok(frame)) = framed_read.next().await {
                 if let (DecodedFrame::Publish(_), _) = frame {
-                    publishes_on_wire_broker.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    publishes_on_wire_broker.fetch_add(1, Ordering::SeqCst);
                     first_publish_seen_broker.notify_one();
                 }
             }
@@ -2373,7 +2373,7 @@ mod tests {
             "second QoS1 publish must wait for a window slot, not fail; got {second:?}"
         );
         assert_eq!(
-            publishes_on_wire.load(std::sync::atomic::Ordering::SeqCst),
+            publishes_on_wire.load(Ordering::SeqCst),
             1,
             "parked publish must not exceed the broker Receive Maximum on the wire"
         );
@@ -2620,7 +2620,7 @@ mod tests {
             AckKind::Publish => {
                 use crate::codec::PublishAckReason;
 
-                let (reply, ticket) = crate::connection::publish_reply(true);
+                let (reply, ticket) = publish_reply(true);
                 let reply_rx = ticket.rx;
                 client
                     .try_insert_publish_waiter(packet_id, reply)
@@ -2698,7 +2698,7 @@ mod tests {
             let seen = Arc::clone(&seen);
             let connections = Arc::clone(&connections);
             async move {
-                let index = connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let index = connections.fetch_add(1, Ordering::SeqCst);
                 let mut ack = ConnectAck::default();
                 ack.session_present = index > 0 && second_session_present;
                 if !accept_connect_send_connack_with(&mut framed_read, &mut framed_write, ack).await {
@@ -2789,7 +2789,7 @@ mod tests {
                 let seen = Arc::clone(&seen);
                 let connections = Arc::clone(&connections);
                 async move {
-                    let index = connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let index = connections.fetch_add(1, Ordering::SeqCst);
                     if index > 0 {
                         // The reconnect takes a while: the resend happens over a second later.
                         tokio::time::sleep(Duration::from_millis(1_100)).await;
@@ -2870,7 +2870,7 @@ mod tests {
                 let seen = Arc::clone(&seen);
                 let connections = Arc::clone(&connections);
                 async move {
-                    let index = connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let index = connections.fetch_add(1, Ordering::SeqCst);
                     let mut ack = ConnectAck::default();
                     if index > 0 {
                         ack.session_present = true;
@@ -2929,7 +2929,7 @@ mod tests {
                 let seen = Arc::clone(&seen);
                 let connections = Arc::clone(&connections);
                 async move {
-                    let index = connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let index = connections.fetch_add(1, Ordering::SeqCst);
                     let mut ack = ConnectAck::default();
                     if index > 0 {
                         ack.session_present = true;
@@ -3076,7 +3076,7 @@ mod tests {
             let connections = Arc::clone(&connections);
             let resumed_tx = resumed_tx.clone();
             async move {
-                let index = connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let index = connections.fetch_add(1, Ordering::SeqCst);
                 let mut ack = ConnectAck::default();
                 ack.session_present = index > 0;
                 if !accept_connect_send_connack_with(&mut framed_read, &mut framed_write, ack).await {
@@ -3330,7 +3330,7 @@ mod tests {
             let seen = Arc::clone(&seen_broker);
             let connections = Arc::clone(&connections);
             async move {
-                let index = connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let index = connections.fetch_add(1, Ordering::SeqCst);
                 let mut ack = ConnectAck::default();
                 ack.receive_max = NonZeroU16::new(1).expect("nz");
                 if !accept_connect_send_connack_with(&mut framed_read, &mut framed_write, ack).await {
@@ -3467,7 +3467,7 @@ mod tests {
         /// Long backoff so the test can observe the disconnected window.
         struct SlowReconnect;
         impl ReconnectPolicy for SlowReconnect {
-            fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &crate::ReconnectContext) -> Option<Duration> {
+            fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &ReconnectContext) -> Option<Duration> {
                 match outcome {
                     ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
                     _ => Some(Duration::from_secs(30)),
@@ -4132,7 +4132,7 @@ mod tests {
             let seen = Arc::clone(&seen_broker);
             let connections = Arc::clone(&connections);
             async move {
-                let index = connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let index = connections.fetch_add(1, Ordering::SeqCst);
                 if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
                     return;
                 }
@@ -4234,7 +4234,7 @@ mod tests {
         })
         .await;
 
-        let client = crate::ClientBuilder::new(format!("mqtt://127.0.0.1:{port}"))
+        let client = ClientBuilder::new(format!("mqtt://127.0.0.1:{port}"))
             .expect("url")
             .credentials(static_test_credentials())
             .discard_inbound()
@@ -4512,7 +4512,7 @@ mod tests {
     #[tokio::test]
     async fn generated_client_id_is_the_same_across_reconnects() {
         let (port, seen) = spawn_client_id_recording_broker(2).await;
-        let client = crate::ClientBuilder::new(format!("mqtt://127.0.0.1:{port}"))
+        let client = ClientBuilder::new(format!("mqtt://127.0.0.1:{port}"))
             .expect("url")
             .credentials(static_test_credentials())
             .options(|options| options.clean_start(false).session_expiry(60))
@@ -4695,7 +4695,7 @@ mod tests {
 
             // The counter must match the PINGREQs the broker received: not doubled, and not
             // counting a ping that never reached the wire. `stats_until` panics if they never agree.
-            let broker_pings = || pings.load(std::sync::atomic::Ordering::SeqCst) as u64;
+            let broker_pings = || pings.load(Ordering::SeqCst) as u64;
             stats_until(&client, |stats| {
                 broker_pings() >= 1 && stats.connection.pings_sent == broker_pings()
             })
@@ -4773,7 +4773,7 @@ mod tests {
                 let written_by_broker = Arc::clone(&written_by_broker);
                 move |mut framed_read, mut framed_write| async move {
                     let count = |total: &AtomicU64, len: u64| {
-                        total.fetch_add(len, std::sync::atomic::Ordering::SeqCst);
+                        total.fetch_add(len, Ordering::SeqCst);
                     };
                     // The decoder reports the Remaining Length; add the fixed header (1 + 1 byte here).
                     let wire_len = |remaining: u32| {
@@ -4847,8 +4847,8 @@ mod tests {
             // 1 fixed header + 1 length + 2 + 3 topic + 2 packet id + 1 properties + 5 payload.
             assert_eq!(publish_len, 15);
             let stats = client.stats();
-            let read = read_by_broker.load(std::sync::atomic::Ordering::SeqCst);
-            let written = written_by_broker.load(std::sync::atomic::Ordering::SeqCst);
+            let read = read_by_broker.load(Ordering::SeqCst);
+            let written = written_by_broker.load(Ordering::SeqCst);
             assert_eq!(stats.outbound.bytes, read, "{stats:?}");
             assert_eq!(stats.inbound.bytes, written, "{stats:?}");
 

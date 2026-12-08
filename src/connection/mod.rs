@@ -73,12 +73,8 @@ pub(crate) struct ConnectionChannels<H: InboundSink> {
     /// The command receiver between sessions; lent to each session's write task, which hands
     /// it back when it ends.
     pub command_rx: Option<CommandReceiver>,
+    /// The inbound sink, cloned into each session's read task; held here, it never closes.
     pub handoff: H,
-    /// Extra sink handle kept for the [`Connection`] lifetime so the injectable handoff
-    /// never closes when a read-task sender is dropped/respawned.
-    /// Single handoff channel; the anchor sender is not the application consumer.
-    #[allow(dead_code)] // held for channel lifetime, not sent on
-    pub(crate) handoff_anchor: H,
     /// Latest session phase for application readiness (source of truth).
     pub phase_tx: watch::Sender<SessionPhase>,
     /// Optional sync side effects for lifecycle transitions.
@@ -101,12 +97,12 @@ pub(crate) struct ConnectionChannels<H: InboundSink> {
     pub handles_dropped: Arc<std::sync::atomic::AtomicBool>,
     /// Test/supervision hooks: clone senders before [`Connection::run`].
     #[cfg(test)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "held so the stub read task keeps running")]
     pub read_stub_exit_tx: mpsc::Sender<()>,
     #[cfg(test)]
     pub read_stub_exit_rx: mpsc::Receiver<()>,
     #[cfg(test)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "held so the stub write task keeps running")]
     pub write_stub_exit_tx: mpsc::Sender<()>,
     #[cfg(test)]
     pub write_stub_exit_rx: mpsc::Receiver<()>,
@@ -168,7 +164,7 @@ impl Drop for AbortOnDrop {
 const READ_GRACE_AFTER_WRITE_ERROR: Duration = Duration::from_millis(100);
 
 /// I/O driver: connect, read/write tasks, reconnect until shutdown.
-pub struct Connection<H: InboundSink = tokio::sync::mpsc::Sender<crate::codec::InboundMessage>> {
+pub struct Connection<H: InboundSink = mpsc::Sender<crate::codec::InboundMessage>> {
     options: ConnectOptions,
     credentials: SharedCredentials,
     reconnect: Arc<dyn ReconnectPolicy>,
@@ -185,7 +181,7 @@ pub struct Connection<H: InboundSink = tokio::sync::mpsc::Sender<crate::codec::I
     /// Moved into the write task when [`Connection::run`] starts.
     inflight: packet_id::InflightPots,
     /// Topic filters to restore after Clean Start reconnect.
-    subscription_registry: std::sync::Arc<std::sync::RwLock<SubscriptionRegistry>>,
+    subscription_registry: Arc<std::sync::RwLock<SubscriptionRegistry>>,
     /// What one connection still owes the application, handed to the next connection
     /// (never-sent publishes always; unacknowledged QoS 1 when the session is resumable).
     session_carry: write::SessionCarry,
@@ -806,13 +802,10 @@ impl<H: InboundSink> Connection<H> {
             read::ReadDoneSignal::new(read_done_tx),
         ));
 
-        if self.channels.command_rx.is_none() {
-            // Lost with a panicked write task (see `replenish_session_channels`).
-            self.channels.replenish_session_channels(
-                self.options.command_channel_capacity.get(),
-                control_channel_capacity(self.options.receive_maximum),
-            );
-        }
+        #[allow(
+            clippy::expect_used,
+            reason = "each session hands the receiver back; one lost with a panicked write task is replaced in `backoff_then_retry`"
+        )]
         let mut command_rx = self
             .channels
             .command_rx
@@ -1255,7 +1248,7 @@ struct LinkActivity {
 /// Races a dial against the driver cancel; `None` = cancelled.
 async fn dial_or_cancel<T>(
     cancel: &CancellationToken,
-    dial: impl std::future::Future<Output = Result<T, ConnectionOutcome>>,
+    dial: impl Future<Output = Result<T, ConnectionOutcome>>,
 ) -> Option<Result<T, ConnectionOutcome>> {
     tokio::select! {
         result = dial => Some(result),
@@ -1404,7 +1397,7 @@ fn refuses_publish(reason: DisconnectReason) -> bool {
 }
 
 /// Maps a broker DISCONNECT to a typed connection outcome.
-pub(crate) fn map_broker_disconnect_outcome(disconnect: &crate::codec::Disconnect) -> ConnectionOutcome {
+pub(crate) fn map_broker_disconnect_outcome(disconnect: &Disconnect) -> ConnectionOutcome {
     let reason = disconnect.reason_code;
     match reason {
         DisconnectReason::NotAuthorized | DisconnectReason::BadAuthenticationMethod => {
@@ -1451,7 +1444,11 @@ mod auth_tests;
 mod io_mock_tests;
 
 #[cfg(test)]
-#[allow(clippy::box_default, clippy::manual_async_fn)]
+#[allow(
+    clippy::box_default,
+    clippy::manual_async_fn,
+    reason = "test fixtures favour spelling things out"
+)]
 mod tests;
 
 #[cfg(test)]

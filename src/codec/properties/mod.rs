@@ -158,7 +158,7 @@ impl Encode for UserProperties {
 }
 
 /// ACK/SUBACK/UNSUBACK property blocks: user properties + reason string only.
-pub mod ack_props {
+pub(crate) mod ack_props {
     use super::*;
 
     pub(crate) fn encoded_size(properties: &[UserProperty], reason_string: &Option<ByteString>, limit: u32) -> usize {

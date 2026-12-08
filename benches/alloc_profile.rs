@@ -13,7 +13,12 @@
 //! Knobs: `ALLOC_MSGS` (default 20000), `ALLOC_SCENARIOS` (comma list of `out_q0`, `out_q1`,
 //! `pipe_q0`, `pipe_q1`, `ingress_q0`, `ingress_q1`; default all), `ALLOC_PAYLOAD` (default 256).
 
-#![allow(dead_code, unsafe_code, unused_imports)]
+#![allow(
+    dead_code,
+    unsafe_code,
+    unused_imports,
+    reason = "shares the compare harness; uses only part of it"
+)]
 
 mod compare;
 mod support;
