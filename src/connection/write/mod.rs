@@ -714,6 +714,9 @@ pub(crate) struct WriteSession {
     /// Fired once every remembered subscription was answered by this connection's broker; the
     /// driver reports `Connected` then. `None` when it did not wait.
     pub restore_ready: Option<oneshot::Sender<()>>,
+    /// When the handshake last wrote to the broker: the first PINGREQ is due one Keep Alive
+    /// after it. `None`: from the start of this task.
+    pub keep_alive_from: Option<tokio::time::Instant>,
 }
 
 /// What the write task works with for one connection and never changes.
@@ -1257,7 +1260,7 @@ where
         ping_hold_up: ack_watch::HoldUp::default(),
         caller_turn: commands::CallerTurn::new(),
     };
-    let mut ping_timer = keep_alive_ping_timer(links.keep_alive);
+    let mut ping_timer = keep_alive_ping_timer(links.keep_alive, session.keep_alive_from);
 
     // One step of the loop: on its way out, a hot exit keeps the writer for the DISCONNECT.
     macro_rules! step {

@@ -493,6 +493,7 @@ impl<H: InboundSink> Connection<H> {
         let link = |socket_written| LinkActivity {
             inbound: Arc::clone(&activity),
             socket_written,
+            handshake_written: None,
         };
         match (resolve_tls_mode(options), websocket) {
             (TlsMode::PlainTcp, false) => {
@@ -633,6 +634,10 @@ impl<H: InboundSink> Connection<H> {
             }
         };
 
+        let link = LinkActivity {
+            handshake_written: progress.last_write,
+            ..link
+        };
         self.run_supervised_session(framed_read, framed_write, session, link)
             .await
     }
@@ -664,6 +669,7 @@ impl<H: InboundSink> Connection<H> {
         let LinkActivity {
             inbound: inbound_activity,
             socket_written,
+            handshake_written,
         } = link;
         self.generation = self.generation.next();
         let keep_alive = session.keep_alive;
@@ -842,6 +848,7 @@ impl<H: InboundSink> Connection<H> {
                 .is_some()
                 .then(|| Arc::clone(&self.channels.handles_dropped)),
             restore_ready,
+            keep_alive_from: handshake_written,
         };
         // The task hands the command receiver back with its outcome.
         let write_handle = tokio::spawn(async move {
@@ -1243,6 +1250,8 @@ struct LinkActivity {
     inbound: Arc<std::sync::atomic::AtomicBool>,
     /// Bytes leaving the socket under TLS or WebSocket (see [`transport::MarkWritten`]).
     socket_written: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// When the handshake last wrote to the broker (see [`transport::HandshakeProgress`]).
+    handshake_written: Option<tokio::time::Instant>,
 }
 
 /// Races a dial against the driver cancel; `None` = cancelled.

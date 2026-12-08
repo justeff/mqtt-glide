@@ -174,6 +174,7 @@ where
         ack_stall_timeout: None,
         will_on_drop: None,
         restore_ready: None,
+        keep_alive_from: None,
     };
     let join = tokio::spawn(async move {
         let mut command_rx = command_rx;

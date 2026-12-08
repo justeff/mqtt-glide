@@ -177,6 +177,7 @@ where
     )
     .await?
     .map_err(map_connect_send_error)?;
+    progress.last_write = Some(tokio::time::Instant::now());
 
     let ack = loop {
         let challenge = match read_connack(framed_read, deadline, options.connect_timeout).await {
@@ -222,6 +223,7 @@ where
         within_connect(deadline, options, "AUTH", framed_write.send(Packet::Auth(answer)))
             .await?
             .map_err(map_connect_send_error)?;
+        progress.last_write = Some(tokio::time::Instant::now());
     };
     let session = match apply_connack(options.keep_alive, session_expiry, client_id, &ack) {
         Ok(session) => session,
@@ -280,6 +282,9 @@ pub(crate) struct HandshakeProgress {
     pub(crate) disconnect_owed: bool,
     /// Where a CONNACK that refused the client redirected it (§4.11).
     pub(crate) redirect: Option<ServerRedirect>,
+    /// When the client last wrote to the broker (CONNECT or an AUTH answer): Keep Alive counts
+    /// from there ([MQTT-3.1.2-22]), not from the start of the session.
+    pub(crate) last_write: Option<tokio::time::Instant>,
 }
 
 /// [`refuse_packet`] during the handshake: after its DISCONNECT none is owed any more.
