@@ -1,8 +1,12 @@
+use super::acks::{app_error_from_write_outcome, fail_all_waiters};
+use super::commands::{finish_publish_encode_error, validate_subscribe_request, validate_unsubscribe_request};
 use super::*;
+use crate::codec::PublishAck;
 use crate::codec::{DisconnectReason, PublishAckReason, PublishDelivery, PublishMessage, QoS, V5Codec, encode_publish};
 use crate::connection::ClientCommand;
 use crate::connection::publish_reply;
 use crate::connection::{ControlMessage, Generation};
+use crate::error::ClientError;
 use bytes::{Bytes, BytesMut};
 use bytestring::ByteString;
 use futures_util::StreamExt;
@@ -182,13 +186,6 @@ where
         acks_closed,
         shutdown_notify,
     }
-}
-
-#[test]
-fn late_ack_from_stale_generation_is_discarded() {
-    assert!(!ack_generation_applies(Generation(2), Generation(1)));
-    assert!(!ack_generation_applies(Generation(1), Generation(0)));
-    assert!(ack_generation_applies(Generation(3), Generation(3)));
 }
 
 /// [MQTT-2.2.1-3]: app timeout / cancel after SUBSCRIBE is sent must not drop the waiter —
@@ -443,40 +440,22 @@ fn validate_subscribe_request_rejects_qos2() {
     assert!(matches!(err, ClientError::Invalid(_)));
 }
 
-/// [MQTT-4.7.3-1] Topic Filters MUST be at least one character long (subscribe + unsubscribe).
-#[rstest]
-#[case::subscribe(FilterOp::Subscribe)]
-#[case::unsubscribe(FilterOp::Unsubscribe)]
-fn validate_request_rejects_empty_filter_string(#[case] op: FilterOp) {
-    let err = match op {
-        FilterOp::Subscribe => {
-            let filters = [(ByteString::from_static(""), SubscriptionOptions::default())];
-            validate_subscribe_request(&filters).expect_err("empty filter must fail")
-        }
-        FilterOp::Unsubscribe => {
-            let filters = [ByteString::from_static("")];
-            validate_unsubscribe_request(&filters).expect_err("empty filter must fail")
-        }
-    };
-    assert!(matches!(err, ClientError::Invalid(_)));
-}
-
-/// SUBSCRIBE and UNSUBSCRIBE carry at least one Topic Filter ([MQTT-3.8.3-2], [MQTT-3.10.3-2]);
-/// an UNSUBSCRIBE filter is a valid UTF-8 Encoded String, without U+0000 ([MQTT-3.10.3-1]).
+/// SUBSCRIBE and UNSUBSCRIBE carry at least one Topic Filter ([MQTT-3.8.3-2], [MQTT-3.10.3-2]),
+/// each at least one character long ([MQTT-4.7.3-1]); an UNSUBSCRIBE filter is a valid UTF-8
+/// Encoded String, without U+0000 ([MQTT-3.10.3-1]).
 #[test]
 fn validate_request_rejects_empty_lists_and_invalid_unsubscribe_filters() {
+    let empty = ByteString::from_static("");
+    let err = validate_subscribe_request(&[(empty.clone(), SubscriptionOptions::default())]).expect_err("empty");
+    assert!(matches!(err, ClientError::Invalid(_)), "{err:?}");
+    let err = validate_unsubscribe_request(&[empty]).expect_err("empty");
+    assert!(matches!(err, ClientError::Invalid(_)), "{err:?}");
     let err = validate_subscribe_request(&[]).expect_err("no filters");
     assert!(matches!(err, ClientError::Invalid(_)), "{err:?}");
     let err = validate_unsubscribe_request(&[]).expect_err("no filters");
     assert!(matches!(err, ClientError::Invalid(_)), "{err:?}");
     let err = validate_unsubscribe_request(&[ByteString::from_static("a\0b")]).expect_err("NUL");
     assert!(matches!(err, ClientError::Invalid(_)), "{err:?}");
-}
-
-#[derive(Clone, Copy)]
-enum FilterOp {
-    Subscribe,
-    Unsubscribe,
 }
 
 #[test]
@@ -1147,9 +1126,9 @@ async fn closed_publish_reply_before_encode_skips_packet_id_alloc() {
     assert!(saw, "follow-up publish after pre-encode cancel must reach the wire");
 }
 
-/// MQTT §7.2: pending inbound PUBACKs must egress (flushed) before DISCONNECT.
+/// Pending inbound PUBACKs are flushed before DISCONNECT.
 ///
-/// Uses a test gate so `AckInboundPublish` arrives while Shutdown is already entered;
+/// Uses a test gate so a late inbound PUBACK arrives while the shutdown is already running;
 /// shutdown must flush pending inbound PUBACKs before DISCONNECT is sent.
 #[tokio::test(start_paused = true)]
 async fn shutdown_flushes_pending_inbound_publish_acks_before_disconnect() {

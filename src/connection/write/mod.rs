@@ -1,8 +1,7 @@
 //! Write task: prioritized control over commands; encode + batched flush on `FramedWrite`.
 //!
-//! Inbound PUBACKs and outbound PUBLISH frames are fed via [`SinkExt::feed`] (or encoded into the
-//! write buffer) and flushed once after draining ready siblings — fewer TCP syscalls under load.
-//! PING / DISCONNECT still flush immediately.
+//! Inbound PUBACKs and outbound PUBLISHes are encoded straight into the write buffer and flushed
+//! once after draining ready siblings; other packets flush at once.
 
 mod ack_watch;
 mod acks;
@@ -37,10 +36,8 @@ use crate::connection::{
 };
 use crate::error::{ProtocolError, TransportError};
 
-use self::acks::{complete_subscribe_ack, complete_unsubscribe_ack, fail_waiters_for_outcome};
-use self::commands::{
-    CommandDispatch, CommandDispatchCtx, dispatch_client_command, resend_carried, send_parked_publishes,
-};
+use self::acks::{complete_publish_ack, complete_subscribe_ack, complete_unsubscribe_ack, fail_waiters_for_outcome};
+use self::commands::{CommandDispatchCtx, dispatch_client_command, resend_carried, send_parked_publishes};
 use self::io::{
     ControlCoalesceCtx, FlushAbort, GracefulDisconnectCtx, apply_queued_acks, coalesce_ready_control_and_flush,
     flush_writes, graceful_disconnect, send_disconnect_best_effort, send_packet,
@@ -193,26 +190,7 @@ async fn lock_writer<W>(shared: &SharedWriter<W>) -> tokio::sync::MutexGuard<'_,
     }
 }
 
-#[allow(unused_imports, reason = "re-exported for crate callers and write::tests")]
-pub(crate) use self::acks::{ack_generation_applies, complete_publish_ack};
-
-// Bring submodule helpers into this module's namespace so `write::tests` can `use super::*`.
 #[cfg(test)]
-#[allow(unused_imports, reason = "write::tests reaches these through super::*")]
-use self::acks::{app_error_from_write_outcome, fail_all_waiters};
-#[cfg(test)]
-#[allow(unused_imports, reason = "write::tests reaches these through super::*")]
-use self::commands::{
-    finish_publish_encode_error, handle_publish, validate_subscribe_request, validate_unsubscribe_request,
-};
-#[cfg(test)]
-#[allow(unused_imports, reason = "write::tests reaches these through super::*")]
-use crate::codec::PublishAck;
-#[cfg(test)]
-#[allow(unused_imports, reason = "write::tests reaches these through super::*")]
-use crate::error::ClientError;
-#[cfg(test)]
-#[allow(unused_imports, reason = "write::tests reaches these through super::*")]
 use tokio::sync::mpsc;
 
 /// Soft threshold: flush the write buffer once it reaches this many encoded bytes
@@ -225,18 +203,11 @@ pub(super) const WRITE_BUFFER_SOFT_FLUSH_BYTES: usize = 16 * 1024;
 
 /// Write buffer capacity an idle buffer returns to: what `FramedWrite::new` starts with. A start
 /// of 16 KiB (one soft flush) measured 5% slower at 512 callers with 16 KiB payloads.
-pub(crate) const WRITE_BUFFER_START_BYTES: usize = 8 * 1024;
+const WRITE_BUFFER_START_BYTES: usize = 8 * 1024;
 
 /// An empty write buffer larger than this goes back to [`WRITE_BUFFER_START_BYTES`] at the next
 /// keep-alive tick.
 const WRITE_BUFFER_RETAIN_BYTES: usize = 64 * 1024;
-
-/// Whether a flush found the socket full and got bytes out since the watchdog that keeps
-/// `seen` last asked: the broker's TCP acknowledged data, so the broker is alive.
-fn peer_drained_socket(blocked_progress: &AtomicU32, seen: &mut u32) -> bool {
-    let now = blocked_progress.load(Ordering::Relaxed);
-    std::mem::replace(seen, now) != now
-}
 
 /// Gives back the memory a burst of large publishes left in the empty write buffer.
 ///
@@ -480,7 +451,7 @@ impl ExpiryClock {
     /// Seconds left, at least 1: a resend is owed to the session ([MQTT-4.4.0-1]) even when
     /// the lifetime has run out (0 would mean "deliver only at once"), so it lives a second
     /// more at the broker.
-    pub(crate) fn remaining(self) -> u32 {
+    pub(super) fn remaining(self) -> u32 {
         let elapsed = u32::try_from(self.first_sent.elapsed().as_secs()).unwrap_or(u32::MAX);
         self.interval.saturating_sub(elapsed).max(1)
     }
@@ -671,9 +642,8 @@ pub(crate) struct WriteSession {
     pub subscription_registry: Arc<RwLock<SubscriptionRegistry>>,
     /// Session cancel (peer close / supervisor).
     pub cancel: StopSignal,
-    /// App graceful-shutdown notify — selected before [`Self::cancel`].
-    /// The client's graceful shutdown. Only this task may await it ([`StopSignal`] holds one
-    /// waker); write tasks of successive sessions never overlap.
+    /// The client's graceful shutdown, selected before [`Self::cancel`]. Only this task may await
+    /// it ([`StopSignal`] holds one waker); write tasks of successive sessions never overlap.
     pub shutdown_notify: StopSignal,
     /// Budget for pending inbound PUBACK + DISCONNECT flush ([`crate::DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT`]).
     pub graceful_disconnect_timeout: Duration,
@@ -769,7 +739,7 @@ struct WriteTask<'l, W> {
 
 /// How a step of the write loop leaves it.
 enum Exit {
-    /// Through [`finish_hot_path_write_outcome`], with the writer still held: a write that
+    /// Through [`WriteTask::finish_hot`], with the writer still held: a write that
     /// failed, or a shutdown that won a flush.
     Hot(WriteOutcome),
     /// Waiters already failed: the task returns this as it is.
@@ -788,12 +758,13 @@ where
 {
     /// Fails the waiters for `outcome` and returns it.
     fn finish(&mut self, outcome: WriteOutcome) -> WriteOutcome {
-        finish_write_outcome(
+        fail_waiters_for_outcome(
             &mut self.waiters,
             &mut self.publish_waiters,
             &mut self.inflight,
-            outcome,
-        )
+            &outcome,
+        );
+        outcome
     }
 
     /// [`Exit::Done`] for `outcome`, the queued acknowledgements applied first (best effort).
@@ -976,8 +947,6 @@ where
         let generation = self.links.generation;
         match control {
             #[cfg(test)]
-            ControlMessage::StubExitWrite => return Err(Exit::Done(WriteOutcome::StubExit)),
-            #[cfg(test)]
             ControlMessage::PingReq => {
                 if self.links.stopping() {
                     return Ok(());
@@ -987,17 +956,6 @@ where
                 }
                 send_packet(framed, Packet::PingRequest, self.flush_abort).await?;
                 self.awaiting_pingresp = true;
-            }
-            #[cfg(test)]
-            ControlMessage::Disconnect => {
-                // DISCONNECT is terminal ([MQTT-3.14.4-1], [MQTT-3.14.4-2]) — do not process further control.
-                send_packet(
-                    framed,
-                    Packet::Disconnect(crate::codec::Disconnect::default()),
-                    self.flush_abort,
-                )
-                .await?;
-                return Err(Exit::Done(self.finish(WriteOutcome::Shutdown)));
             }
             ControlMessage::ProtocolDisconnect(_) => unreachable!("handled by the loop"),
             ControlMessage::SubscribeAck {
@@ -1069,8 +1027,6 @@ where
                 self.coalesce_control(framed, command_rx, fed).await?;
             }
             ControlMessage::Auth(auth) => io::send_auth(framed, *auth, self.flush_abort).await?,
-            #[cfg(test)]
-            ControlMessage::StubExitRead => {}
         }
         Ok(())
     }
@@ -1117,7 +1073,7 @@ where
         let Some(command) = command else {
             return Err(Exit::Done(self.finish(WriteOutcome::CommandChannelClosed)));
         };
-        let dispatched = dispatch_client_command(
+        dispatch_client_command(
             command,
             &mut CommandDispatchCtx {
                 framed,
@@ -1131,17 +1087,14 @@ where
                 filter_support: self.links.filter_support,
                 caller_turn: &mut self.caller_turn,
             },
-            true, // primary recv path coalesces ready PUBLISHes
         )
         .await?;
-        match dispatched {
-            CommandDispatch::Continue => Ok(()),
-            #[cfg(test)]
-            CommandDispatch::GracefulShutdown => Err(Exit::Hot(WriteOutcome::Shutdown)),
-        }
+        Ok(())
     }
 
-    /// Ends the task for a hot exit: see [`finish_hot_path_write_outcome`].
+    /// Ends the task for a hot exit. `Shutdown` means `shutdown_notify` won: the graceful
+    /// DISCONNECT follows, as from the notify arm. A broker violation gets a DISCONNECT 0x82;
+    /// other outcomes end without one.
     async fn finish_hot(
         &mut self,
         framed: &mut FramedWrite<W, V5Codec>,
@@ -1151,27 +1104,39 @@ where
         ping: Option<tokio::time::Interval>,
     ) -> WriteOutcome {
         let links = self.links;
-        finish_hot_path_write_outcome(
-            framed,
-            GracefulDisconnectCtx {
-                control_rx: &mut self.control_rx,
-                waiters: &mut self.waiters,
-                publish_waiters: &mut self.publish_waiters,
-                inflight: &mut self.inflight,
-                flush_budget: links.graceful_disconnect_timeout,
-                ping,
-                command_rx,
-                publish_limits: links.publish_limits,
-                subscription_registry: &links.registry,
-                generation: links.generation,
-                read_stop: &links.read_stop,
-                pending_acks: links.shared.pending_acks(),
-                will_on_drop: links.will_on_drop.as_deref(),
-            },
-            read_done,
-            outcome,
-        )
-        .await
+        match outcome {
+            WriteOutcome::Shutdown => {
+                let graceful = GracefulDisconnectCtx {
+                    control_rx: &mut self.control_rx,
+                    waiters: &mut self.waiters,
+                    publish_waiters: &mut self.publish_waiters,
+                    inflight: &mut self.inflight,
+                    flush_budget: links.graceful_disconnect_timeout,
+                    ping,
+                    command_rx,
+                    publish_limits: links.publish_limits,
+                    subscription_registry: &links.registry,
+                    generation: links.generation,
+                    read_stop: &links.read_stop,
+                    pending_acks: links.shared.pending_acks(),
+                    will_on_drop: links.will_on_drop.as_deref(),
+                };
+                graceful_disconnect(framed, graceful, read_done).await
+            }
+            WriteOutcome::BrokerViolation(error) => {
+                send_disconnect_best_effort(framed, DisconnectReason::ProtocolError).await;
+                links.shared.pending_acks().close();
+                self.finish(WriteOutcome::Protocol(error))
+            }
+            other => {
+                // The connection is gone (a write failed, the session was cancelled mid-flush):
+                // acknowledgements the read task already queued still complete their requests.
+                if matches!(other, WriteOutcome::Transport(_) | WriteOutcome::Cancelled) {
+                    let _ = self.apply_queued_acks();
+                }
+                self.finish(other)
+            }
+        }
     }
 }
 
@@ -1180,7 +1145,6 @@ where
 /// Control messages are prioritized over application commands.
 /// Biased `select!` order: `shutdown_notify` and session `cancel` before the keep-alive
 /// tick so graceful DISCONNECT / cancel are not displaced by a PINGRESP watchdog kill.
-/// Encode + flush use the write half's dedicated [`crate::codec::V5Codec`].
 ///
 /// `read_done` completes when the paired read task exits; graceful shutdown drains inbound
 /// PUBACKs until then, then sends DISCONNECT.
@@ -1425,59 +1389,6 @@ where
         .await
 }
 
-/// Fail waiters for `outcome` and return it (exit helper for the write loop).
-fn finish_write_outcome(
-    waiters: &mut SubUnsubWaiters,
-    publish_waiters: &mut PublishWaiters,
-    inflight: &mut InflightPots,
-    outcome: WriteOutcome,
-) -> WriteOutcome {
-    fail_waiters_for_outcome(waiters, publish_waiters, inflight, &outcome);
-    outcome
-}
-
-/// Hot-path flush/send abort: `Shutdown` means `shutdown_notify` won — enter graceful
-/// DISCONNECT (same as the top-level notify arm). `Cancelled` and other outcomes finish
-/// waiters and exit without DISCONNECT.
-async fn finish_hot_path_write_outcome<W>(
-    framed: &mut FramedWrite<W, V5Codec>,
-    graceful: GracefulDisconnectCtx<'_>,
-    read_done: oneshot::Receiver<()>,
-    outcome: WriteOutcome,
-) -> WriteOutcome
-where
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    match outcome {
-        WriteOutcome::Shutdown => graceful_disconnect(framed, graceful, read_done).await,
-        WriteOutcome::BrokerViolation(error) => {
-            send_disconnect_best_effort(framed, DisconnectReason::ProtocolError).await;
-            graceful.pending_acks.close();
-            finish_write_outcome(
-                graceful.waiters,
-                graceful.publish_waiters,
-                graceful.inflight,
-                WriteOutcome::Protocol(error),
-            )
-        }
-        other => {
-            // The connection is gone (a write failed, the session was cancelled mid-flush):
-            // acknowledgements the read task already queued still complete their requests.
-            if matches!(other, WriteOutcome::Transport(_) | WriteOutcome::Cancelled) {
-                let _ = apply_queued_acks(
-                    graceful.control_rx,
-                    graceful.waiters,
-                    graceful.publish_waiters,
-                    graceful.inflight,
-                    graceful.subscription_registry,
-                    graceful.generation,
-                );
-            }
-            finish_write_outcome(graceful.waiters, graceful.publish_waiters, graceful.inflight, other)
-        }
-    }
-}
-
 /// Test-only synchronization gate for verifying that pending inbound PUBACKs flush before DISCONNECT.
 #[cfg(test)]
 pub(crate) mod shutdown_test_hook {
@@ -1489,9 +1400,9 @@ pub(crate) mod shutdown_test_hook {
     /// Pause points around the write-task Shutdown arm.
     #[derive(Debug, Default)]
     pub(crate) struct Gate {
-        /// Signalled when the write task enters `ClientCommand::Shutdown`.
+        /// Signalled when the write task enters `graceful_disconnect`.
         pub entered: Notify,
-        /// Test notifies this after queuing a late `AckInboundPublish`.
+        /// Test notifies this after queuing a late inbound PUBACK (`AcksPending`).
         pub release: Notify,
     }
 

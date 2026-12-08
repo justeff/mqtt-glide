@@ -12,27 +12,19 @@ use crate::error::{ClientError, ProtocolError};
 
 use super::{CarriedPublish, PublishWaiters, SubUnsubWaiters, WriteOutcome};
 
-/// Returns whether an ACK bound to `ack_generation` should complete waiters for `current`.
-///
-/// Shared by PUBACK, SUBACK, and UNSUBACK. Late ACKs from a prior connection generation are
-/// discarded.
-pub(crate) fn ack_generation_applies(current: Generation, ack_generation: Generation) -> bool {
-    current.accepts(ack_generation)
-}
-
 /// Completes an outbound publish waiter when `ack_generation` matches the write task generation.
 ///
 /// Stale-generation ACKs are ignored (waiter left pending; packet id not released).
 /// Unknown / duplicate packet ids (no waiter) are ignored.
 /// A closed oneshot (caller cancelled) still consumes the PUBACK and frees the packet id.
-pub(crate) fn complete_publish_ack(
+pub(super) fn complete_publish_ack(
     waiters: &mut PublishWaiters,
     inflight: &mut InflightPots,
     write_generation: Generation,
     ack_generation: Generation,
     ack: PublishAck,
 ) {
-    if !ack_generation_applies(write_generation, ack_generation) {
+    if !write_generation.accepts(ack_generation) {
         return;
     }
     let Some(entry) = waiters.by_id.remove(&ack.packet_id) else {
@@ -87,7 +79,7 @@ pub(super) fn complete_subscribe_ack(
     ack_generation: Generation,
     ack: SubscribeAck,
 ) -> Result<(), WriteOutcome> {
-    if !ack_generation_applies(write_generation, ack_generation) {
+    if !write_generation.accepts(ack_generation) {
         return Ok(());
     }
     let packet_id = ack.packet_id;
@@ -159,7 +151,7 @@ pub(super) fn complete_unsubscribe_ack(
     ack_generation: Generation,
     ack: UnsubscribeAck,
 ) -> Result<(), WriteOutcome> {
-    if !ack_generation_applies(write_generation, ack_generation) {
+    if !write_generation.accepts(ack_generation) {
         return Ok(());
     }
     let packet_id = ack.packet_id;
@@ -223,7 +215,7 @@ pub(super) fn fail_waiters_for_outcome(
     outcome: &WriteOutcome,
 ) {
     // Connection loss: hand over what is still owed to the next connection. Unacknowledged
-    // QoS-1 publishes are session state only when the session is resumable ([MQTT-4.1]);
+    // QoS-1 publishes are session state only when the session is resumable (§4.1);
     // never-sent publishes always go (like ones issued during the reconnect backoff).
     if matches!(
         outcome,

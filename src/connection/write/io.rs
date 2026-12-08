@@ -96,7 +96,7 @@ pub(super) async fn graceful_disconnect<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    // Test hook: pause inside Shutdown so a late AckInboundPublish can be
+    // Test hook: pause inside the shutdown so a late inbound PUBACK (`AcksPending`) can be
     // queued on control before DISCONNECT is sent (drain-before-close).
     #[cfg(test)]
     if let Some(gate) = super::shutdown_test_hook::take() {
@@ -121,8 +121,8 @@ where
         will_on_drop,
     } = ctx;
 
-    // Unless the read task reports a packet it could not accept.
-    // Fixed by now: only the write loop records one.
+    // A protocol DISCONNECT the read task asked for keeps its reason; only the write loop
+    // records one, so it is settled by now.
     let owed = pending_acks.owed_disconnect();
     let mut disconnect_reason = owed.unwrap_or_else(|| {
         crate::connection::closing_reason(will_on_drop.is_some_and(|dropped| dropped.load(Ordering::Acquire)))
@@ -148,52 +148,56 @@ where
         drain_queued_commands(framed, command_rx, inflight, publish_waiters, publish_limits).await?;
         flush_writes(framed, flush_abort).await?;
 
+        let mut targets = AckTargets {
+            waiters: &mut *waiters,
+            publish_waiters: &mut *publish_waiters,
+            inflight: &mut *inflight,
+            subscription_registry,
+            generation,
+        };
         let mut read_finished = false;
-        while !publish_waiters.by_id.is_empty() || publish_waiters.waiting_for_window() > 0 || waiters.have_callers() {
+        while !targets.publish_waiters.by_id.is_empty()
+            || targets.publish_waiters.waiting_for_window() > 0
+            || targets.waiters.have_callers()
+        {
             tokio::select! {
                 biased;
                 msg = control_rx.recv() => match msg {
-                    Some(ControlMessage::PublishAck { ack, generation: ack_generation }) => {
-                        complete_publish_ack(publish_waiters, inflight, generation, ack_generation, ack);
-                        super::commands::send_parked_publishes(framed, inflight, publish_waiters, flush_abort).await?;
-                        flush_writes(framed, flush_abort).await?;
-                    }
-                    Some(ControlMessage::PublishAcks { acks, generation: ack_generation }) => {
-                        for ack in acks {
-                            complete_publish_ack(publish_waiters, inflight, generation, ack_generation, ack);
-                        }
-                        super::commands::send_parked_publishes(framed, inflight, publish_waiters, flush_abort).await?;
-                        flush_writes(framed, flush_abort).await?;
-                    }
                     Some(ControlMessage::AcksPending) => {
                         pending_acks.feed(framed, None)?;
                         flush_writes(framed, flush_abort).await?;
                     }
-                    Some(ControlMessage::SubscribeAck { ack, generation: ack_generation }) => {
-                        if complete_subscribe_ack(waiters, inflight, subscription_registry, generation, ack_generation, ack).is_err() {
-                            disconnect_reason = DisconnectReason::ProtocolError;
-                            break;
-                        }
-                    }
-                    Some(ControlMessage::UnsubscribeAck { ack, generation: ack_generation }) => {
-                        if complete_unsubscribe_ack(waiters, inflight, subscription_registry, generation, ack_generation, ack).is_err() {
-                            disconnect_reason = DisconnectReason::ProtocolError;
-                            break;
-                        }
-                    }
                     // A re-authentication still running on the read task: its answer goes out,
                     // or the broker's next challenge would never come and the exchange time out.
-                    Some(ControlMessage::Auth(auth)) => {
-                        send_auth(framed, *auth, flush_abort).await?;
-                    }
-                    // The read task saw a protocol violation: nothing more will be acknowledged.
-                    Some(ControlMessage::ProtocolDisconnect(reason)) => {
-                        disconnect_reason = reason;
-                        break;
+                    Some(ControlMessage::Auth(auth)) => send_auth(framed, *auth, flush_abort).await?,
+                    Some(message) => {
+                        let frees_slots =
+                            matches!(message, ControlMessage::PublishAck { .. } | ControlMessage::PublishAcks { .. });
+                        match targets.apply(message) {
+                            // While draining, a freed slot still sends the publishes parked behind it.
+                            Ok(None) if frees_slots => {
+                                super::commands::send_parked_publishes(
+                                    framed,
+                                    &mut *targets.inflight,
+                                    &mut *targets.publish_waiters,
+                                    flush_abort,
+                                )
+                                .await?;
+                                flush_writes(framed, flush_abort).await?;
+                            }
+                            Ok(None) => {}
+                            // The read task saw a protocol violation: nothing more will be acknowledged.
+                            Ok(Some(reason)) => {
+                                disconnect_reason = reason;
+                                break;
+                            }
+                            Err(_) => {
+                                disconnect_reason = DisconnectReason::ProtocolError;
+                                break;
+                            }
+                        }
                     }
                     None => break,
-                    #[allow(unreachable_patterns, reason = "covers test-only control variants")]
-                    Some(_) => {}
                 },
                 _ = async {
                     match ping.as_mut() {
@@ -203,9 +207,8 @@ where
                 } => {
                     send_packet(framed, Packet::PingRequest, flush_abort).await?;
                 }
-                result = &mut read_done, if !read_finished => {
-                    // Peer closed / read failed: no PUBACK can arrive any more.
-                    let _ = result;
+                // Peer closed / read failed: no PUBACK can arrive any more.
+                _ = &mut read_done => {
                     read_finished = true;
                     break;
                 }
@@ -214,13 +217,6 @@ where
 
         read_stop.cancel();
         let read_done = (!read_finished).then_some(&mut read_done);
-        let mut targets = AckTargets {
-            waiters: &mut *waiters,
-            publish_waiters: &mut *publish_waiters,
-            inflight: &mut *inflight,
-            subscription_registry,
-            generation,
-        };
         drain_inbound_publish_acks_until_read_done(
             framed,
             control_rx,
@@ -506,10 +502,7 @@ pub(super) fn apply_queued_acks(
     broken.map_or(Ok(disconnect), Err)
 }
 
-/// Feeds a success PUBACK without flushing (caller coalesces + flushes).
-///
-/// Uses [`encode_publish_ack`] into the write buffer — same pattern as [`feed_publish`] /
-/// [`encode_publish`] (no `Packet` / `FramedWrite::feed`).
+/// Encodes a success PUBACK into the write buffer without flushing.
 pub(crate) fn feed_inbound_publish_ack<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     packet_id: NonZeroU16,
@@ -547,7 +540,7 @@ where
 /// Drains ready coalesceable control up to the adaptive I/O batch, then yields.
 ///
 /// Returns a deferred non-coalesceable message if one was dequeued past the batch.
-pub(super) async fn drain_ready_control_coalesce<W>(
+async fn drain_ready_control_coalesce<W>(
     ctx: &mut ControlCoalesceCtx<'_, W>,
     mut fed_publish_acks: usize,
 ) -> Result<Option<ControlMessage>, WriteOutcome>
@@ -606,8 +599,6 @@ where
                     ack,
                 )?;
             }
-            #[cfg(test)]
-            Ok(ControlMessage::StubExitRead) => {}
             Ok(other) => return Ok(Some(other)),
             Err(mpsc::error::TryRecvError::Empty) => break,
             Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -654,7 +645,7 @@ where
 }
 
 /// Handles a control message that could not be coalesced with inbound PUBACKs.
-pub(super) async fn handle_deferred_control<W>(
+async fn handle_deferred_control<W>(
     control: ControlMessage,
     framed: &mut FramedWrite<W, V5Codec>,
     flush_abort: FlushAbort<'_>,
@@ -666,16 +657,7 @@ where
 {
     match control {
         #[cfg(test)]
-        ControlMessage::StubExitWrite => Some(WriteOutcome::StubExit),
-        #[cfg(test)]
         ControlMessage::PingReq => send_packet(framed, Packet::PingRequest, flush_abort).await.err(),
-        #[cfg(test)]
-        ControlMessage::Disconnect => {
-            match send_packet(framed, Packet::Disconnect(Disconnect::default()), flush_abort).await {
-                Ok(()) => Some(WriteOutcome::Shutdown),
-                Err(outcome) => Some(outcome),
-            }
-        }
         ControlMessage::ProtocolDisconnect(reason) => {
             if let Err(outcome) = send_protocol_disconnect(framed, reason, flush_abort, pending_acks).await {
                 return Some(outcome);
@@ -700,8 +682,6 @@ where
         | ControlMessage::UnsubscribeAck { .. }
         | ControlMessage::PublishAck { .. }
         | ControlMessage::PublishAcks { .. } => None,
-        #[cfg(test)]
-        ControlMessage::StubExitRead => None,
     }
 }
 
@@ -807,7 +787,7 @@ where
     Ok(())
 }
 
-/// Encodes and immediately flushes (PING / DISCONNECT / SUBSCRIBE / UNSUBSCRIBE).
+/// Encodes and immediately flushes (PINGREQ, DISCONNECT, AUTH).
 pub(super) async fn send_packet<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     packet: Packet,
@@ -885,12 +865,10 @@ where
     flush_writes(framed, flush_abort).await
 }
 
-/// Encodes a PUBLISH into the write buffer without flushing (caller coalesces + flushes).
-///
-/// Topic / delivery checks live in [`encode_publish`]; map failures with
+/// Encodes a PUBLISH into the write buffer without flushing, using a Topic Alias when this
+/// connection has aliasing enabled; the alias binding is recorded only after a successful
+/// encode. Topic and delivery checks live in [`encode_publish`]; map failures with
 /// [`finish_publish_encode_error`] so bad topics stay `Invalid` (session alive).
-/// Encodes a PUBLISH into the write buffer, using a Topic Alias when this connection has
-/// aliasing enabled. The alias binding is recorded only after a successful encode.
 pub(super) fn feed_publish<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     aliases: &mut crate::connection::topic_alias::OutboundTopicAliases,

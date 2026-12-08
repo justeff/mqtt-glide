@@ -97,26 +97,14 @@ where
     pub(super) caller_turn: &'a mut CallerTurn,
 }
 
-/// Result of [`dispatch_client_command`].
-pub(super) enum CommandDispatch {
-    /// Keep running the write loop.
-    Continue,
-    /// Caller should run [`graceful_disconnect`] (keeps shutdown ownership in `run`).
-    #[cfg(test)]
-    GracefulShutdown,
-}
-
 /// Dispatches one application command.
 ///
-/// Used by the main `command_rx.recv()` path and for deferred commands after publish coalesce.
-/// When `coalesce_publishes` is true, a leading [`ClientCommand::Publish`] drains further ready
-/// PUBLISHes into the same TCP write; any deferred non-coalesceable command is handled with
-/// `coalesce_publishes = false` (including defensive Publish → [`handle_publish`]).
+/// A leading [`ClientCommand::Publish`] drains further ready PUBLISHes into the same TCP write;
+/// the command that ended the drain is dispatched after the flush.
 pub(super) async fn dispatch_client_command<W>(
     cmd: ClientCommand,
     ctx: &mut CommandDispatchCtx<'_, W>,
-    coalesce_publishes: bool,
-) -> Result<CommandDispatch, WriteOutcome>
+) -> Result<(), WriteOutcome>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
@@ -139,9 +127,6 @@ where
             },
             ctx.publish_limits,
         )?;
-        if !coalesce_publishes {
-            return Ok(CommandDispatch::Continue);
-        }
         // Coalesce further ready PUBLISHes into the same TCP write.
         let deferred = drain_ready_publishes(ctx, 1).await?;
         if let Err(outcome) = flush_writes(ctx.framed, ctx.flush_abort).await {
@@ -152,7 +137,7 @@ where
         }
         match deferred {
             Some(deferred_cmd) => deferred_cmd,
-            None => return Ok(CommandDispatch::Continue),
+            None => return Ok(()),
         }
     } else {
         cmd
@@ -182,18 +167,18 @@ fn fail_unsent(cmd: ClientCommand, outcome: &WriteOutcome) {
 }
 
 /// Handles a command that is not mid-publish-coalesce (direct recv or deferred after drain).
-pub(super) async fn dispatch_deferred_or_direct_command<W>(
+async fn dispatch_deferred_or_direct_command<W>(
     cmd: ClientCommand,
     ctx: &mut CommandDispatchCtx<'_, W>,
-) -> Result<CommandDispatch, WriteOutcome>
+) -> Result<(), WriteOutcome>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     match cmd {
         #[cfg(test)]
-        ClientCommand::Shutdown => Ok(CommandDispatch::GracefulShutdown),
+        ClientCommand::Shutdown => Err(WriteOutcome::Shutdown),
         #[cfg(test)]
-        ClientCommand::Noop => Ok(CommandDispatch::Continue),
+        ClientCommand::Noop => Ok(()),
         ClientCommand::Publish {
             message,
             qos,
@@ -214,7 +199,7 @@ where
                 },
                 ctx.publish_limits,
             )?;
-            Ok(CommandDispatch::Continue)
+            Ok(())
         }
         #[cfg(test)]
         // Test-only: no inflight pot alloc — not the production packet-ID ownership model.
@@ -222,7 +207,7 @@ where
             if !reply.is_closed() {
                 ctx.publish_waiters.insert(packet_id, reply);
             }
-            Ok(CommandDispatch::Continue)
+            Ok(())
         }
         #[cfg(test)]
         // Test-only: no inflight pot alloc — not the production packet-ID ownership model.
@@ -238,7 +223,7 @@ where
                     ),
                 );
             }
-            Ok(CommandDispatch::Continue)
+            Ok(())
         }
         #[cfg(test)]
         // Test-only: no inflight pot alloc — not the production packet-ID ownership model.
@@ -249,14 +234,14 @@ where
                     PendingUnsubscribe::new(reply, vec![ByteString::from_static("test/waiter")]),
                 );
             }
-            Ok(CommandDispatch::Continue)
+            Ok(())
         }
         ClientCommand::Subscribe { filters, id, reply } => {
             if id.is_some() && !ctx.subscription_identifiers_available {
                 let _ = reply.send(Err(ClientError::Invalid(
                     "broker does not support Subscription Identifiers (CONNACK)".into(),
                 )));
-                return Ok(CommandDispatch::Continue);
+                return Ok(());
             }
             handle_subscribe(
                 ctx.framed,
@@ -267,11 +252,11 @@ where
                 ctx.flush_abort,
             )
             .await?;
-            Ok(CommandDispatch::Continue)
+            Ok(())
         }
         ClientCommand::Unsubscribe { filters, reply } => {
             handle_unsubscribe(ctx.framed, ctx.inflight, ctx.waiters, filters, reply, ctx.flush_abort).await?;
-            Ok(CommandDispatch::Continue)
+            Ok(())
         }
     }
 }
@@ -287,13 +272,12 @@ where
     // Not sized from Receive Maximum: that is the *inbound* window, which says nothing about how
     // many outbound publishes may share a write. The drain awaits only for the soft flush and
     // the callers' turn, so the cap only bounds how long control and keep-alive wait behind a burst.
-    let batch = MAX_IO_BATCH;
     let mut since_flush = 0;
     // One turn for the woken callers per drain, when the channel first runs empty.
     let mut let_callers_in = true;
     for _ in 0..MAX_READY_DRAIN {
         // Full parked queue: leave further commands in the bounded channel.
-        if fed_publishes >= batch || ctx.publish_waiters.parked_full() {
+        if fed_publishes >= MAX_IO_BATCH || ctx.publish_waiters.parked_full() {
             break;
         }
         match ctx.command_rx.try_recv() {
@@ -695,21 +679,12 @@ pub(super) fn validate_subscribe_request(filters: &[(ByteString, SubscriptionOpt
         return Err(ClientError::Invalid("subscribe requires at least one filter".into()));
     }
     for (filter, options) in filters {
-        if filter.is_empty() {
-            return Err(ClientError::Invalid(
-                "topic filter must be at least one character".into(),
-            ));
-        }
         // A UTF-8 Encoded String carries at most 65 535 bytes (§1.5.4); checked here, not
         // only by the encoder, so a filter answered locally cannot hide it.
         if filter.len() > usize::from(u16::MAX) {
             return Err(ClientError::Invalid("topic filter is longer than 65 535 bytes".into()));
         }
-        if topic_filter_bytes_invalid(filter.as_bytes()) || crate::codec::utf8_disallowed(filter) {
-            return Err(ClientError::Invalid(
-                "topic filter does not meet MQTT topic filter rules".into(),
-            ));
-        }
+        validate_filter(filter)?;
         // The broker delivers at most the granted subscription QoS; inbound QoS 2 is not
         // supported and would kill the session on the first matching message.
         if options.qos == QoS::ExactlyOnce {
@@ -735,23 +710,26 @@ pub(super) fn validate_unsubscribe_request(filters: &[ByteString]) -> Result<(),
     if filters.is_empty() {
         return Err(ClientError::Invalid("unsubscribe requires at least one filter".into()));
     }
-    for filter in filters {
-        if filter.is_empty() {
-            return Err(ClientError::Invalid(
-                "topic filter must be at least one character".into(),
-            ));
-        }
-        if topic_filter_bytes_invalid(filter.as_bytes()) || crate::codec::utf8_disallowed(filter) {
-            return Err(ClientError::Invalid(
-                "topic filter does not meet MQTT topic filter rules".into(),
-            ));
-        }
+    filters.iter().try_for_each(validate_filter)
+}
+
+/// A filter of at least one character that keeps the topic filter rules.
+fn validate_filter(filter: &ByteString) -> Result<(), ClientError> {
+    if filter.is_empty() {
+        return Err(ClientError::Invalid(
+            "topic filter must be at least one character".into(),
+        ));
+    }
+    if topic_filter_bytes_invalid(filter.as_bytes()) || crate::codec::utf8_disallowed(filter) {
+        return Err(ClientError::Invalid(
+            "topic filter does not meet MQTT topic filter rules".into(),
+        ));
     }
     Ok(())
 }
 
 /// Parses `$share/{ShareName}/{filter}` and validates ShareName + non-empty filter rest.
-pub(super) fn validate_shared_subscription_filter(filter: &str) -> Result<(), ClientError> {
+fn validate_shared_subscription_filter(filter: &str) -> Result<(), ClientError> {
     const PREFIX: &str = "$share/";
     let rest = filter
         .strip_prefix(PREFIX)
@@ -877,7 +855,7 @@ pub(super) fn finish_publish_encode_error(
 }
 
 /// Specific `Invalid` text when [`EncodeError::MalformedPacket`] is due to Topic Name rules.
-pub(super) fn publish_topic_invalid_reason(topic: &str) -> Option<&'static str> {
+fn publish_topic_invalid_reason(topic: &str) -> Option<&'static str> {
     if topic.is_empty() {
         Some("publish topic must not be empty")
     } else if topic.as_bytes().contains(&0) {

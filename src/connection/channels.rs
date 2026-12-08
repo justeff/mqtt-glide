@@ -43,11 +43,6 @@ pub(crate) enum ControlMessage {
     #[cfg(test)]
     #[doc(hidden)]
     PingReq,
-    /// Test hook: graceful disconnect (Reason Code 0x00) via control (prod uses Shutdown / notify).
-    #[cfg(test)]
-    #[doc(hidden)]
-    #[expect(dead_code, reason = "test-only variant; production uses Shutdown / notify")]
-    Disconnect,
     /// DISCONNECT with this reason (Malformed Packet, Protocol Error, …) queued by the read
     /// task before it stops on a bad inbound packet.
     ProtocolDisconnect(DisconnectReason),
@@ -97,16 +92,6 @@ pub(crate) enum ControlMessage {
     /// The read task left PUBACKs in the shared write buffer because the socket was full;
     /// the write task flushes them.
     FlushWrites,
-    /// Test-only hook: no-op control variant (read exit uses the stub-exit mpsc).
-    #[cfg(test)]
-    #[doc(hidden)]
-    #[expect(dead_code, reason = "test-only variant; read exit uses stub-exit mpsc")]
-    StubExitRead,
-    /// Test-only hook: causes the write task to exit so supervision can be verified.
-    #[cfg(test)]
-    #[doc(hidden)]
-    #[expect(dead_code, reason = "test-only variant; supervision tests use stub-exit mpsc")]
-    StubExitWrite,
 }
 
 /// An AUTH for the write task, which notes when it wrote it: the broker's answer is due an

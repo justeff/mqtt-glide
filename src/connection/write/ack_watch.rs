@@ -52,7 +52,10 @@ impl HoldUp {
         let stalled = handoff.is_stalled();
         let events = handoff.events();
         let handoff_waited = std::mem::replace(&mut self.seen_handoff, events) != events;
-        let flush_waited = super::peer_drained_socket(blocked_progress, &mut self.seen_progress);
+        // A flush found the socket full and got bytes out since the last look: the broker's TCP
+        // acknowledged data, so the broker is alive.
+        let progress = blocked_progress.load(std::sync::atomic::Ordering::Relaxed);
+        let flush_waited = std::mem::replace(&mut self.seen_progress, progress) != progress;
         // Busy the whole interval without once reading the socket dry (an inline handler that
         // blocks, a long backlog): an answer may sit unread in it.
         let (reading_idle, drained) = handoff.reading_state();
