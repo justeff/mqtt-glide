@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use mqtt_glide::{
-    AppError, ClientId, ConnectOptions, ConnectionOutcome, InboundMessage, MqttClient, Publish, QoS, ReconnectPolicy,
-    SessionPhase,
+    ClientError, ClientId, ConnectOptions, ConnectionOutcome, InboundMessage, MqttClient, Publish, QoS,
+    ReconnectPolicy, SessionPhase,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
@@ -107,7 +107,7 @@ async fn burst_with_fault(
     count: u32,
     inject_after: u32,
     inject: impl FnOnce(),
-) -> Vec<Result<(), AppError>> {
+) -> Vec<Result<(), ClientError>> {
     let mut inject = Some(inject);
     let mut completions = Vec::with_capacity(count as usize);
     for i in 0..count {
@@ -121,7 +121,7 @@ async fn burst_with_fault(
     }
     let mut results = Vec::with_capacity(completions.len());
     for completion in completions {
-        results.push(completion.wait().await.map(drop).map_err(AppError::from));
+        results.push(completion.wait().await.map(drop).map_err(ClientError::from));
     }
     results
 }
@@ -194,7 +194,7 @@ async fn reset_mid_burst_clean_session_reports_truthfully() {
         .collect();
     for result in &results {
         assert!(
-            matches!(result, Ok(()) | Err(AppError::ConnectionLost)),
+            matches!(result, Ok(()) | Err(ClientError::ConnectionLost)),
             "only ConnectionLost may fail a publish here: {result:?}"
         );
     }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use mqtt_glide::testing::{FaultProxy, PubAck, TestBroker};
 use mqtt_glide::{
-    AppError, ClientBuilder, ConnectAckReason, Delivery, MqttClient, PublishAckReason, QoS, StandardReconnectPolicy,
+    ClientBuilder, ClientError, ConnectAckReason, Delivery, MqttClient, PublishAckReason, QoS, StandardReconnectPolicy,
 };
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -86,7 +86,7 @@ async fn a_rejected_publish_says_so_and_is_not_kept() {
         .expect_err("rejected");
     assert_eq!(error.delivery, Delivery::Rejected);
     assert!(!error.may_have_been_delivered());
-    let AppError::PublishRejected(rejection) = &error.error else {
+    let ClientError::PublishRejected(rejection) = &error.error else {
         panic!("expected PublishRejected, got {error:?}");
     };
     assert_eq!(rejection.reason, PublishAckReason::QuotaExceeded);
@@ -117,10 +117,10 @@ async fn a_publish_timed_out_before_the_write_is_never_sent() {
         .qos(QoS::AtLeastOnce)
         .await
         .expect_err("no connection");
-    assert!(matches!(error.error, AppError::PublishTimeout(_)), "{error:?}");
+    assert!(matches!(error.error, ClientError::Timeout(_)), "{error:?}");
     assert_eq!(error.delivery, Delivery::NotSent);
     let error = app.publish("job/stale-qos0", "go").await.expect_err("no connection");
-    assert!(matches!(error.error, AppError::PublishTimeout(_)), "{error:?}");
+    assert!(matches!(error.error, ClientError::Timeout(_)), "{error:?}");
     assert_eq!(error.delivery, Delivery::Unknown);
 
     broker.refuse_connections(None);
@@ -149,7 +149,7 @@ async fn a_publish_timed_out_after_the_write_may_have_been_delivered() {
         .qos(QoS::AtLeastOnce)
         .await
         .expect_err("stalled");
-    assert!(matches!(error.error, AppError::PublishTimeout(_)), "{error:?}");
+    assert!(matches!(error.error, ClientError::Timeout(_)), "{error:?}");
     assert_eq!(error.delivery, Delivery::Unknown);
     assert!(error.may_have_been_delivered());
 

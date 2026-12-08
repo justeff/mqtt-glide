@@ -7,7 +7,7 @@ use bytestring::ByteString;
 
 use crate::client::Password;
 use crate::codec::{Connect, ConnectAck, ConnectAckReason, QoS, WillMessage};
-use crate::error::{AppError, AuthError, ConnectionOutcome, TransportError};
+use crate::error::{AuthError, ConnectionOutcome, TransportError};
 use crate::options::ConnectOptions;
 
 /// Session parameters captured from a successful CONNACK.
@@ -52,7 +52,7 @@ pub struct SessionParams {
     /// broker; it is usually a topic prefix this client may subscribe to.
     ///
     /// ```no_run
-    /// # async fn demo(client: mqtt_glide::MqttClient) -> Result<(), mqtt_glide::AppError> {
+    /// # async fn demo(client: mqtt_glide::MqttClient) -> Result<(), mqtt_glide::ClientError> {
     /// use mqtt_glide::SessionPhase;
     ///
     /// let prefix = match &*client.session_phase().borrow() {
@@ -156,17 +156,17 @@ pub(crate) fn build_connect(options: &ConnectOptions, client_id: &str, credentia
 /// [MQTT-3.1.2-9] Will Topic + Payload present when Will is set (enforced by `Some(WillMessage)`).
 /// [MQTT-3.1.2-12] Will QoS may be 0|1|2 on the wire; this client rejects QoS 2 like PUBLISH.
 /// [MQTT-3.1.3-11] Will Topic MUST be a UTF-8 Topic Name (no wildcards / U+0000 / empty).
-pub(crate) fn validate_will_message(will: &WillMessage) -> Result<(), AppError> {
+pub(crate) fn validate_will_message(will: &WillMessage) -> Result<(), crate::ErrorDetail> {
     if matches!(will.qos, QoS::ExactlyOnce) {
-        return Err(AppError::InvalidRequest("Will QoS 2 is not supported".into()));
+        return Err("Will QoS 2 is not supported".into());
     }
     if let Some(reason) = topic_name_invalid_reason(will.topic.as_ref()) {
-        return Err(AppError::InvalidRequest(format!("will topic: {reason}")));
+        return Err(detail!("will topic: {reason}"));
     }
     if let Some(response_topic) = will.response_topic.as_ref()
         && let Some(reason) = topic_name_invalid_reason(response_topic.as_ref())
     {
-        return Err(AppError::InvalidRequest(format!("will response_topic: {reason}")));
+        return Err(detail!("will response_topic: {reason}"));
     }
     // Everything else the encoder would refuse on every attempt, so a reconnect policy would
     // retry forever: UTF-8 strings without U+0000 ([MQTT-1.5.4-2]) and two-byte lengths (§1.5).
@@ -179,12 +179,12 @@ pub(crate) fn validate_will_message(will: &WillMessage) -> Result<(), AppError> 
     }
     for (field, value) in strings {
         if crate::codec::utf8_disallowed(value) {
-            return Err(AppError::InvalidRequest(format!(
+            return Err(detail!(
                 "{field} must not contain U+0000, control characters or non-characters"
-            )));
+            ));
         }
         if value.len() > MAX_TWO_BYTE_LENGTH {
-            return Err(AppError::InvalidRequest(format!("{field} is longer than 65535 bytes")));
+            return Err(detail!("{field} is longer than 65535 bytes"));
         }
     }
     let binary = [
@@ -193,15 +193,15 @@ pub(crate) fn validate_will_message(will: &WillMessage) -> Result<(), AppError> 
     ];
     for (field, value) in binary {
         if value.is_some_and(|value| value.len() > MAX_TWO_BYTE_LENGTH) {
-            return Err(AppError::InvalidRequest(format!("{field} is longer than 65535 bytes")));
+            return Err(detail!("{field} is longer than 65535 bytes"));
         }
     }
     // Every field fits, but many User Properties can still make the CONNECT too long.
     let len = will.encoded_len();
     if len > MAX_WILL_LEN {
-        return Err(AppError::InvalidRequest(format!(
+        return Err(detail!(
             "will message is {len} bytes, more than a CONNECT can carry ({MAX_WILL_LEN})"
-        )));
+        ));
     }
     Ok(())
 }
@@ -344,7 +344,7 @@ mod tests {
 
     use super::*;
     use crate::codec::{ConnectAck, ConnectAckReason, QoS, RECEIVE_MAX_DEFAULT, WillMessage};
-    use crate::error::AppError;
+
     use crate::options::{ConnectOptions, DEFAULT_RECEIVE_MAXIMUM};
     use crate::tls::TlsConfig;
     use crate::util::{BrokerUrl, ClientId};
@@ -515,7 +515,7 @@ mod tests {
     #[case::long_topic(WillMessage::new("t".repeat(65_536), "p"))]
     #[case::long_payload(WillMessage::new("ok", vec![0u8; 65_536]))]
     fn validate_will_message_rejects_invalid(#[case] will: WillMessage) {
-        assert!(matches!(validate_will_message(&will), Err(AppError::InvalidRequest(_))));
+        assert!(validate_will_message(&will).is_err());
     }
 
     /// 65535 bytes is the longest a two-byte length can carry, so it is still accepted (§1.5.4, §1.5.6).
@@ -541,10 +541,7 @@ mod tests {
         validate_will_message(&fits).expect("fits");
         let too_long = will_with(4_125);
         assert!(too_long.encoded_len() > MAX_WILL_LEN);
-        assert!(matches!(
-            validate_will_message(&too_long),
-            Err(AppError::InvalidRequest(_))
-        ));
+        assert!(validate_will_message(&too_long).is_err());
     }
 
     /// The reserve for everything but the Will is the longest CONNECT the client can send.

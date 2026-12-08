@@ -59,7 +59,7 @@ use crate::client::{
 };
 use crate::codec::InboundMessage;
 use crate::connection::{LifecycleHook, NoopLifecycle, SessionPhase};
-use crate::error::{AppError, ConnectError, ConnectionOutcome, TransportError};
+use crate::error::{ConnectError, ConnectionOutcome, TransportError};
 use crate::inbound_sink::{InboundSink, OnInboundSink};
 use crate::options::ConnectOptions;
 use crate::policies::StandardReconnectPolicy;
@@ -336,6 +336,10 @@ async fn supervise_driver(handle: tokio::task::JoinHandle<Result<(), ConnectionO
     }
 }
 
+fn internal(detail: crate::ErrorDetail) -> ConnectError {
+    ConnectError::Failed(ConnectionOutcome::Fatal(crate::FatalError::Internal(detail)))
+}
+
 async fn wait_until_connected(
     phase: &mut tokio::sync::watch::Receiver<SessionPhase>,
     deadline: Duration,
@@ -346,15 +350,13 @@ async fn wait_until_connected(
         Ok(Ok(guard)) => match &*guard {
             SessionPhase::Connected { .. } => Ok(()),
             SessionPhase::Disconnected(outcome) => Err(ConnectError::from(outcome.clone())),
-            other => Err(ConnectError::Application(AppError::Internal(format!(
+            other => Err(internal(detail!(
                 "unexpected session phase while waiting for Connected: {other:?}"
-            )))),
+            ))),
         },
-        Ok(Err(_)) => Err(ConnectError::Application(AppError::Internal(
-            "session phase watch closed before Connected".into(),
-        ))),
-        Err(_elapsed) => Err(ConnectError::Transport(TransportError::Connection(
-            crate::error::ErrorDetail::timed_out("timed out waiting for Connected"),
+        Ok(Err(_)) => Err(internal("session phase watch closed before Connected".into())),
+        Err(_elapsed) => Err(ConnectError::Failed(ConnectionOutcome::Transport(
+            TransportError::Connection(crate::error::ErrorDetail::timed_out("timed out waiting for Connected")),
         ))),
     }
 }
@@ -646,7 +648,7 @@ mod tests {
         impl ReconnectPolicy for AlwaysReconnect {
             fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &crate::ReconnectContext) -> Option<Duration> {
                 match outcome {
-                    ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
+                    ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Fatal(_) => None,
                     _ => Some(Duration::from_millis(20)),
                 }
             }

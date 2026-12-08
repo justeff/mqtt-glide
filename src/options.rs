@@ -18,7 +18,7 @@ use crate::util::{BrokerUrl, ClientId, HttpProxy};
 /// single-flight / low-concurrency callers. Raise explicitly when keeping many
 /// concurrent `publish().await` (or queued commands) in flight — otherwise the
 /// queue fills: awaited calls wait up to [`ConnectOptions::ack_timeout`] for room
-/// and then fail with [`crate::AppError::Backpressure`], while
+/// and then fail with [`crate::ClientError::Backpressure`], while
 /// [`crate::MqttClient::try_start_publish`] fails at once.
 ///
 /// Used as [`ConnectOptions::command_channel_capacity`] when not overridden.
@@ -289,7 +289,7 @@ impl ConnectOptions {
         self
     }
 
-    /// Reject commands with [`crate::AppError::NotConnected`] while no connection is up
+    /// Reject commands with [`crate::ClientError::NotConnected`] while no connection is up
     /// (connecting, reconnect backoff) instead of queueing them for the next connection.
     /// Commands are taken from the CONNACK on, also while the subscriptions are being restored
     /// and [`crate::MqttClient::is_connected`] is still `false`: they go out at once then.
@@ -502,7 +502,7 @@ impl ConnectOptions {
     ///
     /// The drain sends the queued commands, waits for the `PUBACK`s of outbound QoS 1
     /// publishes, then sends `DISCONNECT`; what is still unacknowledged when the budget
-    /// runs out fails with [`crate::AppError::ConnectionLost`].
+    /// runs out fails with [`crate::ClientError::ConnectionLost`].
     pub fn graceful_disconnect_timeout(mut self, graceful_disconnect_timeout: Duration) -> Self {
         self.graceful_disconnect_timeout = graceful_disconnect_timeout;
         self
@@ -512,7 +512,7 @@ impl ConnectOptions {
     ///
     /// When full, awaited calls ([`crate::MqttClient::publish`], `send`, `subscribe`,
     /// `unsubscribe`, `PublishWindow::push`) wait up to [`Self::ack_timeout`] for room, then
-    /// return [`crate::AppError::Backpressure`]; [`crate::MqttClient::try_start_publish`] fails at
+    /// return [`crate::ClientError::Backpressure`]; [`crate::MqttClient::try_start_publish`] fails at
     /// once. This queue is independent of MQTT **Receive Maximum** (inbound QoS-1 pipelining)
     /// and outbound publish inflight limits.
     ///

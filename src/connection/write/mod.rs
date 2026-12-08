@@ -210,7 +210,7 @@ use self::commands::{
 use crate::codec::PublishAck;
 #[cfg(test)]
 #[allow(unused_imports, reason = "write::tests reaches these through super::*")]
-use crate::error::AppError;
+use crate::error::ClientError;
 #[cfg(test)]
 #[allow(unused_imports, reason = "write::tests reaches these through super::*")]
 use tokio::sync::mpsc;

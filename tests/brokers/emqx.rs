@@ -279,7 +279,10 @@ async fn emqx_scram_connect_reauthentication_and_refusal() {
     let impostor = ScramSha256::new("not-the-password");
     let error = connect_scram(port, &impostor).await.expect_err("wrong password");
     assert!(
-        matches!(error, ConnectError::Auth(AuthError::NotAuthorized)),
+        matches!(
+            error,
+            ConnectError::Failed(mqtt_glide::ConnectionOutcome::Auth(AuthError::NotAuthorized))
+        ),
         "{error:?}"
     );
     assert_eq!(impostor.verified.load(Ordering::SeqCst), 0);

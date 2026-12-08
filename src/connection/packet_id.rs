@@ -17,7 +17,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::num::NonZeroU16;
 
 use crate::BackpressureKind;
-use crate::error::AppError;
+use crate::error::ClientError;
 
 /// Map keyed by Packet Identifier, for the per-packet waiter tables on the write path.
 pub(crate) type PacketIdMap<V> = HashMap<NonZeroU16, V, BuildHasherDefault<PacketIdHasher>>;
@@ -100,9 +100,9 @@ impl InflightPots {
     ///
     /// IDs are chosen from `1..=publish_capacity` only (dense slot table).
     #[allow(clippy::expect_used, reason = "the publish window starts at 1")]
-    pub(crate) fn alloc_publish(&mut self) -> Result<NonZeroU16, AppError> {
+    pub(crate) fn alloc_publish(&mut self) -> Result<NonZeroU16, ClientError> {
         if !self.has_publish_capacity() {
-            return Err(AppError::Backpressure(BackpressureKind::PacketIdentifiers));
+            return Err(ClientError::Backpressure(BackpressureKind::PacketIdentifiers));
         }
         self.ensure_slot_len(usize::from(self.publish_capacity) + 1);
 
@@ -118,7 +118,7 @@ impl InflightPots {
             }
             candidate = Self::next_publish_after(candidate, self.publish_capacity);
         }
-        Err(AppError::Backpressure(BackpressureKind::PacketIdentifiers))
+        Err(ClientError::Backpressure(BackpressureKind::PacketIdentifiers))
     }
 
     /// Claims a specific publish ID carried over from the previous connection of a resumed
@@ -163,7 +163,7 @@ impl InflightPots {
     /// Allocates a Packet Identifier for SUBSCRIBE or UNSUBSCRIBE: above the publish window
     /// when one is free there, inside it only when the space above is exhausted.
     #[allow(clippy::expect_used, reason = "the window and the ids above it start at 1")]
-    pub(crate) fn alloc_subscribe(&mut self) -> Result<NonZeroU16, AppError> {
+    pub(crate) fn alloc_subscribe(&mut self) -> Result<NonZeroU16, ClientError> {
         let above = self.publish_capacity.saturating_add(1);
         if above > self.publish_capacity {
             let span = u16::MAX - above + 1;
@@ -188,7 +188,7 @@ impl InflightPots {
                 return Ok(id);
             }
         }
-        Err(AppError::Backpressure(BackpressureKind::PacketIdentifiers))
+        Err(ClientError::Backpressure(BackpressureKind::PacketIdentifiers))
     }
 
     /// Releases a publish-owned Packet Identifier after PUBACK, encode failure, or session teardown.
@@ -327,7 +327,7 @@ mod tests {
         let mut pots = InflightPots::new(nonzero!(2u16));
         let publish_a = pots.alloc_publish().expect("publish a");
         let publish_b = pots.alloc_publish().expect("publish b");
-        assert!(matches!(pots.alloc_publish(), Err(AppError::Backpressure(_))));
+        assert!(matches!(pots.alloc_publish(), Err(ClientError::Backpressure(_))));
         let subscribe = pots.alloc_subscribe().expect("subscribe must still allocate");
 
         assert_ne!(subscribe, publish_a);
@@ -367,7 +367,7 @@ mod tests {
             pots.alloc_publish().expect("publish");
         }
         assert!(!pots.has_publish_capacity(), "the subscribe holds the last slot");
-        assert!(matches!(pots.alloc_publish(), Err(AppError::Backpressure(_))));
+        assert!(matches!(pots.alloc_publish(), Err(ClientError::Backpressure(_))));
         pots.release_subscribe(subscribe);
         assert!(pots.has_publish_capacity());
         pots.alloc_publish().expect("slot freed by the SUBACK");
@@ -390,7 +390,7 @@ mod tests {
         let id = pots.alloc_publish().expect("publish");
         assert!(pots.publish_contains(id));
         assert!(
-            matches!(pots.alloc_publish(), Err(AppError::Backpressure(_))),
+            matches!(pots.alloc_publish(), Err(ClientError::Backpressure(_))),
             "ID must stay held until definitive completion (PUBACK / encode error / session teardown)"
         );
         pots.release_publish(id);
@@ -408,7 +408,7 @@ mod tests {
         assert_eq!(pots.publish_capacity(), 1);
         let _first = pots.alloc_publish().expect("first");
         assert!(
-            matches!(pots.alloc_publish(), Err(AppError::Backpressure(_))),
+            matches!(pots.alloc_publish(), Err(ClientError::Backpressure(_))),
             "after CONNACK reseed, outbound QoS1 inflight must respect server_receive_maximum"
         );
     }
@@ -420,7 +420,7 @@ mod tests {
             let id = pots.alloc_publish().expect("publish");
             assert!(id.get() <= 4, "publish id {} outside 1..=4", id.get());
         }
-        assert!(matches!(pots.alloc_publish(), Err(AppError::Backpressure(_))));
+        assert!(matches!(pots.alloc_publish(), Err(ClientError::Backpressure(_))));
     }
 
     #[test]
@@ -459,7 +459,7 @@ mod tests {
                     assert_ne!(id, subscribe);
                     allocated += 1;
                 }
-                Err(AppError::Backpressure(_)) => break,
+                Err(ClientError::Backpressure(_)) => break,
                 Err(other) => panic!("unexpected error: {other:?}"),
             }
         }
@@ -570,7 +570,7 @@ mod tests {
         let mut outstanding: Vec<NonZeroU16> = (0..4).map(|_| pots.alloc_publish().expect("alloc")).collect();
         let distinct: HashSet<_> = outstanding.iter().collect();
         assert_eq!(distinct.len(), 4, "four outstanding ids must differ: {outstanding:?}");
-        assert!(matches!(pots.alloc_publish(), Err(AppError::Backpressure(_))));
+        assert!(matches!(pots.alloc_publish(), Err(ClientError::Backpressure(_))));
 
         // Release in a scrambled order, every time with the counter somewhere else.
         for round in 0..12 {

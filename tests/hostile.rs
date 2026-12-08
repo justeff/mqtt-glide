@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use mqtt_glide::testing::{FaultProxy, TestBroker};
 use mqtt_glide::{
-    AppError, BrokerUrl, ClientId, ConnectOptions, Connection, ConnectionOutcome, HttpProxy, InboundMessage,
+    BrokerUrl, ClientError, ClientId, ConnectOptions, Connection, ConnectionOutcome, HttpProxy, InboundMessage,
     InboundSink, MqttClient, NoopLifecycle, OnInboundSink, Publish, QoS, ReconnectPolicy, SessionPhase,
     StandardReconnectPolicy, StaticCredentials, TransportError, connect,
 };
@@ -435,7 +435,7 @@ impl Harness {
 }
 
 fn is_task_join(outcome: &ConnectionOutcome) -> bool {
-    matches!(outcome, ConnectionOutcome::Application(AppError::TaskJoin(_)))
+    matches!(outcome, ConnectionOutcome::Fatal(mqtt_glide::FatalError::Internal(_)))
 }
 
 // ---- Protocol violations after a good handshake ----
@@ -694,7 +694,7 @@ async fn refused_request_keeps_the_session(#[case] request: Request, #[case] tin
         Request::Publish(topic) => within(10, h.client.publish(topic, vec![0u8; 100]).qos(QoS::AtLeastOnce))
             .await
             .map(drop)
-            .map_err(AppError::from),
+            .map_err(ClientError::from),
         Request::Subscribe(filter) => within(10, h.client.subscribe([(filter, QoS::AtLeastOnce)]))
             .await
             .map(drop),
@@ -936,15 +936,15 @@ async fn unacknowledged_requests_resolve_with_timeouts() {
     let mut h = Harness::start(opts, Reconnect::never(), 16);
     h.connected().await;
     let sub = within(10, h.client.subscribe([("a", QoS::AtLeastOnce)])).await;
-    assert!(matches!(sub, Err(AppError::SubscribeAckTimeout(_))), "{sub:?}");
+    assert!(matches!(sub, Err(ClientError::Timeout(_))), "{sub:?}");
     let unsub = within(10, h.client.unsubscribe(["a"])).await;
-    assert!(matches!(unsub, Err(AppError::UnsubscribeAckTimeout(_))), "{unsub:?}");
+    assert!(matches!(unsub, Err(ClientError::Timeout(_))), "{unsub:?}");
     for _ in 0..5 {
         let r = within(10, h.client.publish("t", "x").qos(QoS::AtLeastOnce)).await;
         assert!(
             matches!(
                 &r,
-                Err(e) if matches!(e.error, AppError::PublishTimeout(_) | AppError::Backpressure(_))
+                Err(e) if matches!(e.error, ClientError::Timeout(_) | ClientError::Backpressure(_))
             ),
             "{r:?}"
         );
@@ -1273,7 +1273,7 @@ enum Silent {
 /// returns the driver's result, how long it took and the outcome of every publish.
 async fn shutdown_towards_silent_broker(
     silent: Silent,
-) -> (Result<(), ConnectionOutcome>, Duration, Vec<Result<(), AppError>>) {
+) -> (Result<(), ConnectionOutcome>, Duration, Vec<Result<(), ClientError>>) {
     let (port, broker) = evil(|l| async move {
         let mut p = l.accept().await;
         p.handshake(&[]).await;
@@ -1307,7 +1307,7 @@ async fn shutdown_towards_silent_broker(
     let elapsed = started.elapsed();
     let mut outcomes = Vec::new();
     for c in completions {
-        outcomes.push(within(10, c.wait()).await.map(drop).map_err(AppError::from));
+        outcomes.push(within(10, c.wait()).await.map(drop).map_err(ClientError::from));
     }
     broker.abort();
     assert_no_library_panic();
@@ -1328,7 +1328,7 @@ async fn shutdown_ends_when_the_broker_goes_silent(#[case] silent: Silent) {
     assert!(result.is_ok(), "{result:?}");
     assert!(elapsed < Duration::from_secs(3), "shutdown took {elapsed:?}");
     assert!(
-        outcomes.iter().all(|o| matches!(o, Err(AppError::ConnectionLost))),
+        outcomes.iter().all(|o| matches!(o, Err(ClientError::ConnectionLost))),
         "{outcomes:?}"
     );
 }

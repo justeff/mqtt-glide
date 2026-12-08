@@ -113,7 +113,7 @@ impl ReconnectPolicy for SlowReconnect {
 
 /// Commands queued while the client waits to reconnect are answered when the driver stops,
 /// not dropped: a publish with `ConnectionLost`, a subscribe with `ShuttingDown`. Dropping them
-/// would read as `CommandChannelClosed`, a client that is gone.
+/// would read as `ClientError::Stopped`, a driver that is gone.
 #[tokio::test]
 async fn commands_queued_in_the_backoff_fail_when_shutdown_stops_the_driver() {
     let refused = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -157,14 +157,14 @@ async fn commands_queued_in_the_backoff_fail_when_shutdown_stops_the_driver() {
         matches!(
             publish,
             Err(crate::PublishError {
-                error: AppError::ConnectionLost,
+                error: ClientError::ConnectionLost,
                 ..
             })
         ),
         "{publish:?}"
     );
     let subscribe = timeout(Duration::from_secs(1), subscribe).await.expect("answered");
-    assert!(matches!(subscribe, Err(AppError::ShuttingDown)), "{subscribe:?}");
+    assert!(matches!(subscribe, Err(ClientError::ShuttingDown)), "{subscribe:?}");
 }
 
 /// `shutdown()`, or dropping the last client handle, ends `run()` with `Ok(())` in every phase,
@@ -430,10 +430,7 @@ async fn read_task_exit_cancels_write_and_joins() {
     await_connected(&mut phase).await;
     read_exit.send(()).await.expect("signal read exit");
     let result = run.await.expect("join run task");
-    assert!(matches!(
-        result,
-        Err(ConnectionOutcome::Application(AppError::Internal(_)))
-    ));
+    assert!(matches!(result, Err(ConnectionOutcome::Fatal(FatalError::Internal(_)))));
 }
 
 #[tokio::test]
@@ -444,10 +441,7 @@ async fn write_task_exit_cancels_read_and_joins() {
     await_connected(&mut phase).await;
     write_exit.send(()).await.expect("signal write exit");
     let result = run.await.expect("join run task");
-    assert!(matches!(
-        result,
-        Err(ConnectionOutcome::Application(AppError::Internal(_)))
-    ));
+    assert!(matches!(result, Err(ConnectionOutcome::Fatal(FatalError::Internal(_)))));
 }
 
 /// Read and Write are separate tasks; Write can progress on the control path while Read
@@ -1297,10 +1291,10 @@ async fn command_sender_remains_usable_during_reconnect_backoff() {
     // Close-after-CONNACK is fast: watch may only observe Disconnected (Connected overwritten).
     let _ = await_disconnected(&mut phase).await;
 
-    // During Backoff the shared sender must still accept work (not CommandChannelClosed).
+    // During Backoff the shared sender must still accept work (not `ClientError::Stopped`).
     let send_result = client.try_send_noop();
     assert!(
-        !matches!(send_result, Err(AppError::CommandChannelClosed)),
+        !matches!(send_result, Err(ClientError::Stopped)),
         "command_tx must stay usable during reconnect backoff; got {send_result:?}"
     );
     assert!(

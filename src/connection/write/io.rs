@@ -19,7 +19,7 @@ use crate::connection::subscriptions::SubscriptionRegistry;
 use crate::connection::{
     ClientCommand, CommandReceiver, ControlMessage, ControlReceiver, Generation, StopSignal, io_batch,
 };
-use crate::error::{AppError, ProtocolError, TransportError};
+use crate::error::{ClientError, ProtocolError, TransportError};
 
 use super::acks::{complete_publish_ack, complete_subscribe_ack, complete_unsubscribe_ack, fail_all_waiters};
 use super::{
@@ -70,7 +70,7 @@ pub(super) struct GracefulDisconnectCtx<'a> {
 ///
 /// 1. Send the parked publishes the window has room for, then close the command channel
 ///    and send what is already queued (publishes are encoded or parked; subscribe /
-///    unsubscribe fail with [`AppError::ShuttingDown`]).
+///    unsubscribe fail with [`ClientError::ShuttingDown`]).
 /// 2. Keep processing control while outbound QoS-1 publishes (in flight or parked) await
 ///    their PUBACKs, and SUBSCRIBEs / UNSUBSCRIBEs already sent whose caller still waits
 ///    their acknowledgements. The read task is still running, so inbound messages keep being
@@ -78,7 +78,7 @@ pub(super) struct GracefulDisconnectCtx<'a> {
 /// 3. Stop the read task, flush its last inbound PUBACKs, send DISCONNECT.
 ///
 /// Order on the wire **MUST** be `[…, PubAck*, Disconnect]`. Whatever is still
-/// unacknowledged when the budget runs out fails with [`AppError::ConnectionLost`].
+/// unacknowledged when the budget runs out fails with [`ClientError::ConnectionLost`].
 ///
 /// Socket flushes here **MUST NOT** race `shutdown_notify` or session `cancel`: both are
 /// typically already cancelled when this path runs, so racing either would abort every flush
@@ -239,9 +239,9 @@ where
         subscription_registry,
         generation,
     );
-    fail_all_waiters(waiters, publish_waiters, inflight, &AppError::ConnectionLost);
+    fail_all_waiters(waiters, publish_waiters, inflight, &ClientError::ConnectionLost);
     // What the budget left in the channel was never taken up.
-    crate::connection::channels::fail_queued_commands(command_rx, &AppError::ShuttingDown);
+    crate::connection::channels::fail_queued_commands(command_rx, &ClientError::ShuttingDown);
     match drained {
         Ok(Ok(())) => WriteOutcome::Shutdown,
         // The application asked to end the session: a peer that resets the connection while
@@ -303,10 +303,10 @@ where
                 flush_if_buffer_large(framed, FlushAbort::Graceful).await?;
             }
             ClientCommand::Subscribe { reply, .. } => {
-                let _ = reply.send(Err(AppError::ShuttingDown));
+                let _ = reply.send(Err(ClientError::ShuttingDown));
             }
             ClientCommand::Unsubscribe { reply, .. } => {
-                let _ = reply.send(Err(AppError::ShuttingDown));
+                let _ = reply.send(Err(ClientError::ShuttingDown));
             }
             #[cfg(test)]
             ClientCommand::InsertPublishWaiter { packet_id, reply } if !reply.is_closed() => {
@@ -861,7 +861,7 @@ where
 /// Encodes a PUBLISH into the write buffer without flushing (caller coalesces + flushes).
 ///
 /// Topic / delivery checks live in [`encode_publish`]; map failures with
-/// [`finish_publish_encode_error`] so bad topics stay `InvalidRequest` (session alive).
+/// [`finish_publish_encode_error`] so bad topics stay `Invalid` (session alive).
 /// Encodes a PUBLISH into the write buffer, using a Topic Alias when this connection has
 /// aliasing enabled. The alias binding is recorded only after a successful encode.
 pub(super) fn feed_publish<W>(

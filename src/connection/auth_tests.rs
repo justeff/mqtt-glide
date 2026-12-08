@@ -13,7 +13,7 @@ use crate::auth::{AuthExchange, Authenticator};
 use crate::client::connect;
 use crate::codec::{Auth, AuthReasonCode, ConnectAck, DecodedFrame, DisconnectReason, InboundMessage, Packet, QoS};
 use crate::connection::NoopLifecycle;
-use crate::error::{AppError, AuthError, ConnectionOutcome, ProtocolError, TransportError};
+use crate::error::{AuthError, ClientError, ConnectionOutcome, ProtocolError, TransportError};
 use crate::options::ConnectOptions;
 use crate::util::BrokerUrl;
 
@@ -336,17 +336,14 @@ async fn broker_failing_a_reauthentication_loses_the_connection() {
         let reported = timeout(WAIT, report).await.expect("script").expect("report");
         let result = driver_result(driver).await;
         if answer_with_other_method {
-            assert_eq!(reauthenticated, Err(AppError::ConnectionLost));
+            assert_eq!(reauthenticated, Err(ClientError::ConnectionLost));
             assert_eq!(reported, Ok(DisconnectReason::ProtocolError));
             assert!(
                 matches!(result, Err(ConnectionOutcome::Protocol(ProtocolError::Violation(_)))),
                 "{result:?}"
             );
         } else {
-            assert_eq!(
-                reauthenticated,
-                Err(AppError::ReauthenticationTimeout(Duration::from_millis(200)))
-            );
+            assert_eq!(reauthenticated, Err(ClientError::Timeout(Duration::from_millis(200))));
             assert_eq!(reported, Ok(DisconnectReason::UnspecifiedError));
             assert!(matches!(result, Err(ConnectionOutcome::Transport(_))), "{result:?}");
         }
@@ -459,7 +456,7 @@ async fn reauthentication_answers_go_out_during_the_shutdown_drain() {
     let reauthenticated = reauthenticate.await.expect("join");
     assert_eq!(
         reauthenticated,
-        Err(AppError::ConnectionLost),
+        Err(ClientError::ConnectionLost),
         "the broker never finished it"
     );
     driver_result(driver).await.expect("clean stop");
@@ -546,10 +543,7 @@ async fn reauthentication_times_out_against_a_chatty_broker() {
 
     let started = std::time::Instant::now();
     let reauthenticated = timeout(WAIT, client.reauthenticate()).await.expect("in time");
-    assert_eq!(
-        reauthenticated,
-        Err(AppError::ReauthenticationTimeout(Duration::from_millis(200)))
-    );
+    assert_eq!(reauthenticated, Err(ClientError::Timeout(Duration::from_millis(200))));
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "took {:?}",

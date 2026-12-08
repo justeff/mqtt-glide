@@ -86,7 +86,7 @@ impl StandardReconnectPolicy {
     /// [`ReconnectPolicy::delay_after`] with the random draw (in `0.0..=1.0`) given.
     fn delay_with(&self, outcome: &ConnectionOutcome, ctx: &ReconnectContext, random: f64) -> Option<Duration> {
         match outcome {
-            ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
+            ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Fatal(_) => None,
             ConnectionOutcome::Transport(TransportError::ProxyRefused { status: 407, .. })
                 if ctx.same_in_row >= PROXY_AUTH_ATTEMPTS =>
             {
@@ -155,7 +155,7 @@ impl ReconnectPolicy for StandardReconnectPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::{AppError, AuthError, ProtocolError, ShutdownError};
+    use crate::error::{AuthError, ProtocolError, ShutdownError};
     use rstest::rstest;
 
     const FIRST: Duration = Duration::from_secs(1);
@@ -229,7 +229,7 @@ mod tests {
         let ctx = ReconnectContext::new(1, None);
         for outcome in [
             ConnectionOutcome::Shutdown(ShutdownError::Requested),
-            ConnectionOutcome::Application(AppError::InboundSinkClosed),
+            ConnectionOutcome::Fatal(crate::FatalError::InboundSinkClosed),
         ] {
             assert_eq!(policy().delay_after(&outcome, &ctx), None, "{outcome:?}");
         }

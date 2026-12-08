@@ -44,7 +44,7 @@ pub(crate) struct DelayedReconnect {
 impl ReconnectPolicy for DelayedReconnect {
     fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &crate::ReconnectContext) -> Option<Duration> {
         match outcome {
-            ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
+            ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Fatal(_) => None,
             _ => Some(self.delay),
         }
     }

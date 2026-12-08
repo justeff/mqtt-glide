@@ -18,7 +18,7 @@ use crate::connection::{
     ClientCommand, CommandReceiver, PublishReply, SubscribeReply, UnsubscribeReply,
     validate_publish_against_broker_limits,
 };
-use crate::error::AppError;
+use crate::error::ClientError;
 use crate::util::{is_shared_subscription_filter, validate_share_name};
 
 use super::acks::app_error_from_write_outcome;
@@ -228,7 +228,7 @@ where
         }
         ClientCommand::Subscribe { filters, id, reply } => {
             if id.is_some() && !ctx.subscription_identifiers_available {
-                let _ = reply.send(Err(AppError::InvalidRequest(
+                let _ = reply.send(Err(ClientError::Invalid(
                     "broker does not support Subscription Identifiers (CONNACK)".into(),
                 )));
                 return Ok(CommandDispatch::Continue);
@@ -353,7 +353,7 @@ where
     if publish.qos == QoS::ExactlyOnce {
         publish
             .reply
-            .send(Err(AppError::InvalidRequest("QoS 2 publish is not supported".into())));
+            .send(Err(ClientError::Invalid("QoS 2 publish is not supported".into())));
         return Ok(());
     }
     if let Err(error) =
@@ -376,7 +376,7 @@ where
         };
         if let Err(error) = feed_publish(framed, &mut publish_waiters.aliases, &publish.message, delivery) {
             publish.reply.unclaim_write();
-            return finish_publish_encode_error(Some(publish.reply), &publish.message, error);
+            return finish_publish_encode_error(publish.reply, &publish.message, error);
         }
         publish_waiters.stats.publish_sent(QoS::AtMostOnce);
         publish.reply.send(Ok(PublishResponse::written()));
@@ -457,7 +457,7 @@ where
     if let Err(error) = feed_publish(framed, &mut publish_waiters.aliases, &publish.message, delivery) {
         inflight.release_publish(packet_id);
         publish.reply.unclaim_write();
-        return finish_publish_encode_error(Some(publish.reply), &publish.message, error);
+        return finish_publish_encode_error(publish.reply, &publish.message, error);
     }
     publish_waiters.stats.publish_sent(QoS::AtLeastOnce);
     publish_waiters.insert_sent(packet_id, publish);
@@ -554,7 +554,7 @@ where
     // carry with the same id twice could find it taken, and that publish has nothing to be
     // resent under.
     if !inflight.reserve_publish(entry.packet_id) {
-        entry.reply.send(Err(AppError::ConnectionLost));
+        entry.reply.send(Err(ClientError::ConnectionLost));
         return Ok(());
     }
     if let Some(expiry) = entry.expiry {
@@ -568,7 +568,7 @@ where
     };
     if let Err(error) = feed_publish(framed, &mut publish_waiters.aliases, &entry.message, delivery) {
         inflight.release_publish(entry.packet_id);
-        return finish_publish_encode_error(Some(entry.reply), &entry.message, error);
+        return finish_publish_encode_error(entry.reply, &entry.message, error);
     }
     publish_waiters.stats.publish_resent();
     publish_waiters.insert_resent(
@@ -665,41 +665,37 @@ where
 
 /// Validates subscribe filters before SUBSCRIBE encode
 /// ([MQTT-3.8.3-4], [MQTT-4.7.1-1/2], [MQTT-4.7.3-1/2], [MQTT-4.8.2-1/2]).
-pub(super) fn validate_subscribe_request(filters: &[(ByteString, SubscriptionOptions)]) -> Result<(), AppError> {
+pub(super) fn validate_subscribe_request(filters: &[(ByteString, SubscriptionOptions)]) -> Result<(), ClientError> {
     if filters.is_empty() {
-        return Err(AppError::InvalidRequest(
-            "subscribe requires at least one filter".into(),
-        ));
+        return Err(ClientError::Invalid("subscribe requires at least one filter".into()));
     }
     for (filter, options) in filters {
         if filter.is_empty() {
-            return Err(AppError::InvalidRequest(
+            return Err(ClientError::Invalid(
                 "topic filter must be at least one character".into(),
             ));
         }
         // A UTF-8 Encoded String carries at most 65 535 bytes (§1.5.4); checked here, not
         // only by the encoder, so a filter answered locally cannot hide it.
         if filter.len() > usize::from(u16::MAX) {
-            return Err(AppError::InvalidRequest(
-                "topic filter is longer than 65 535 bytes".into(),
-            ));
+            return Err(ClientError::Invalid("topic filter is longer than 65 535 bytes".into()));
         }
         if topic_filter_bytes_invalid(filter.as_bytes()) || crate::codec::utf8_disallowed(filter) {
-            return Err(AppError::InvalidRequest(
+            return Err(ClientError::Invalid(
                 "topic filter does not meet MQTT topic filter rules".into(),
             ));
         }
         // The broker delivers at most the granted subscription QoS; inbound QoS 2 is not
         // supported and would kill the session on the first matching message.
         if options.qos == QoS::ExactlyOnce {
-            return Err(AppError::InvalidRequest(
+            return Err(ClientError::Invalid(
                 "QoS 2 subscriptions are not supported (use QoS 0 or 1)".into(),
             ));
         }
         if is_shared_subscription_filter(filter) {
             validate_shared_subscription_filter(filter)?;
             if options.no_local {
-                return Err(AppError::InvalidRequest(
+                return Err(ClientError::Invalid(
                     "no_local must not be set on shared subscription filters".into(),
                 ));
             }
@@ -710,20 +706,18 @@ pub(super) fn validate_subscribe_request(filters: &[(ByteString, SubscriptionOpt
 
 /// Validates unsubscribe filters before UNSUBSCRIBE encode
 /// ([MQTT-4.7.1-1/2], [MQTT-4.7.3-1/2]).
-pub(super) fn validate_unsubscribe_request(filters: &[ByteString]) -> Result<(), AppError> {
+pub(super) fn validate_unsubscribe_request(filters: &[ByteString]) -> Result<(), ClientError> {
     if filters.is_empty() {
-        return Err(AppError::InvalidRequest(
-            "unsubscribe requires at least one filter".into(),
-        ));
+        return Err(ClientError::Invalid("unsubscribe requires at least one filter".into()));
     }
     for filter in filters {
         if filter.is_empty() {
-            return Err(AppError::InvalidRequest(
+            return Err(ClientError::Invalid(
                 "topic filter must be at least one character".into(),
             ));
         }
         if topic_filter_bytes_invalid(filter.as_bytes()) || crate::codec::utf8_disallowed(filter) {
-            return Err(AppError::InvalidRequest(
+            return Err(ClientError::Invalid(
                 "topic filter does not meet MQTT topic filter rules".into(),
             ));
         }
@@ -732,17 +726,17 @@ pub(super) fn validate_unsubscribe_request(filters: &[ByteString]) -> Result<(),
 }
 
 /// Parses `$share/{ShareName}/{filter}` and validates ShareName + non-empty filter rest.
-pub(super) fn validate_shared_subscription_filter(filter: &str) -> Result<(), AppError> {
+pub(super) fn validate_shared_subscription_filter(filter: &str) -> Result<(), ClientError> {
     const PREFIX: &str = "$share/";
     let rest = filter
         .strip_prefix(PREFIX)
-        .ok_or_else(|| AppError::InvalidRequest("shared filter must start with $share/".into()))?;
+        .ok_or_else(|| ClientError::Invalid("shared filter must start with $share/".into()))?;
     let (share_name, topic) = rest
         .split_once('/')
-        .ok_or_else(|| AppError::InvalidRequest("shared filter must be $share/{ShareName}/{TopicFilter}".into()))?;
-    validate_share_name(share_name).map_err(|error| AppError::InvalidRequest(error.to_string()))?;
+        .ok_or_else(|| ClientError::Invalid("shared filter must be $share/{ShareName}/{TopicFilter}".into()))?;
+    validate_share_name(share_name).map_err(|error| ClientError::Invalid(crate::ErrorDetail::from_error(error)))?;
     if topic.is_empty() {
-        return Err(AppError::InvalidRequest(
+        return Err(ClientError::Invalid(
             "shared filter topic segment must not be empty".into(),
         ));
     }
@@ -797,7 +791,7 @@ where
 }
 
 /// What the caller of a failed [`send_request`] gets.
-fn request_error(result: &Result<Result<(), AppError>, WriteOutcome>) -> Option<AppError> {
+fn request_error(result: &Result<Result<(), ClientError>, WriteOutcome>) -> Option<ClientError> {
     match result {
         Ok(Ok(())) => None,
         Ok(Err(error)) => Some(error.clone()),
@@ -812,78 +806,52 @@ async fn send_request<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     packet: Packet,
     flush_abort: FlushAbort<'_>,
-) -> Result<Result<(), AppError>, WriteOutcome>
+) -> Result<Result<(), ClientError>, WriteOutcome>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     super::io::flush_before_feed(framed, flush_abort).await?;
     match framed.feed(packet).await {
         Ok(()) => flush_writes(framed, flush_abort).await.map(Ok),
-        Err(EncodeError::OverMaxPacketSize { size, max }) => Ok(Err(AppError::InvalidRequest(format!(
+        Err(EncodeError::OverMaxPacketSize { size, max }) => Ok(Err(ClientError::Invalid(detail!(
             "request exceeds maximum packet size ({size} > {max})"
         )))),
-        Err(EncodeError::InvalidLength) => Ok(Err(AppError::InvalidRequest(
+        Err(EncodeError::InvalidLength) => Ok(Err(ClientError::Invalid(
             "topic filter over 65535 bytes, or a request over 268435455 bytes".into(),
         ))),
         Err(other) => Err(map_encode_error(other)),
     }
 }
 
-/// Replies to the publisher: app mistakes → `InvalidRequest` + keep session; I/O → fatal.
-///
-/// `reply` may be `None` when the caller already dropped the oneshot (QoS 1); packet-id
-/// release is the caller's responsibility before invoking this helper.
+/// Replies to the publisher: app mistakes → `Invalid` + keep session; I/O → fatal. Releasing the
+/// packet id is the caller's job.
 pub(super) fn finish_publish_encode_error(
-    reply: Option<PublishReply>,
+    reply: PublishReply,
     message: &PublishMessage,
     error: EncodeError,
 ) -> Result<(), WriteOutcome> {
-    match error {
-        EncodeError::MalformedPacket => {
-            let detail =
-                publish_topic_invalid_reason(message.topic.as_ref()).unwrap_or("invalid publish packet fields");
-            if let Some(reply) = reply {
-                reply.send(Err(AppError::InvalidRequest(detail.into())));
-            }
-            Ok(())
-        }
-        EncodeError::PacketIdRequired => {
-            if let Some(reply) = reply {
-                reply.send(Err(AppError::InvalidRequest(
-                    "publish packet identifier is required for QoS > 0".into(),
-                )));
-            }
-            Ok(())
-        }
+    let detail = match error {
+        EncodeError::MalformedPacket => publish_topic_invalid_reason(message.topic.as_ref())
+            .unwrap_or("invalid publish packet fields")
+            .into(),
+        EncodeError::PacketIdRequired => "publish packet identifier is required for QoS > 0".into(),
         // A string or binary field over 65535 bytes, or a packet over the Remaining Length
         // limit: this publish cannot be sent, the connection is fine (the encoder wrote nothing).
-        EncodeError::InvalidLength => {
-            if let Some(reply) = reply {
-                reply.send(Err(AppError::InvalidRequest(
-                    "publish field too long: a topic, string or binary property over 65535 bytes, or a packet over 268435455 bytes".into(),
-                )));
-            }
-            Ok(())
-        }
+        EncodeError::InvalidLength => "publish field too long: a topic, string or binary property over 65535 bytes, or a packet over 268435455 bytes".into(),
         EncodeError::OverMaxPacketSize { size, max } => {
-            if let Some(reply) = reply {
-                reply.send(Err(AppError::InvalidRequest(format!(
-                    "publish exceeds maximum packet size ({size} > {max})"
-                ))));
-            }
-            Ok(())
+            detail!("publish exceeds maximum packet size ({size} > {max})")
         }
         other => {
             let outcome = map_encode_error(other);
-            if let Some(reply) = reply {
-                reply.send(Err(app_error_from_write_outcome(&outcome)));
-            }
-            Err(outcome)
+            reply.send(Err(app_error_from_write_outcome(&outcome)));
+            return Err(outcome);
         }
-    }
+    };
+    reply.send(Err(ClientError::Invalid(detail)));
+    Ok(())
 }
 
-/// Specific InvalidRequest text when [`EncodeError::MalformedPacket`] is due to Topic Name rules.
+/// Specific `Invalid` text when [`EncodeError::MalformedPacket`] is due to Topic Name rules.
 pub(super) fn publish_topic_invalid_reason(topic: &str) -> Option<&'static str> {
     if topic.is_empty() {
         Some("publish topic must not be empty")

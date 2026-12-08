@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::codec::{
     Auth, DisconnectReason, PublishAck, PublishMessage, QoS, SubscribeAck, SubscriptionOptions, UnsubscribeAck,
 };
-use crate::error::AppError;
+use crate::error::ClientError;
 
 use super::Generation;
 
@@ -110,13 +110,13 @@ pub(crate) enum ControlMessage {
 }
 
 /// Reply channel for [`ClientCommand::Subscribe`].
-pub(crate) type SubscribeReply = oneshot::Sender<Result<crate::ack::SubscribeResponse, AppError>>;
+pub(crate) type SubscribeReply = oneshot::Sender<Result<crate::ack::SubscribeResponse, ClientError>>;
 
 /// Reply channel for [`ClientCommand::Unsubscribe`].
-pub(crate) type UnsubscribeReply = oneshot::Sender<Result<crate::ack::UnsubscribeResponse, AppError>>;
+pub(crate) type UnsubscribeReply = oneshot::Sender<Result<crate::ack::UnsubscribeResponse, ClientError>>;
 
 /// Completion value of a publish, sent by the write task.
-pub(crate) type PublishResult = Result<crate::ack::PublishResponse, AppError>;
+pub(crate) type PublishResult = Result<crate::ack::PublishResponse, ClientError>;
 
 const QUEUED: u8 = 0;
 const WRITTEN: u8 = 1;
@@ -334,15 +334,15 @@ pub(crate) type CommandSender = mpsc::Sender<ClientCommand>;
 pub(crate) type CommandReceiver = mpsc::Receiver<ClientCommand>;
 
 /// Fails what is still queued once nothing will send it: publishes with
-/// [`AppError::ConnectionLost`], like the unacknowledged ones, and subscribe / unsubscribe
+/// [`ClientError::ConnectionLost`], like the unacknowledged ones, and subscribe / unsubscribe
 /// with `refused`. Dropping them instead would hand every caller
-/// [`AppError::CommandChannelClosed`], which reads as a client that is gone.
-pub(crate) fn fail_queued_commands(command_rx: &mut CommandReceiver, refused: &AppError) {
+/// [`ClientError::Stopped`], which reads as a client that is gone.
+pub(crate) fn fail_queued_commands(command_rx: &mut CommandReceiver, refused: &ClientError) {
     command_rx.close();
     while let Ok(command) = command_rx.try_recv() {
         match command {
             ClientCommand::Publish { reply, .. } => {
-                reply.send(Err(AppError::ConnectionLost));
+                reply.send(Err(ClientError::ConnectionLost));
             }
             ClientCommand::Subscribe { reply, .. } => {
                 let _ = reply.send(Err(refused.clone()));

@@ -56,9 +56,9 @@ async fn mosquitto_mutual_tls_with_a_private_ca() {
     assert!(
         matches!(
             refused,
-            Err(ConnectError::Transport(
+            Err(ConnectError::Failed(mqtt_glide::ConnectionOutcome::Transport(
                 TransportError::Tls(_) | TransportError::Connection(_)
-            ))
+            )))
         ),
         "expected a transport error, got {:?}",
         refused.err()

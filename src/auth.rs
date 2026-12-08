@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use bytestring::ByteString;
 
-use crate::error::{AppError, AuthError};
+use crate::error::AuthError;
 
 /// Enhanced authentication (§4.12): SCRAM, Kerberos or a broker's own scheme, run as a
 /// challenge / response exchange in `AUTH` packets.
@@ -200,20 +200,14 @@ impl SharedAuthenticator {
     }
 
     /// The method must be a non-empty UTF-8 string the encoder can carry (§1.5.4).
-    pub(crate) fn validate(&self) -> Result<(), AppError> {
+    pub(crate) fn validate(&self) -> Result<(), crate::ErrorDetail> {
         let method = self.method.as_bytes();
         if method.is_empty() {
-            Err(AppError::InvalidRequest(
-                "authentication method must not be empty".into(),
-            ))
+            Err("authentication method must not be empty".into())
         } else if crate::codec::utf8_disallowed(&self.method) {
-            Err(AppError::InvalidRequest(
-                "authentication method must not contain U+0000, control characters or non-characters".into(),
-            ))
+            Err("authentication method must not contain U+0000, control characters or non-characters".into())
         } else if method.len() > usize::from(u16::MAX) {
-            Err(AppError::InvalidRequest(
-                "authentication method is longer than 65535 bytes".into(),
-            ))
+            Err("authentication method is longer than 65535 bytes".into())
         } else {
             Ok(())
         }
@@ -283,10 +277,7 @@ mod tests {
             .expect("valid");
         for method in ["", "a\0b"] {
             let shared = SharedAuthenticator::new(Echo(Box::leak(method.to_owned().into_boxed_str())));
-            assert!(
-                matches!(shared.validate(), Err(AppError::InvalidRequest(_))),
-                "{method:?}"
-            );
+            assert!(shared.validate().is_err(), "{method:?}");
         }
         let long: &'static str = Box::leak("m".repeat(65_536).into_boxed_str());
         assert!(SharedAuthenticator::new(Echo(long)).validate().is_err());

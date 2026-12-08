@@ -26,7 +26,7 @@ use crate::codec::{InboundMessage, PublishMessage, PublishProperties, QoS};
 /// ```no_run
 /// use mqtt_glide::{MqttClient, Publish, QoS};
 ///
-/// # async fn demo(client: MqttClient) -> Result<(), mqtt_glide::AppError> {
+/// # async fn demo(client: MqttClient) -> Result<(), mqtt_glide::ClientError> {
 /// // Fluent, awaited directly:
 /// client.publish("sensors/temp", "22.5").qos(QoS::AtLeastOnce).retain(true).await?;
 ///
@@ -47,7 +47,7 @@ pub struct Publish {
 macro_rules! publish_setters {
     () => {
         /// Sets the QoS (default [`QoS::AtMostOnce`]). QoS 2 is rejected when sent
-        /// ([`AppError::InvalidRequest`](crate::AppError::InvalidRequest)).
+        /// ([`ClientError::Invalid`](crate::ClientError::Invalid)).
         #[inline]
         pub fn qos(mut self, qos: QoS) -> Self {
             self.inner_mut().qos = qos;

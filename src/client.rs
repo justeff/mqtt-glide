@@ -19,7 +19,7 @@ use crate::connection::{
     Abandoned, AckDeadlines, ClientCommand, CommandSender, Connection, ConnectionChannels, LifecycleHook,
     PublishTicket, SessionPhase, control_channel_capacity, publish_reply,
 };
-use crate::error::{AppError, AuthError, ConnectError, ConnectionOutcome};
+use crate::error::{AuthError, ClientError, ConnectError, ConnectionOutcome};
 use crate::inbound_sink::InboundSink;
 use crate::options::ConnectOptions;
 use tokio::sync::mpsc::error::TrySendError;
@@ -234,7 +234,7 @@ impl CredentialsProvider for AnonymousCredentials {
 /// impl ReconnectPolicy for FiveTries {
 ///     fn delay_after(&self, outcome: &ConnectionOutcome, ctx: &ReconnectContext) -> Option<Duration> {
 ///         match outcome {
-///             ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
+///             ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Fatal(_) => None,
 ///             _ if ctx.attempt > 5 => None,
 ///             _ => Some(Duration::from_secs(2)),
 ///         }
@@ -397,7 +397,7 @@ impl PublishCompletion {
     /// necessarily flushed or broker-received). QoS 1 completes after the matching PUBACK.
     /// Waits up to the acknowledgement timeout ([`ConnectOptions::ack_timeout`], or the one
     /// set with [`PublishBuilder::ack_timeout`]), then fails with
-    /// [`AppError::PublishTimeout`]. For QoS 1 the
+    /// [`ClientError::Timeout`]. For QoS 1 the
     /// [`PublishError::delivery`](crate::PublishError::delivery) of a timeout says whether the
     /// publish had been written (QoS 0: always `Unknown`); one that had not is never written
     /// afterwards.
@@ -461,7 +461,7 @@ async fn wait_ticket_within(
                         Abandoned::Completed(result) => return completed(result, &ticket),
                     };
                     return Err(PublishError {
-                        error: AppError::PublishTimeout(limit),
+                        error: ClientError::Timeout(limit),
                         delivery,
                     });
                 }
@@ -472,19 +472,19 @@ async fn wait_ticket_within(
     match received {
         Ok(result) => completed(result, &ticket),
         // The driver dropped the publish without an answer (its task ended).
-        Err(_closed) => completed(Err(AppError::CommandChannelClosed), &ticket),
+        Err(_closed) => completed(Err(ClientError::Stopped), &ticket),
     }
 }
 
 /// Turns the write task's answer into the caller's result, classifying a failure.
 fn completed(
-    result: Result<crate::ack::PublishResponse, AppError>,
+    result: Result<crate::ack::PublishResponse, ClientError>,
     ticket: &PublishTicket,
 ) -> Result<crate::ack::PublishResponse, crate::ack::PublishError> {
     use crate::ack::{Delivery, PublishError};
 
     result.map_err(|error| {
-        let delivery = if let AppError::PublishRejected(rejection) = &error {
+        let delivery = if let ClientError::PublishRejected(rejection) = &error {
             // A refused resend says nothing about the first transmission.
             if rejection.resent {
                 Delivery::Unknown
@@ -632,7 +632,7 @@ impl MqttClient {
     /// broker's ACLs allow it to subscribe to; no wildcards and no `$share/` prefix. Responses
     /// on it are routed to the waiting requests and never reach the inbound sink. The
     /// subscription is restored on reconnect like any other.
-    pub async fn requester(&self, response_topic: impl Into<ByteString>) -> Result<crate::Requester, AppError> {
+    pub async fn requester(&self, response_topic: impl Into<ByteString>) -> Result<crate::Requester, ClientError> {
         crate::Requester::subscribe(self, response_topic.into()).await
     }
 
@@ -696,38 +696,38 @@ impl MqttClient {
     ///
     /// # Errors
     ///
-    /// - [`AppError::InvalidRequest`]: no [`ConnectOptions::authenticator`] is set.
-    /// - [`AppError::NotConnected`]: no connection is up; the next one authenticates afresh.
-    /// - [`AppError::Backpressure`]: several re-authentications are waiting already.
-    /// - [`AppError::Auth`]: the authenticator failed, or the broker refused the client
+    /// - [`ClientError::Invalid`]: no [`ConnectOptions::authenticator`] is set.
+    /// - [`ClientError::NotConnected`]: no connection is up; the next one authenticates afresh.
+    /// - [`ClientError::Backpressure`]: several re-authentications are waiting already.
+    /// - [`ClientError::Auth`]: the authenticator failed, or the broker refused the client
     ///   (DISCONNECT 0x87 Not authorized, or 0x8C Bad authentication method as
     ///   [`AuthError::BadAuthenticationMethod`](crate::AuthError::BadAuthenticationMethod)). The connection was
     ///   closed, unless [`Authenticator::start`](crate::Authenticator::start) failed (nothing
     ///   was sent then); the client reconnects per its [`ReconnectPolicy`] and authenticates anew.
-    /// - [`AppError::ReauthenticationTimeout`]: the broker did not answer an AUTH within
+    /// - [`ClientError::Timeout`]: the broker did not answer an AUTH within
     ///   [`ConnectOptions::ack_timeout`]; the connection was closed.
-    /// - [`AppError::ConnectionLost`]: the connection ended otherwise during the exchange.
-    /// - [`AppError::ShuttingDown`]: [`Self::shutdown`] was called.
-    pub async fn reauthenticate(&self) -> Result<(), AppError> {
+    /// - [`ClientError::ConnectionLost`]: the connection ended otherwise during the exchange.
+    /// - [`ClientError::ShuttingDown`]: [`Self::shutdown`] was called.
+    pub async fn reauthenticate(&self) -> Result<(), ClientError> {
         let Some(requests) = &self.reauth else {
-            return Err(AppError::InvalidRequest(
+            return Err(ClientError::Invalid(
                 "re-authentication needs an authenticator (ConnectOptions::authenticator)".into(),
             ));
         };
         if self.handles.shutting_down.load(Ordering::Acquire) {
-            return Err(AppError::ShuttingDown);
+            return Err(ClientError::ShuttingDown);
         }
         // The request belongs to this connection: when it ends, the caller learns at once,
         // not after the next connection came up and dropped the stale request.
         let mut phase = self.phase.clone();
         let generation = match &*phase.borrow_and_update() {
             SessionPhase::Connected { generation, .. } => *generation,
-            _ => return Err(AppError::NotConnected),
+            _ => return Err(ClientError::NotConnected),
         };
         let (reply, answer) = oneshot::channel();
         requests
             .push(generation, reply)
-            .map_err(|_| AppError::Backpressure(crate::BackpressureKind::Reauthentication))?;
+            .map_err(|_| ClientError::Backpressure(crate::BackpressureKind::Reauthentication))?;
         let ended = phase.wait_for(
             |phase| !matches!(phase, SessionPhase::Connected { generation: current, .. } if *current == generation),
         );
@@ -735,8 +735,8 @@ impl MqttClient {
             // The read task answers before the driver publishes the end of the connection,
             // so a broker's refusal still wins over the plain loss.
             biased;
-            answered = answer => answered.unwrap_or(Err(AppError::ConnectionLost)),
-            _ = ended => Err(AppError::ConnectionLost),
+            answered = answer => answered.unwrap_or(Err(ClientError::ConnectionLost)),
+            _ = ended => Err(ClientError::ConnectionLost),
         }
     }
 
@@ -792,25 +792,25 @@ impl MqttClient {
 
     /// Refuses a command before it is queued: shutting down, or disconnected in fail-fast mode.
     #[inline]
-    fn check_accepting(&self) -> Result<(), AppError> {
+    fn check_accepting(&self) -> Result<(), ClientError> {
         if self.handles.shutting_down.load(Ordering::Acquire) {
-            return Err(AppError::ShuttingDown);
+            return Err(ClientError::ShuttingDown);
         }
         // The link, not Connected: while subscriptions are restored, commands go out at once.
         if self.fail_fast_when_disconnected && !self.link_up.load(Ordering::Acquire) {
-            return Err(AppError::NotConnected);
+            return Err(ClientError::NotConnected);
         }
         Ok(())
     }
 
-    /// Sends a command without waiting, mapping a full channel to [`AppError::Backpressure`].
+    /// Sends a command without waiting, mapping a full channel to [`ClientError::Backpressure`].
     #[inline]
-    fn try_send_command(&self, command: ClientCommand) -> Result<(), AppError> {
+    fn try_send_command(&self, command: ClientCommand) -> Result<(), ClientError> {
         self.check_accepting()?;
         // ArcSwap load — no lock across await; sender is only swapped on reconnect.
         self.command_tx.load().try_send(command).map_err(|error| match error {
-            TrySendError::Full(_) => AppError::Backpressure(crate::BackpressureKind::CommandQueue),
-            TrySendError::Closed(_) => AppError::CommandChannelClosed,
+            TrySendError::Full(_) => ClientError::Backpressure(crate::BackpressureKind::CommandQueue),
+            TrySendError::Closed(_) => ClientError::Stopped,
         })
     }
 
@@ -818,9 +818,9 @@ impl MqttClient {
     ///
     /// Fast path is a plain `try_send`. When full, reserves a slot on the current sender;
     /// if that sender closes because the driver swapped it on reconnect, retries on the
-    /// new one. Times out with [`AppError::Backpressure`]. Returns what is left of the timeout
+    /// new one. Times out with [`ClientError::Backpressure`]. Returns what is left of the timeout
     /// for the acknowledgement: one deadline bounds both waits.
-    async fn send_command_within(&self, command: ClientCommand) -> Result<Duration, AppError> {
+    async fn send_command_within(&self, command: ClientCommand) -> Result<Duration, ClientError> {
         match self.try_send_or_return(command)? {
             None => Ok(self.ack_timeout),
             // Boxed so the rare wait state (timer + reserve) does not inflate every
@@ -834,12 +834,12 @@ impl MqttClient {
 
     /// `try_send`, handing the command back when the channel is full.
     #[inline]
-    fn try_send_or_return(&self, command: ClientCommand) -> Result<Option<ClientCommand>, AppError> {
+    fn try_send_or_return(&self, command: ClientCommand) -> Result<Option<ClientCommand>, ClientError> {
         self.check_accepting()?;
         match self.command_tx.load().try_send(command) {
             Ok(()) => Ok(None),
             Err(TrySendError::Full(command)) => Ok(Some(command)),
-            Err(TrySendError::Closed(_)) => Err(AppError::CommandChannelClosed),
+            Err(TrySendError::Closed(_)) => Err(ClientError::Stopped),
         }
     }
 
@@ -850,7 +850,7 @@ impl MqttClient {
         &self,
         command: ClientCommand,
         limit: Option<Duration>,
-    ) -> Result<Option<Duration>, AppError> {
+    ) -> Result<Option<Duration>, ClientError> {
         let deadline = limit.map(crate::util::deadline_after);
         loop {
             let sender = self.command_tx.load_full();
@@ -866,12 +866,12 @@ impl MqttClient {
                     return Ok(deadline.map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now())));
                 }
                 Ok(Err(_closed)) if self.handles.shutting_down.load(Ordering::Acquire) => {
-                    return Err(AppError::ShuttingDown);
+                    return Err(ClientError::ShuttingDown);
                 }
                 Ok(Err(_closed)) if !Arc::ptr_eq(&sender, &self.command_tx.load_full()) => continue,
-                Ok(Err(_closed)) => return Err(AppError::CommandChannelClosed),
+                Ok(Err(_closed)) => return Err(ClientError::Stopped),
                 Err(_elapsed) => {
-                    return Err(AppError::Backpressure(crate::BackpressureKind::CommandQueue));
+                    return Err(ClientError::Backpressure(crate::BackpressureKind::CommandQueue));
                 }
             }
         }
@@ -884,8 +884,8 @@ impl MqttClient {
     /// (not necessarily flushed or broker-received), the matching `PUBACK` for QoS 1.
     /// QoS 1 publishes beyond the broker's Receive Maximum wait for a free slot.
     /// Both waits together are bounded by one [`ConnectOptions::ack_timeout`], or the one set
-    /// per publish with [`PublishBuilder::ack_timeout`]: [`AppError::Backpressure`] when it ran
-    /// out before there was room, [`AppError::PublishTimeout`] after. Returns the broker's
+    /// per publish with [`PublishBuilder::ack_timeout`]: [`ClientError::Backpressure`] when it ran
+    /// out before there was room, [`ClientError::Timeout`] after. Returns the broker's
     /// [`PublishResponse`](crate::PublishResponse), or a [`PublishError`](crate::PublishError)
     /// that says whether the broker can have the message.
     ///
@@ -896,7 +896,7 @@ impl MqttClient {
     /// ```no_run
     /// use mqtt_glide::QoS;
     ///
-    /// # async fn demo(client: mqtt_glide::MqttClient) -> Result<(), mqtt_glide::AppError> {
+    /// # async fn demo(client: mqtt_glide::MqttClient) -> Result<(), mqtt_glide::ClientError> {
     /// client.publish("t/example", "hello").await?;
     /// client
     ///     .publish("t/status", "online")
@@ -948,9 +948,9 @@ impl MqttClient {
     /// Enqueues a PUBLISH without waiting at all and returns its completion handle; the
     /// non-blocking form of [`Self::start_publish`] (like `try_send` and `send` on a channel).
     ///
-    /// A full command channel returns [`AppError::Backpressure`] immediately (no handle is
+    /// A full command channel returns [`ClientError::Backpressure`] immediately (no handle is
     /// created). QoS 2 returns
-    /// [`AppError::InvalidRequest`]. Call [`PublishCompletion::wait`] to observe the
+    /// [`ClientError::Invalid`]. Call [`PublishCompletion::wait`] to observe the
     /// result; `packet_id` / `dup` are assigned by the connection driver.
     #[inline]
     pub fn try_start_publish(
@@ -975,7 +975,7 @@ impl MqttClient {
 
     /// Enqueues a PUBLISH and returns its completion handle without waiting for the
     /// completion itself: waits up to [`ConnectOptions::ack_timeout`] for room in the command
-    /// channel ([`AppError::Backpressure`] after that), then returns. Call
+    /// channel ([`ClientError::Backpressure`] after that), then returns. Call
     /// [`PublishCompletion::wait`] to observe the result. [`Self::try_start_publish`] fails at
     /// once on a full channel instead.
     #[inline]
@@ -1002,9 +1002,9 @@ impl MqttClient {
         Ok(self.completion(ticket, ack_timeout))
     }
 
-    fn publish_command(publish: Publish) -> Result<(ClientCommand, PublishTicket), AppError> {
+    fn publish_command(publish: Publish) -> Result<(ClientCommand, PublishTicket), ClientError> {
         if publish.qos == QoS::ExactlyOnce {
-            return Err(AppError::InvalidRequest("QoS 2 publish is not supported".into()));
+            return Err(ClientError::Invalid("QoS 2 publish is not supported".into()));
         }
         let (reply, ticket) = publish_reply(publish.qos == QoS::AtLeastOnce);
         let command = ClientCommand::Publish {
@@ -1036,7 +1036,7 @@ impl MqttClient {
     ///
     /// use mqtt_glide::{Publish, QoS};
     ///
-    /// # async fn demo(client: mqtt_glide::MqttClient) -> Result<(), mqtt_glide::AppError> {
+    /// # async fn demo(client: mqtt_glide::MqttClient) -> Result<(), mqtt_glide::ClientError> {
     /// let mut pipe = client.publish_window(NonZeroUsize::new(64).expect("nz"));
     /// for i in 0..1_000 {
     ///     pipe.push(Publish::new(format!("out/{i}"), "x").qos(QoS::AtLeastOnce)).await?;
@@ -1065,7 +1065,7 @@ impl MqttClient {
     ///
     /// use mqtt_glide::{Publish, QoS};
     ///
-    /// # async fn demo(client: mqtt_glide::MqttClient) -> Result<(), mqtt_glide::AppError> {
+    /// # async fn demo(client: mqtt_glide::MqttClient) -> Result<(), mqtt_glide::ClientError> {
     /// let messages = ["a", "b"].map(|p| Publish::new("out", p).qos(QoS::AtLeastOnce));
     /// client.publish_batch(messages, NonZeroUsize::new(64).expect("nz")).await?;
     /// # Ok(())
@@ -1101,7 +1101,7 @@ impl MqttClient {
     /// `[("topic", QoS::AtLeastOnce)]`, `[Subscription::new(...)]`, or a `Vec`.
     ///
     /// Awaits a matching SUBACK until [`ConnectOptions::ack_timeout`] elapses, then
-    /// returns [`AppError::SubscribeAckTimeout`].
+    /// returns [`ClientError::Timeout`].
     ///
     /// On timeout the broker may still apply the subscription; a late SUBACK is then
     /// still recorded in the resubscribe registry (the packet id stays allocated until
@@ -1109,7 +1109,7 @@ impl MqttClient {
     pub async fn subscribe(
         &self,
         filters: impl IntoIterator<Item = impl Into<Subscription>>,
-    ) -> Result<crate::ack::SubscribeResponse, AppError> {
+    ) -> Result<crate::ack::SubscribeResponse, ClientError> {
         self.subscribe_inner(filters, None).await
     }
 
@@ -1121,14 +1121,14 @@ impl MqttClient {
     /// subscriptions keep it).
     ///
     /// `id` must be in `1..=268_435_455`; a broker that announced no support for
-    /// identifiers (CONNACK) makes this fail with [`AppError::InvalidRequest`].
+    /// identifiers (CONNACK) makes this fail with [`ClientError::Invalid`].
     ///
     /// # Examples
     ///
     /// ```no_run
     /// use mqtt_glide::QoS;
     ///
-    /// # async fn demo(client: mqtt_glide::MqttClient) -> Result<(), mqtt_glide::AppError> {
+    /// # async fn demo(client: mqtt_glide::MqttClient) -> Result<(), mqtt_glide::ClientError> {
     /// const ALERTS: u32 = 1;
     /// client.subscribe_with_id(ALERTS, [("site/+/alarm", QoS::AtLeastOnce)]).await?;
     /// # Ok(())
@@ -1138,12 +1138,12 @@ impl MqttClient {
         &self,
         id: u32,
         filters: impl IntoIterator<Item = impl Into<Subscription>>,
-    ) -> Result<crate::ack::SubscribeResponse, AppError> {
+    ) -> Result<crate::ack::SubscribeResponse, ClientError> {
         /// Largest Variable Byte Integer (§1.5.5), the identifier's wire type.
         const MAX_SUBSCRIPTION_ID: u32 = 268_435_455;
         let id = std::num::NonZeroU32::new(id)
             .filter(|id| id.get() <= MAX_SUBSCRIPTION_ID)
-            .ok_or_else(|| AppError::InvalidRequest(format!("Subscription Identifier {id} not in 1..=268435455")))?;
+            .ok_or_else(|| ClientError::Invalid(detail!("Subscription Identifier {id} not in 1..=268435455")))?;
         self.subscribe_inner(filters, Some(id)).await
     }
 
@@ -1151,7 +1151,7 @@ impl MqttClient {
         &self,
         filters: impl IntoIterator<Item = impl Into<Subscription>>,
         id: Option<std::num::NonZeroU32>,
-    ) -> Result<crate::ack::SubscribeResponse, AppError> {
+    ) -> Result<crate::ack::SubscribeResponse, ClientError> {
         let filters: Vec<_> = filters
             .into_iter()
             .map(|sub| {
@@ -1176,14 +1176,14 @@ impl MqttClient {
     /// `vec![…]`).
     ///
     /// Awaits a matching UNSUBACK until [`ConnectOptions::ack_timeout`] elapses, then
-    /// returns [`AppError::UnsubscribeAckTimeout`].
+    /// returns [`ClientError::Timeout`].
     ///
     /// On timeout the broker may still apply the removal; a late UNSUBACK is then still
     /// recorded in the resubscribe registry. Treat a timeout as "unknown outcome".
     pub async fn unsubscribe(
         &self,
         filters: impl IntoIterator<Item = impl Into<ByteString>>,
-    ) -> Result<crate::ack::UnsubscribeResponse, AppError> {
+    ) -> Result<crate::ack::UnsubscribeResponse, ClientError> {
         let filters: Vec<_> = filters.into_iter().map(Into::into).collect();
         let (reply_tx, reply_rx) = oneshot::channel();
         let left = self
@@ -1197,15 +1197,15 @@ impl MqttClient {
 
     /// Requests graceful shutdown of the connection driver.
     ///
-    /// From this call on, every client command fails with [`AppError::ShuttingDown`]. An
+    /// From this call on, every client command fails with [`ClientError::ShuttingDown`]. An
     /// active session then drains, bounded by
     /// [`ConnectOptions::graceful_disconnect_timeout`]: queued publishes are sent (queued
-    /// subscribes and unsubscribes fail with [`AppError::ShuttingDown`]), QoS 1 publishes get
+    /// subscribes and unsubscribes fail with [`ClientError::ShuttingDown`]), QoS 1 publishes get
     /// their `PUBACK`s, a SUBSCRIBE or UNSUBSCRIBE already sent its acknowledgement, and the
     /// read task keeps delivering (and acknowledging) inbound messages until that is done.
     /// Then the client sends DISCONNECT
     /// and closes the connection. Whatever is still unacknowledged when the budget runs out
-    /// fails with [`AppError::ConnectionLost`].
+    /// fails with [`ClientError::ConnectionLost`].
     ///
     /// Only this discards the Will (DISCONNECT 0x00); dropping the last handle ends the
     /// connection the same way but has the broker publish it.
@@ -1213,7 +1213,7 @@ impl MqttClient {
     /// Returns once shutdown is requested, not when the driver finished; await the
     /// [`Connection::run`] handle (or watch the session phase) for that. Connect / backoff
     /// phases stop at once.
-    pub async fn shutdown(&self) -> Result<(), AppError> {
+    pub async fn shutdown(&self) -> Result<(), ClientError> {
         // Signalled via tokens, not the command channel, so a full channel cannot delay it.
         self.handles.shutting_down.store(true, Ordering::Release);
         self.handles.shut_down();
@@ -1228,7 +1228,7 @@ impl MqttClient {
     /// Test hook: fills the command channel with no-op commands.
     #[cfg(test)]
     #[inline]
-    pub(crate) fn try_send_noop(&self) -> Result<(), AppError> {
+    pub(crate) fn try_send_noop(&self) -> Result<(), ClientError> {
         self.try_send_command(ClientCommand::Noop)
     }
 
@@ -1239,7 +1239,7 @@ impl MqttClient {
         &self,
         packet_id: std::num::NonZeroU16,
         reply: crate::connection::PublishReply,
-    ) -> Result<(), AppError> {
+    ) -> Result<(), ClientError> {
         self.try_send_command(ClientCommand::InsertPublishWaiter { packet_id, reply })
     }
 
@@ -1250,7 +1250,7 @@ impl MqttClient {
         &self,
         packet_id: std::num::NonZeroU16,
         reply: crate::connection::SubscribeReply,
-    ) -> Result<(), AppError> {
+    ) -> Result<(), ClientError> {
         self.try_send_command(ClientCommand::InsertSubscribeWaiter { packet_id, reply })
     }
 
@@ -1261,7 +1261,7 @@ impl MqttClient {
         &self,
         packet_id: std::num::NonZeroU16,
         reply: crate::connection::UnsubscribeReply,
-    ) -> Result<(), AppError> {
+    ) -> Result<(), ClientError> {
         self.try_send_command(ClientCommand::InsertUnsubscribeWaiter { packet_id, reply })
     }
 }
@@ -1275,15 +1275,15 @@ enum AckKind {
 async fn await_ack<T>(
     wait: Duration,
     limit: Duration,
-    reply_rx: oneshot::Receiver<Result<T, AppError>>,
+    reply_rx: oneshot::Receiver<Result<T, ClientError>>,
     kind: AckKind,
-) -> Result<T, AppError> {
+) -> Result<T, ClientError> {
     match timeout(wait, reply_rx).await {
         Ok(Ok(result)) => result,
-        Ok(Err(_closed)) => Err(AppError::CommandChannelClosed),
+        Ok(Err(_closed)) => Err(ClientError::Stopped),
         Err(_elapsed) => match kind {
-            AckKind::Subscribe => Err(AppError::SubscribeAckTimeout(limit)),
-            AckKind::Unsubscribe => Err(AppError::UnsubscribeAckTimeout(limit)),
+            AckKind::Subscribe => Err(ClientError::Timeout(limit)),
+            AckKind::Unsubscribe => Err(ClientError::Timeout(limit)),
         },
     }
 }
@@ -1328,13 +1328,13 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     lifecycle: Arc<dyn LifecycleHook>,
 ) -> Result<(MqttClient, Connection<H>, watch::Receiver<SessionPhase>), ConnectError> {
     if inbound.is_closed() {
-        return Err(ConnectError::Application(AppError::InboundSinkClosed));
+        return Err(ConnectError::InvalidOptions("inbound sink closed".into()));
     }
     if let Some(will) = options.will_message.as_ref() {
-        crate::connection::validate_will_message(will)?;
+        crate::connection::validate_will_message(will).map_err(ConnectError::InvalidOptions)?;
     }
     if let Some(authenticator) = options.authenticator.as_ref() {
-        authenticator.validate()?;
+        authenticator.validate().map_err(ConnectError::InvalidOptions)?;
     }
     // Every attempt would fail the socket setup or the name lookup.
     if let Some(reason) = options
@@ -1342,21 +1342,21 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
         .as_ref()
         .and_then(crate::TcpKeepalive::invalid_reason)
     {
-        return Err(ConnectError::Application(AppError::InvalidRequest(reason.into())));
+        return Err(ConnectError::InvalidOptions(reason.into()));
     }
     if options.http_proxy.as_ref().is_some_and(|proxy| !proxy.has_valid_host()) {
-        return Err(ConnectError::Application(AppError::InvalidRequest(
+        return Err(ConnectError::InvalidOptions(
             "HTTP proxy host must be a host name or IP address, without port or brackets".into(),
-        )));
+        ));
     }
     // Basic splits at the first ':'; `HttpProxy::parse` refuses such a name, `basic_auth`
     // cannot, and every attempt would send other credentials than the ones given.
     if let Some((user, _)) = options.http_proxy.as_ref().and_then(crate::HttpProxy::credentials)
         && user.contains(':')
     {
-        return Err(ConnectError::Application(AppError::InvalidRequest(
+        return Err(ConnectError::InvalidOptions(
             "HTTP proxy user name must not contain ':' (Basic authentication)".into(),
-        )));
+        ));
     }
     let (reauth_tx, reauth_link) = match options.authenticator.clone() {
         Some(authenticator) => {
@@ -1551,7 +1551,7 @@ mod tests {
         let (tx, _rx) = flume::bounded(1);
         let err = connect(options, AnonymousCredentials, NoReconnect, tx, NoopLifecycle)
             .expect_err("wildcard will topic must fail before dial");
-        assert!(matches!(err, ConnectError::Application(AppError::InvalidRequest(_))));
+        assert!(matches!(err, ConnectError::InvalidOptions(_)));
     }
 
     /// TCP keepalive timing the operating system refuses fails at `connect`, not on every
@@ -1590,7 +1590,7 @@ mod tests {
         let (tx, _rx) = flume::bounded(1);
         let err = connect(options, AnonymousCredentials, NoReconnect, tx, NoopLifecycle)
             .expect_err("Basic cannot carry the name");
-        assert!(matches!(err, ConnectError::Application(AppError::InvalidRequest(_))));
+        assert!(matches!(err, ConnectError::InvalidOptions(_)));
     }
 
     /// A proxy host that is no host name or address fails at `connect` rather than in the name
@@ -1614,7 +1614,7 @@ mod tests {
             Ok(_) => assert!(valid, "{host:?} accepted"),
             Err(err) => {
                 assert!(!valid, "{host:?} refused: {err:?}");
-                assert!(matches!(err, ConnectError::Application(AppError::InvalidRequest(_))));
+                assert!(matches!(err, ConnectError::InvalidOptions(_)));
             }
         }
     }
@@ -1626,7 +1626,7 @@ mod tests {
     impl ReconnectPolicy for ImmediateReconnect {
         fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &ReconnectContext) -> Option<Duration> {
             match outcome {
-                ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
+                ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Fatal(_) => None,
                 _ => Some(Duration::ZERO),
             }
         }
@@ -1689,7 +1689,7 @@ mod tests {
     /// ack tagged with the live generation must.
     async fn assert_stale_generation_then_live_completes<T>(
         control: &mpsc::Sender<ControlMessage>,
-        mut reply_rx: oneshot::Receiver<Result<T, AppError>>,
+        mut reply_rx: oneshot::Receiver<Result<T, ClientError>>,
         stale_message: ControlMessage,
         live_message: ControlMessage,
     ) {
@@ -1805,7 +1805,7 @@ mod tests {
     }
 
     /// Shutdown has priority over a saturated command channel — must not stick on
-    /// [`AppError::Backpressure`] as the only outcome, and an active session must still stop
+    /// [`ClientError::Backpressure`] as the only outcome, and an active session must still stop
     /// (cancel alone is not enough while `session_cancel` is not a child of client cancel).
     #[tokio::test]
     async fn shutdown_wins_when_command_channel_full() {
@@ -1873,8 +1873,8 @@ mod tests {
             .expect_err("missing SUBACK must be a typed error");
 
         assert!(
-            matches!(err, AppError::SubscribeAckTimeout(_)),
-            "expected AppError::SubscribeAckTimeout, got {err:?}"
+            matches!(err, ClientError::Timeout(_)),
+            "expected ClientError::Timeout, got {err:?}"
         );
 
         client.shutdown().await.expect("shutdown");
@@ -1988,7 +1988,7 @@ mod tests {
         assert!(matches!(
             client.try_start_publish(publish()),
             Err(PublishError {
-                error: AppError::InvalidRequest(_),
+                error: ClientError::Invalid(_),
                 delivery: crate::Delivery::NotSent,
                 ..
             })
@@ -1999,7 +1999,7 @@ mod tests {
         assert!(matches!(
             started,
             Err(PublishError {
-                error: AppError::InvalidRequest(_),
+                error: ClientError::Invalid(_),
                 ..
             })
         ));
@@ -2012,13 +2012,13 @@ mod tests {
         assert!(matches!(
             sent,
             Err(PublishError {
-                error: AppError::InvalidRequest(_),
+                error: ClientError::Invalid(_),
                 ..
             })
         ));
     }
 
-    /// A QoS 2 publish on a live connection fails with `InvalidRequest` and nothing reaches the
+    /// A QoS 2 publish on a live connection fails with `Invalid` and nothing reaches the
     /// wire: the next PUBLISH the broker sees is the QoS 0 one sent after it.
     #[tokio::test]
     async fn qos2_publish_never_reaches_the_wire() {
@@ -2035,7 +2035,7 @@ mod tests {
             matches!(
                 result,
                 Err(PublishError {
-                    error: AppError::InvalidRequest(_),
+                    error: ClientError::Invalid(_),
                     ..
                 })
             ),
@@ -2280,7 +2280,7 @@ mod tests {
         let _ = run.await;
     }
 
-    /// Full command queue → immediate `AppError::Backpressure` on `try_start_publish` (no
+    /// Full command queue → immediate `ClientError::Backpressure` on `try_start_publish` (no
     /// unbounded growth), at the default capacity and at one set through the options.
     #[rstest]
     #[case::default_capacity(None)]
@@ -2311,7 +2311,10 @@ mod tests {
             .try_start_publish(Publish::from(sample_message("t/bp", b"x")))
             .expect_err("full command channel must backpressure publish");
         assert!(
-            matches!(err.error, AppError::Backpressure(crate::BackpressureKind::CommandQueue)),
+            matches!(
+                err.error,
+                ClientError::Backpressure(crate::BackpressureKind::CommandQueue)
+            ),
             "expected Backpressure, got {err:?}"
         );
         assert_eq!(err.delivery, crate::Delivery::NotSent, "{err:?}");
@@ -2682,8 +2685,8 @@ mod tests {
         .expect_err("open QoS 1 publish must fail with a typed error");
 
         assert!(
-            matches!(err.error, AppError::ConnectionLost),
-            "expected AppError::ConnectionLost after peer drop, got {err:?}"
+            matches!(err.error, ClientError::ConnectionLost),
+            "expected ClientError::ConnectionLost after peer drop, got {err:?}"
         );
 
         let _ = run.await;
@@ -2912,7 +2915,7 @@ mod tests {
         .await
         .expect("completion resolves on the resumed session")
         .expect_err("the resumed session does not allow it");
-        assert!(matches!(error.error, AppError::InvalidRequest(_)), "{error:?}");
+        assert!(matches!(error.error, ClientError::Invalid(_)), "{error:?}");
         let frames = seen.lock().await.clone();
         assert_eq!(frames.len(), 1, "sent once, not again: {frames:?}");
 
@@ -3027,7 +3030,7 @@ mod tests {
                 .await
                 .expect("completion must resolve")
                 .expect_err("publish from a discarded session must fail");
-            assert!(matches!(err.error, AppError::ConnectionLost), "got {err:?}");
+            assert!(matches!(err.error, ClientError::ConnectionLost), "got {err:?}");
             assert_eq!(err.delivery, crate::Delivery::Unknown, "it was written");
         }
         tokio::time::sleep(crate::connection::test_support::QUIET).await;
@@ -3058,7 +3061,7 @@ mod tests {
             .await
             .expect("completion must resolve")
             .expect_err("clean session loss must fail the publish");
-        assert!(matches!(err.error, AppError::ConnectionLost), "got {err:?}");
+        assert!(matches!(err.error, ClientError::ConnectionLost), "got {err:?}");
         assert_eq!(err.delivery, crate::Delivery::Unknown, "it was written");
 
         client.shutdown().await.expect("shutdown");
@@ -3119,7 +3122,7 @@ mod tests {
         .await
         .expect("PUBACK arrives")
         .expect_err("broker rejects the publish");
-        let AppError::PublishRejected(rejection) = err.error else {
+        let ClientError::PublishRejected(rejection) = err.error else {
             panic!("expected PublishRejected, got {err:?}");
         };
         assert_eq!(rejection.reason, crate::codec::PublishAckReason::NotAuthorized);
@@ -3275,7 +3278,7 @@ mod tests {
             matches!(
                 refused,
                 Err(PublishError {
-                    error: AppError::ShuttingDown,
+                    error: ClientError::ShuttingDown,
                     ..
                 })
             ),
@@ -3313,7 +3316,7 @@ mod tests {
         let started = std::time::Instant::now();
         client.shutdown().await.expect("shutdown");
         let err = completion.wait().await.expect_err("never-acked publish must fail");
-        assert!(matches!(err.error, AppError::ConnectionLost), "got {err:?}");
+        assert!(matches!(err.error, ClientError::ConnectionLost), "got {err:?}");
         let _ = timeout(Duration::from_secs(3), run).await.expect("driver stops");
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -3382,7 +3385,7 @@ mod tests {
             matches!(
                 results[0],
                 Err(PublishError {
-                    error: AppError::ConnectionLost,
+                    error: ClientError::ConnectionLost,
                     ..
                 })
             ),
@@ -3441,7 +3444,7 @@ mod tests {
                 matches!(
                     result,
                     Err(PublishError {
-                        error: AppError::ConnectionLost,
+                        error: ClientError::ConnectionLost,
                         ..
                     })
                 ),
@@ -3473,7 +3476,7 @@ mod tests {
         impl ReconnectPolicy for SlowReconnect {
             fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &ReconnectContext) -> Option<Duration> {
                 match outcome {
-                    ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => None,
+                    ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Fatal(_) => None,
                     _ => Some(Duration::from_secs(30)),
                 }
             }
@@ -3487,7 +3490,7 @@ mod tests {
         assert!(matches!(
             client.publish("t/ff", "x").await,
             Err(PublishError {
-                error: AppError::NotConnected,
+                error: ClientError::NotConnected,
                 ..
             })
         ));
@@ -3508,13 +3511,13 @@ mod tests {
             .qos(QoS::AtLeastOnce)
             .await
             .expect_err("publish during backoff must fail fast");
-        assert!(matches!(err.error, AppError::NotConnected), "got {err:?}");
+        assert!(matches!(err.error, ClientError::NotConnected), "got {err:?}");
         assert!(started.elapsed() < Duration::from_millis(100), "no ack_timeout wait");
         let err = client
             .subscribe([("t/#", QoS::AtMostOnce)])
             .await
             .expect_err("subscribe too");
-        assert!(matches!(err, AppError::NotConnected), "got {err:?}");
+        assert!(matches!(err, ClientError::NotConnected), "got {err:?}");
 
         client.shutdown().await.expect("shutdown");
         let _ = timeout(Duration::from_secs(3), run).await;
@@ -3531,7 +3534,7 @@ mod tests {
         assert!(!client.is_connected());
         let err = client.publish("t/q", "x").await.expect_err("nobody encodes it");
         assert!(
-            matches!(err.error, AppError::PublishTimeout(_)),
+            matches!(err.error, ClientError::Timeout(_)),
             "queued, then timed out: {err:?}"
         );
     }
@@ -3573,7 +3576,7 @@ mod tests {
             matches!(
                 result,
                 Err(PublishError {
-                    error: AppError::ShuttingDown,
+                    error: ClientError::ShuttingDown,
                     ..
                 })
             ),
@@ -3621,7 +3624,7 @@ mod tests {
             matches!(
                 result,
                 Err(PublishError {
-                    error: AppError::PublishTimeout(limit),
+                    error: ClientError::Timeout(limit),
                     ..
                 }) if limit == LIMIT
             ),
@@ -3776,7 +3779,7 @@ mod tests {
             .publish("t".repeat(65_536), "x")
             .await
             .expect_err("oversized topic");
-        assert!(matches!(error.error, AppError::InvalidRequest(_)), "{error:?}");
+        assert!(matches!(error.error, ClientError::Invalid(_)), "{error:?}");
         assert!(client.is_connected());
         client.publish("t", "x").await.expect("session still usable");
 
@@ -3837,12 +3840,12 @@ mod tests {
                 .subscribe([(filter.as_str(), QoS::AtLeastOnce)])
                 .await
                 .expect_err("subscribe too big");
-            assert!(matches!(error, AppError::InvalidRequest(_)), "{error:?}");
+            assert!(matches!(error, ClientError::Invalid(_)), "{error:?}");
             let error = client
                 .unsubscribe([filter.as_str()])
                 .await
                 .expect_err("unsubscribe too big");
-            assert!(matches!(error, AppError::InvalidRequest(_)), "{error:?}");
+            assert!(matches!(error, ClientError::Invalid(_)), "{error:?}");
         }
         assert!(client.is_connected());
         client
@@ -3875,7 +3878,7 @@ mod tests {
             AckKind::Subscribe => client.subscribe(filters).await.map(drop),
             _ => client.unsubscribe(["a", "b"]).await.map(drop),
         };
-        assert_eq!(result, Err(AppError::ConnectionLost));
+        assert_eq!(result, Err(ClientError::ConnectionLost));
         let reason = timeout(Duration::from_secs(2), disconnect_rx)
             .await
             .expect("DISCONNECT in time")
@@ -3984,7 +3987,7 @@ mod tests {
             .qos(QoS::AtLeastOnce)
             .await
             .expect_err("broker rejects");
-        let AppError::PublishRejected(rejection) = err.error else {
+        let ClientError::PublishRejected(rejection) = err.error else {
             panic!("expected PublishRejected, got {err:?}");
         };
         assert_eq!(rejection.reason, crate::codec::PublishAckReason::QuotaExceeded);
@@ -4077,7 +4080,7 @@ mod tests {
                 .subscribe_with_id(bad, [("x/#", QoS::AtMostOnce)])
                 .await
                 .expect_err("out-of-range id");
-            assert!(matches!(err, AppError::InvalidRequest(_)), "{bad}: {err:?}");
+            assert!(matches!(err, ClientError::Invalid(_)), "{bad}: {err:?}");
         }
         client.shutdown().await.expect("shutdown");
         let _ = run.await;
@@ -4114,7 +4117,7 @@ mod tests {
             .subscribe_with_id(3, [("a/#", QoS::AtMostOnce)])
             .await
             .expect_err("unsupported");
-        assert!(matches!(err, AppError::InvalidRequest(_)), "{err:?}");
+        assert!(matches!(err, ClientError::Invalid(_)), "{err:?}");
         client
             .subscribe([("a/#", QoS::AtMostOnce)])
             .await
@@ -4502,7 +4505,7 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(ConnectionOutcome::Application(AppError::SessionPresentInconsistent(_)))
+                Err(ConnectionOutcome::Fatal(crate::FatalError::SessionPresentInconsistent))
             ),
             "{result:?}"
         );

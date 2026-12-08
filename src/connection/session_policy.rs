@@ -3,7 +3,7 @@
 use std::num::NonZeroU16;
 
 use crate::codec::{PublishPacket, QoS};
-use crate::error::{AppError, ProtocolError};
+use crate::error::{ClientError, ProtocolError};
 
 /// Rejects outbound PUBLISH that violates CONNACK Maximum QoS or Retain Available ([MQTT-3.2.2-11], [MQTT-3.2.2-14]).
 pub(crate) fn validate_publish_against_broker_limits(
@@ -11,16 +11,16 @@ pub(crate) fn validate_publish_against_broker_limits(
     retain: bool,
     max_qos: QoS,
     retain_available: bool,
-) -> Result<(), AppError> {
+) -> Result<(), ClientError> {
     if qos > max_qos {
-        return Err(AppError::InvalidRequest(format!(
+        return Err(ClientError::Invalid(detail!(
             "publish QoS {} exceeds broker Maximum QoS {}",
             qos.value(),
             max_qos.value()
         )));
     }
     if retain && !retain_available {
-        return Err(AppError::InvalidRequest(
+        return Err(ClientError::Invalid(
             "retain publish is not available on this broker session".into(),
         ));
     }
@@ -69,7 +69,7 @@ mod tests {
 
     use super::*;
     use crate::codec::{PublishMessage, PublishPacket, PublishPacketMeta, QoS};
-    use crate::error::{AppError, ProtocolError};
+    use crate::error::{ClientError, ProtocolError};
 
     fn publish_with_alias(alias: Option<NonZeroU16>) -> PublishPacket {
         PublishPacket {
@@ -93,7 +93,7 @@ mod tests {
     fn validate_publish_rejects_qos_above_connack_maximum() {
         let err = validate_publish_against_broker_limits(QoS::AtLeastOnce, false, QoS::AtMostOnce, true)
             .expect_err("QoS 1 must be rejected when Maximum QoS is 0");
-        assert!(matches!(err, AppError::InvalidRequest(_)));
+        assert!(matches!(err, ClientError::Invalid(_)));
     }
 
     /// [MQTT-3.2.2-14] No RETAIN publish once the broker announced Retain Available 0.
@@ -101,7 +101,7 @@ mod tests {
     fn validate_publish_rejects_retain_when_unavailable() {
         let err = validate_publish_against_broker_limits(QoS::AtMostOnce, true, QoS::AtLeastOnce, false)
             .expect_err("retain must be rejected when Retain Available is 0");
-        assert!(matches!(err, AppError::InvalidRequest(_)));
+        assert!(matches!(err, ClientError::Invalid(_)));
     }
 
     #[test]

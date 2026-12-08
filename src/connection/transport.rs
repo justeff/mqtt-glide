@@ -237,9 +237,7 @@ where
     // A CONNECT without Client Identifier starts a new one ([MQTT-3.1.3-7]): no session can be
     // present. Reconnecting into the same claim would loop, so this stops the driver.
     if client_id.is_empty() && session.session_present {
-        let outcome = ConnectionOutcome::Application(crate::error::AppError::SessionPresentInconsistent(
-            "broker set Session Present = 1 for a CONNECT without Client Identifier".into(),
-        ));
+        let outcome = ConnectionOutcome::Fatal(crate::FatalError::SessionPresentInconsistent);
         return Err(refuse_after_connect(progress, framed_write, DisconnectReason::ProtocolError, outcome).await);
     }
     if let (Some(authenticator), Some(mut exchange)) = (authenticator, exchange) {
@@ -379,7 +377,7 @@ fn map_connect_send_error(error: crate::codec::EncodeError) -> ConnectionOutcome
     match error {
         crate::codec::EncodeError::Io(failure) => ConnectionOutcome::Transport(TransportError::Connection(failure)),
         // The options themselves cannot go out: retrying would fail the same way every time.
-        other => ConnectionOutcome::Application(crate::error::AppError::InvalidRequest(format!(
+        other => ConnectionOutcome::Fatal(crate::FatalError::InvalidOptions(detail!(
             "CONNECT cannot be encoded: {other}"
         ))),
     }
@@ -678,12 +676,11 @@ mod tests {
     #[test]
     fn a_connect_that_cannot_be_encoded_is_an_application_error() {
         use crate::codec::EncodeError;
-        use crate::error::AppError;
 
         for error in [EncodeError::InvalidLength, EncodeError::MalformedPacket] {
             assert!(matches!(
                 map_connect_send_error(error),
-                ConnectionOutcome::Application(AppError::InvalidRequest(_))
+                ConnectionOutcome::Fatal(crate::FatalError::InvalidOptions(_))
             ));
         }
         assert!(matches!(

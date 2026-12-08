@@ -19,12 +19,12 @@ use super::ControlMessage;
 use super::transport::check_broker_auth;
 use crate::auth::{ExchangeErased, SharedAuthenticator, Started, check_auth_data};
 use crate::codec::{Auth, AuthReasonCode, DisconnectReason};
-use crate::error::{AppError, AuthError, ConnectionOutcome, ProtocolError, TransportError};
+use crate::error::{AuthError, ClientError, ConnectionOutcome, ProtocolError, TransportError};
 
 use super::read::ReadOutcome;
 
 /// Answer to one [`crate::MqttClient::reauthenticate`] call.
-pub(crate) type ReauthReply = oneshot::Sender<Result<(), AppError>>;
+pub(crate) type ReauthReply = oneshot::Sender<Result<(), ClientError>>;
 
 /// Requests waiting for the read task; a few, so a call made during an exchange runs after it.
 const REQUEST_CAPACITY: usize = 4;
@@ -82,7 +82,7 @@ impl ReauthRequests {
             if made_on == generation {
                 return Some(reply);
             }
-            let _ = reply.send(Err(AppError::ConnectionLost));
+            let _ = reply.send(Err(ClientError::ConnectionLost));
         }
         None
     }
@@ -332,18 +332,18 @@ impl Reauth {
                     }
                     // Nothing went out: the connection carries on.
                     Err(error) => {
-                        let _ = reply.send(Err(AppError::Auth(error)));
+                        let _ = reply.send(Err(ClientError::Auth(error)));
                         Ok(())
                     }
                 },
                 Err(error) => {
-                    let _ = reply.send(Err(AppError::Auth(error)));
+                    let _ = reply.send(Err(ClientError::Auth(error)));
                     Ok(())
                 }
             },
             (State::Starting { reply, .. }, Event::TimedOut) => {
                 let error = AuthError::Provider(detail!("authenticator did not start within {:?}", self.ack_timeout));
-                let _ = reply.send(Err(AppError::Auth(error)));
+                let _ = reply.send(Err(ClientError::Auth(error)));
                 Ok(())
             }
             (State::Responding { reply, .. }, Event::Responded(exchange, result)) => match result {
@@ -369,7 +369,7 @@ impl Reauth {
                 Err(error) => Err(failed(reply, error)),
             },
             (State::Waiting { reply, .. }, Event::TimedOut) => {
-                let _ = reply.send(Err(AppError::ReauthenticationTimeout(self.ack_timeout)));
+                let _ = reply.send(Err(ClientError::Timeout(self.ack_timeout)));
                 // [MQTT-4.12.1-2] A failed re-authentication closes the connection.
                 Err(Failure {
                     reason: Some(DisconnectReason::UnspecifiedError),
@@ -397,7 +397,7 @@ impl Reauth {
                     _ => AuthReasonCode::ContinueAuth,
                 };
                 if let Err(error) = check_broker_auth(&auth, self.authenticator.method(), expected) {
-                    let _ = reply.send(Err(AppError::ConnectionLost));
+                    let _ = reply.send(Err(ClientError::ConnectionLost));
                     return Err(protocol_failure(error));
                 }
                 if expected == AuthReasonCode::ContinueAuth {
@@ -447,15 +447,15 @@ impl Reauth {
     pub(crate) fn conclude(&mut self, outcome: &ReadOutcome) {
         let error = match outcome {
             ReadOutcome::BrokerDisconnect(disconnect) => match super::map_broker_disconnect_outcome(disconnect) {
-                ConnectionOutcome::Auth(error) => AppError::Auth(error),
-                _ => AppError::ConnectionLost,
+                ConnectionOutcome::Auth(error) => ClientError::Auth(error),
+                _ => ClientError::ConnectionLost,
             },
-            _ => AppError::ConnectionLost,
+            _ => ClientError::ConnectionLost,
         };
         self.fail_open(error);
     }
 
-    fn fail_open(&mut self, error: AppError) {
+    fn fail_open(&mut self, error: ClientError) {
         let reply = match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => None,
             State::Starting { reply, .. }
@@ -468,7 +468,7 @@ impl Reauth {
         }
         // Queued requests asked about this connection; the next one authenticates afresh.
         while let Some((_, reply)) = self.requests.pop() {
-            let _ = reply.send(Err(AppError::ConnectionLost));
+            let _ = reply.send(Err(ClientError::ConnectionLost));
         }
     }
 
@@ -497,13 +497,13 @@ impl Reauth {
                 "Authentication Data does not fit the broker's Maximum Packet Size of {max} bytes"
             ));
             if reason_code == AuthReasonCode::ReAuth {
-                let _ = reply.send(Err(AppError::Auth(error)));
+                let _ = reply.send(Err(ClientError::Auth(error)));
                 return Ok(());
             }
             return Err(failed(reply, error));
         }
         if control_tx.send(ControlMessage::Auth(Box::new(auth))).await.is_err() {
-            let _ = reply.send(Err(AppError::ConnectionLost));
+            let _ = reply.send(Err(ClientError::ConnectionLost));
             return Err(Failure {
                 reason: None,
                 outcome: ReadOutcome::PeerClosed,
@@ -556,13 +556,13 @@ async fn expired(timer: &mut Pin<Box<Sleep>>, held_up: &mut Duration) {
 
 impl Drop for Reauth {
     fn drop(&mut self) {
-        self.fail_open(AppError::ConnectionLost);
+        self.fail_open(ClientError::ConnectionLost);
     }
 }
 
 /// The authenticator gave up mid-exchange: DISCONNECT 0x80 ([MQTT-4.12.1-2]).
 fn failed(reply: ReauthReply, error: AuthError) -> Failure {
-    let _ = reply.send(Err(AppError::Auth(error.clone())));
+    let _ = reply.send(Err(ClientError::Auth(error.clone())));
     Failure {
         reason: Some(DisconnectReason::UnspecifiedError),
         outcome: ReadOutcome::Auth(error),
@@ -677,7 +677,7 @@ mod tests {
     }
 
     impl Rig {
-        fn request(&self) -> oneshot::Receiver<Result<(), AppError>> {
+        fn request(&self) -> oneshot::Receiver<Result<(), ClientError>> {
             let (reply, answer) = oneshot::channel();
             self.requests.push(GENERATION, reply).expect("queued");
             answer
@@ -696,7 +696,7 @@ mod tests {
         }
 
         /// Request → `start` → AUTH 0x19 out, waiting for the broker.
-        async fn started(&mut self) -> oneshot::Receiver<Result<(), AppError>> {
+        async fn started(&mut self) -> oneshot::Receiver<Result<(), ClientError>> {
             let answer = self.request();
             self.step().await.expect("request");
             self.step().await.expect("started");
@@ -723,7 +723,7 @@ mod tests {
         let (stale, stale_answer) = oneshot::channel();
         rig.requests.push(GENERATION - 1, stale).expect("queued");
         let answer = rig.started().await;
-        assert_eq!(stale_answer.await.expect("answered"), Err(AppError::ConnectionLost));
+        assert_eq!(stale_answer.await.expect("answered"), Err(ClientError::ConnectionLost));
         assert!(matches!(rig.sent().reason_code, AuthReasonCode::ReAuth));
         drop(answer);
     }
@@ -808,7 +808,10 @@ mod tests {
             .on_broker_auth(broker_auth(AuthReasonCode::ContinueAuth, "scripted", b"again"))
             .expect_err("one challenge too many");
         assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
-        assert!(matches!(answer.await, Ok(Err(AppError::Auth(AuthError::Provider(_))))));
+        assert!(matches!(
+            answer.await,
+            Ok(Err(ClientError::Auth(AuthError::Provider(_))))
+        ));
     }
 
     /// An AUTH over the broker's Maximum Packet Size is never sent ([MQTT-3.2.2-15]): the first
@@ -828,7 +831,10 @@ mod tests {
         let answer = rig.request();
         rig.step().await.expect("request");
         rig.step().await.expect("a refused first AUTH ends nothing");
-        assert!(matches!(answer.await, Ok(Err(AppError::Auth(AuthError::Provider(_))))));
+        assert!(matches!(
+            answer.await,
+            Ok(Err(ClientError::Auth(AuthError::Provider(_))))
+        ));
         assert!(rig.control_rx.try_recv().is_err(), "nothing sent");
         assert!(!rig.reauth.busy());
 
@@ -845,7 +851,10 @@ mod tests {
             .expect("challenge");
         let failure = rig.step().await.expect_err("the answer does not fit");
         assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
-        assert!(matches!(answer.await, Ok(Err(AppError::Auth(AuthError::Provider(_))))));
+        assert!(matches!(
+            answer.await,
+            Ok(Err(ClientError::Auth(AuthError::Provider(_))))
+        ));
         assert!(rig.control_rx.try_recv().is_err(), "the answer was not sent");
     }
 
@@ -862,7 +871,10 @@ mod tests {
         let answer = rig.request();
         rig.step().await.expect("request");
         rig.step().await.expect("a failed start ends nothing");
-        assert!(matches!(answer.await, Ok(Err(AppError::Auth(AuthError::Provider(_))))));
+        assert!(matches!(
+            answer.await,
+            Ok(Err(ClientError::Auth(AuthError::Provider(_))))
+        ));
         assert!(rig.control_rx.try_recv().is_err());
         assert!(!rig.reauth.waiting());
     }
@@ -885,7 +897,10 @@ mod tests {
         let failure = rig.step().await.expect_err("respond failed");
         assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
         assert!(matches!(failure.outcome, ReadOutcome::Auth(AuthError::Provider(_))));
-        assert!(matches!(answer.await, Ok(Err(AppError::Auth(AuthError::Provider(_))))));
+        assert!(matches!(
+            answer.await,
+            Ok(Err(ClientError::Auth(AuthError::Provider(_))))
+        ));
 
         let mut rig = rig_default();
         let answer = rig.started().await;
@@ -894,7 +909,7 @@ mod tests {
             .expect("success");
         let failure = rig.step().await.expect_err("finish refused the broker");
         assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
-        assert_eq!(answer.await, Ok(Err(AppError::Auth(AuthError::NotAuthorized))));
+        assert_eq!(answer.await, Ok(Err(ClientError::Auth(AuthError::NotAuthorized))));
     }
 
     fn rig_default() -> Rig {
@@ -920,7 +935,7 @@ mod tests {
             let failure = rig.reauth.on_broker_auth(auth).expect_err("refused");
             assert_eq!(failure.reason, Some(DisconnectReason::ProtocolError));
             assert!(matches!(failure.outcome, ReadOutcome::Protocol(_)));
-            assert_eq!(answer.await, Ok(Err(AppError::ConnectionLost)));
+            assert_eq!(answer.await, Ok(Err(ClientError::ConnectionLost)));
         }
 
         let mut rig = rig_default();
@@ -934,7 +949,7 @@ mod tests {
             .expect_err("second challenge before the answer");
         assert_eq!(failure.reason, Some(DisconnectReason::ProtocolError));
         rig.reauth.conclude(&failure.outcome);
-        assert_eq!(answer.await, Ok(Err(AppError::ConnectionLost)));
+        assert_eq!(answer.await, Ok(Err(ClientError::ConnectionLost)));
     }
 
     /// An AUTH while no AUTH of the client is open is a Protocol Error: only the client starts a
@@ -958,7 +973,7 @@ mod tests {
             .expect_err("nothing sent yet");
         assert_eq!(failure.reason, Some(DisconnectReason::ProtocolError));
         rig.reauth.conclude(&failure.outcome);
-        assert_eq!(answer.await, Ok(Err(AppError::ConnectionLost)));
+        assert_eq!(answer.await, Ok(Err(ClientError::ConnectionLost)));
     }
 
     /// No answer within the ack timeout closes the connection; time the read task spent on a
@@ -974,10 +989,7 @@ mod tests {
         let failure = rig.step().await.expect_err("timed out");
         assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
         assert!(matches!(failure.outcome, ReadOutcome::Transport(_)));
-        assert_eq!(
-            answer.await,
-            Ok(Err(AppError::ReauthenticationTimeout(Duration::from_millis(50))))
-        );
+        assert_eq!(answer.await, Ok(Err(ClientError::Timeout(Duration::from_millis(50)))));
     }
 
     /// When the connection ends, the open request learns why (a broker refusal is an auth
@@ -989,13 +1001,13 @@ mod tests {
         let queued = rig.request();
         let refusal = Disconnect::new(DisconnectReason::NotAuthorized);
         rig.reauth.conclude(&ReadOutcome::BrokerDisconnect(Box::new(refusal)));
-        assert_eq!(open.await, Ok(Err(AppError::Auth(AuthError::NotAuthorized))));
-        assert_eq!(queued.await, Ok(Err(AppError::ConnectionLost)));
+        assert_eq!(open.await, Ok(Err(ClientError::Auth(AuthError::NotAuthorized))));
+        assert_eq!(queued.await, Ok(Err(ClientError::ConnectionLost)));
 
         let mut rig = rig_default();
         let open = rig.started().await;
         drop(rig);
-        assert_eq!(open.await, Ok(Err(AppError::ConnectionLost)));
+        assert_eq!(open.await, Ok(Err(ClientError::ConnectionLost)));
     }
 
     /// The authenticator's steps are bounded by the ack timeout too: a hung `start` fails the
@@ -1014,7 +1026,10 @@ mod tests {
         let answer = hung_start.request();
         hung_start.step().await.expect("request");
         hung_start.step().await.expect("a hung start ends nothing");
-        assert!(matches!(answer.await, Ok(Err(AppError::Auth(AuthError::Provider(_))))));
+        assert!(matches!(
+            answer.await,
+            Ok(Err(ClientError::Auth(AuthError::Provider(_))))
+        ));
         assert!(hung_start.control_rx.try_recv().is_err());
 
         let mut oversized = rig(
@@ -1027,7 +1042,10 @@ mod tests {
         let answer = oversized.request();
         oversized.step().await.expect("request");
         oversized.step().await.expect("oversized data ends nothing");
-        assert!(matches!(answer.await, Ok(Err(AppError::Auth(AuthError::Provider(_))))));
+        assert!(matches!(
+            answer.await,
+            Ok(Err(ClientError::Auth(AuthError::Provider(_))))
+        ));
         assert!(oversized.control_rx.try_recv().is_err());
 
         let mut hung_respond = rig(
@@ -1045,6 +1063,9 @@ mod tests {
         let failure = hung_respond.step().await.expect_err("the answer never came");
         assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
         assert!(matches!(failure.outcome, ReadOutcome::Auth(AuthError::Provider(_))));
-        assert!(matches!(answer.await, Ok(Err(AppError::Auth(AuthError::Provider(_))))));
+        assert!(matches!(
+            answer.await,
+            Ok(Err(ClientError::Auth(AuthError::Provider(_))))
+        ));
     }
 }

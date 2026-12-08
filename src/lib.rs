@@ -119,8 +119,8 @@ pub use codec::{
 };
 pub use connection::{Connection, LifecycleHook, NoopLifecycle, SessionParams, SessionPhase};
 pub use error::{
-    AppError, AuthError, Awaited, BackpressureKind, ConnectError, ConnectionOutcome, ErrorDetail, ProtocolError,
-    ShutdownError, TransportError,
+    AuthError, Awaited, BackpressureKind, ClientError, ConnectError, ConnectionOutcome, ErrorDetail, FatalError,
+    ProtocolError, ShutdownError, TransportError,
 };
 pub use inbound_sink::{InboundSink, InboundSinkClosed, InboundTrySendError, OnInboundSink};
 pub use options::{
@@ -230,6 +230,7 @@ const _: () = {
     let _ = unwind_safe::<PublishBuilder<'static>>;
     let _ = unwind_safe::<RequestBuilder<'static>>;
     let _ = unwind_safe::<ErrorDetail>;
+    let _ = unwind_safe::<ClientError>;
     let _ = unwind_safe::<ConnectError>;
     let _ = unwind_safe::<ConnectionOutcome>;
     let _ = unwind_safe::<PublishError>;

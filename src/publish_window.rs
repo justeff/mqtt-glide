@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 
 use crate::ack::{PublishError, PublishResponse};
 use crate::client::{MqttClient, PublishCompletion};
-use crate::error::AppError;
+use crate::error::ClientError;
 use crate::publish::Publish;
 
 /// Bounded in-flight window over [`MqttClient::start_publish`](crate::MqttClient::start_publish).
@@ -81,8 +81,8 @@ impl<'a> PublishWindow<'a> {
     /// Enqueues one PUBLISH, waiting on the oldest in-flight completion when the window is full.
     ///
     /// Accepts a [`Publish`] (or a [`PublishMessage`](crate::PublishMessage) as QoS 0).
-    /// Errors from the oldest completion surface here; QoS 2 → [`AppError::InvalidRequest`];
-    /// no command-channel room within the ack timeout → [`AppError::Backpressure`].
+    /// Errors from the oldest completion surface here; QoS 2 → [`ClientError::Invalid`];
+    /// no command-channel room within the ack timeout → [`ClientError::Backpressure`].
     ///
     /// On an error, `publish` was not enqueued. The error's
     /// [`delivery`](crate::PublishError::delivery) describes the publish that failed, which
@@ -99,10 +99,10 @@ impl<'a> PublishWindow<'a> {
 
     /// Awaits and removes the oldest in-flight completion.
     ///
-    /// Returns [`AppError::Internal`] when the window is empty.
+    /// Returns [`ClientError::Invalid`] when the window is empty.
     pub async fn wait_one(&mut self) -> Result<PublishResponse, PublishError> {
         let completion = self.in_flight.pop_front().ok_or_else(|| {
-            PublishError::not_sent(AppError::Internal(
+            PublishError::not_sent(ClientError::Invalid(
                 "publish window wait_one called with no in-flight publishes".into(),
             ))
         })?;

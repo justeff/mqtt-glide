@@ -8,7 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use mqtt_glide::testing::{AuthRequest, AuthStep, TestBroker};
 use mqtt_glide::{
-    AppError, AuthError, AuthExchange, Authenticator, ClientBuilder, ConnectError, InboundMessage, MqttClient, QoS,
+    AuthError, AuthExchange, Authenticator, ClientBuilder, ClientError, ConnectError, InboundMessage, MqttClient, QoS,
     StandardReconnectPolicy,
 };
 use tokio::sync::mpsc;
@@ -162,7 +162,10 @@ async fn refused_or_distrusted_authentication_fails_the_first_connect() {
     let authenticator = Arc::new(NonceToken::default());
     let error = client(&broker, &authenticator).await.expect_err("refused");
     assert!(
-        matches!(error, ConnectError::Auth(AuthError::NotAuthorized)),
+        matches!(
+            error,
+            ConnectError::Failed(mqtt_glide::ConnectionOutcome::Auth(AuthError::NotAuthorized))
+        ),
         "{error:?}"
     );
     assert_eq!(authenticator.invalidations.load(Ordering::SeqCst), 1);
@@ -170,7 +173,10 @@ async fn refused_or_distrusted_authentication_fails_the_first_connect() {
     broker.enhanced_auth("another-method", |_| AuthStep::Accept(None));
     let error = client(&broker, &authenticator).await.expect_err("refused");
     assert!(
-        matches!(error, ConnectError::Auth(AuthError::BadAuthenticationMethod)),
+        matches!(
+            error,
+            ConnectError::Failed(mqtt_glide::ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod))
+        ),
         "{error:?}"
     );
     assert_eq!(
@@ -182,7 +188,10 @@ async fn refused_or_distrusted_authentication_fails_the_first_connect() {
     script(&broker, b"impostor", AuthStep::Refuse);
     let error = client(&broker, &authenticator).await.expect_err("distrusted");
     assert!(
-        matches!(error, ConnectError::Auth(AuthError::NotAuthorized)),
+        matches!(
+            error,
+            ConnectError::Failed(mqtt_glide::ConnectionOutcome::Auth(AuthError::NotAuthorized))
+        ),
         "{error:?}"
     );
     // The client returns once it has sent its DISCONNECT; the broker unregisters it when it
@@ -197,7 +206,13 @@ async fn refused_or_distrusted_authentication_fails_the_first_connect() {
 
     authenticator.fail_start.store(true, Ordering::SeqCst);
     let error = client(&broker, &authenticator).await.expect_err("no token");
-    assert!(matches!(error, ConnectError::Auth(AuthError::Provider(_))), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            ConnectError::Failed(mqtt_glide::ConnectionOutcome::Auth(AuthError::Provider(_)))
+        ),
+        "{error:?}"
+    );
 }
 
 /// Re-authentication runs a fresh exchange on the open connection while messages keep
@@ -252,7 +267,7 @@ async fn refused_reauthentication_reconnects() {
 
     assert_eq!(
         client.reauthenticate().await,
-        Err(AppError::Auth(AuthError::NotAuthorized))
+        Err(ClientError::Auth(AuthError::NotAuthorized))
     );
     assert!(broker.wait_for_connects(2, WAIT).await, "reconnected");
     assert_eq!(authenticator.invalidations.load(Ordering::SeqCst), 1);
@@ -271,7 +286,7 @@ async fn a_method_the_broker_dropped_fails_the_reauthentication() {
     broker.enhanced_auth("another-method", |_| AuthStep::Accept(None));
     assert_eq!(
         client.reauthenticate().await,
-        Err(AppError::Auth(AuthError::BadAuthenticationMethod))
+        Err(ClientError::Auth(AuthError::BadAuthenticationMethod))
     );
     assert_eq!(authenticator.invalidations.load(Ordering::SeqCst), 0);
 }
@@ -290,7 +305,7 @@ async fn reauthentication_that_cannot_start_keeps_the_connection() {
 
     authenticator.fail_start.store(true, Ordering::SeqCst);
     let error = client.reauthenticate().await.expect_err("no token");
-    assert!(matches!(error, AppError::Auth(AuthError::Provider(_))), "{error:?}");
+    assert!(matches!(error, ClientError::Auth(AuthError::Provider(_))), "{error:?}");
     round_trip(&client, &mut rx, "still").await;
     assert_eq!(broker.connect_count(), 1);
 }
@@ -307,7 +322,7 @@ async fn reauthenticate_needs_an_authenticator_and_a_connection() {
         .connect()
         .await
         .expect("connect");
-    assert!(matches!(plain.reauthenticate().await, Err(AppError::InvalidRequest(_))));
+    assert!(matches!(plain.reauthenticate().await, Err(ClientError::Invalid(_))));
 
     let authenticator = Arc::new(NonceToken::default());
     let (tx, _rx) = mpsc::channel(4);
@@ -328,10 +343,10 @@ async fn reauthenticate_needs_an_authenticator_and_a_connection() {
         .await
         .expect("noticed")
         .expect("watch");
-    assert_eq!(client.reauthenticate().await, Err(AppError::NotConnected));
+    assert_eq!(client.reauthenticate().await, Err(ClientError::NotConnected));
 
     client.shutdown().await.expect("shutdown");
-    assert_eq!(client.reauthenticate().await, Err(AppError::ShuttingDown));
+    assert_eq!(client.reauthenticate().await, Err(ClientError::ShuttingDown));
 }
 
 /// A connection lost under a pending or just-made request answers it at once, not after the
@@ -367,14 +382,17 @@ async fn reauthenticate_does_not_wait_for_the_next_connection() {
             .expect("answered without a new connection")
             .expect("join");
         assert!(
-            matches!(result, Ok(()) | Err(AppError::ConnectionLost | AppError::NotConnected)),
+            matches!(
+                result,
+                Ok(()) | Err(ClientError::ConnectionLost | ClientError::NotConnected)
+            ),
             "{result:?}"
         );
         let late = tokio::time::timeout(WAIT, client.reauthenticate())
             .await
             .expect("answered");
         assert!(
-            matches!(late, Err(AppError::NotConnected | AppError::ConnectionLost)),
+            matches!(late, Err(ClientError::NotConnected | ClientError::ConnectionLost)),
             "{late:?}"
         );
         client.shutdown().await.expect("shutdown");

@@ -866,7 +866,7 @@ async fn mosquitto_subscription_identifiers_tag_deliveries() {
 /// requester's inbound sink, and an unanswered request times out.
 #[tokio::test]
 async fn mosquitto_request_response() {
-    use mqtt_glide::AppError;
+    use mqtt_glide::ClientError;
 
     let Some((_container, port)) = start_mosquitto().await else {
         return;
@@ -929,7 +929,7 @@ async fn mosquitto_request_response() {
         .timeout(Duration::from_millis(300))
         .await
         .expect_err("no responder");
-    assert!(matches!(err, AppError::ResponseTimeout(_)), "{err:?}");
+    assert!(matches!(err, ClientError::ResponseTimeout(_)), "{err:?}");
 
     answering.abort();
     requester_client.stop().await;

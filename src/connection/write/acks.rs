@@ -8,7 +8,7 @@ use crate::connection::packet_id::InflightPots;
 use crate::connection::subscriptions::{
     SubscriptionRegistry, apply_subscribe_ack_to_registry, apply_unsubscribe_ack_to_registry,
 };
-use crate::error::{AppError, ProtocolError};
+use crate::error::{ClientError, ProtocolError};
 
 use super::{CarriedPublish, PublishWaiters, SubUnsubWaiters, WriteOutcome};
 
@@ -47,7 +47,7 @@ pub(crate) fn complete_publish_ack(
 }
 
 /// Success codes (0x00, 0x10) complete with the whole PUBACK; 0x80 and above reject.
-pub(super) fn publish_ack_to_result(ack: PublishAck, resent: bool) -> Result<crate::ack::PublishResponse, AppError> {
+pub(super) fn publish_ack_to_result(ack: PublishAck, resent: bool) -> Result<crate::ack::PublishResponse, ClientError> {
     match ack.reason_code {
         reason if reason.is_success() => Ok(crate::ack::PublishResponse::acked(
             reason,
@@ -55,7 +55,7 @@ pub(super) fn publish_ack_to_result(ack: PublishAck, resent: bool) -> Result<cra
             ack.properties,
             resent,
         )),
-        reason => Err(AppError::PublishRejected(Box::new(crate::ack::PublishRejection {
+        reason => Err(ClientError::PublishRejected(Box::new(crate::ack::PublishRejection {
             reason,
             reason_string: ack.reason_string,
             user_properties: ack.properties,
@@ -98,7 +98,7 @@ pub(super) fn complete_subscribe_ack(
     inflight.release_subscribe(packet_id);
     if ack.status.len() != pending.filters.len() {
         if let Some(reply) = pending.reply {
-            let _ = reply.send(Err(AppError::ConnectionLost));
+            let _ = reply.send(Err(ClientError::ConnectionLost));
         }
         return Err(reason_count_violation(
             "SUBACK",
@@ -169,7 +169,7 @@ pub(super) fn complete_unsubscribe_ack(
     };
     inflight.release_subscribe(packet_id);
     if ack.status.len() != pending.filters.len() {
-        let _ = pending.reply.send(Err(AppError::ConnectionLost));
+        let _ = pending.reply.send(Err(ClientError::ConnectionLost));
         return Err(reason_count_violation(
             "UNSUBACK",
             pending.filters.len(),
@@ -191,7 +191,7 @@ pub(super) fn fail_all_waiters(
     waiters: &mut SubUnsubWaiters,
     publish_waiters: &mut PublishWaiters,
     inflight: &mut InflightPots,
-    error: &AppError,
+    error: &ClientError,
 ) {
     for (id, pending) in waiters.subscribe.drain() {
         inflight.release_subscribe(id);
@@ -215,7 +215,7 @@ pub(super) fn fail_all_waiters(
     }
 }
 
-/// Fail outstanding waiters with the [`AppError`] class that matches `outcome`.
+/// Fail outstanding waiters with the [`ClientError`] class that matches `outcome`.
 pub(super) fn fail_waiters_for_outcome(
     waiters: &mut SubUnsubWaiters,
     publish_waiters: &mut PublishWaiters,
@@ -268,38 +268,23 @@ pub(super) fn fail_waiters_for_outcome(
         }
         slot.unsent.extend(publish_waiters.parked.drain(..));
     }
-    let error = waiter_error_for_outcome(outcome);
+    let error = app_error_from_write_outcome(outcome);
     fail_all_waiters(waiters, publish_waiters, inflight, &error);
 }
 
-/// Error for requests that were *waiting* (in flight, parked) when the session ended.
-///
-/// Whether the read or the write side noticed a dying connection first is timing, so a
-/// transport or protocol loss is always [`AppError::ConnectionLost`] here: the request may
-/// or may not have reached the broker. [`app_error_from_write_outcome`] stays for the one
-/// command whose own write failed.
-pub(super) fn waiter_error_for_outcome(outcome: &WriteOutcome) -> AppError {
+/// Error for a request the session ended under. Whether the read or the write side noticed a
+/// dying connection first is timing, so a transport or protocol loss is always
+/// [`ClientError::ConnectionLost`]: the request may or may not have reached the broker.
+pub(super) fn app_error_from_write_outcome(outcome: &WriteOutcome) -> ClientError {
     match outcome {
-        WriteOutcome::CommandChannelClosed | WriteOutcome::ControlChannelClosed => AppError::CommandChannelClosed,
+        WriteOutcome::CommandChannelClosed | WriteOutcome::ControlChannelClosed => ClientError::Stopped,
         WriteOutcome::Transport(_)
         | WriteOutcome::Protocol(_)
         | WriteOutcome::BrokerViolation(_)
         | WriteOutcome::Cancelled
-        | WriteOutcome::Shutdown => AppError::ConnectionLost,
+        | WriteOutcome::Shutdown => ClientError::ConnectionLost,
         #[cfg(test)]
-        WriteOutcome::StubExit => AppError::CommandChannelClosed,
-    }
-}
-
-pub(super) fn app_error_from_write_outcome(outcome: &WriteOutcome) -> AppError {
-    match outcome {
-        WriteOutcome::Transport(error) => AppError::SendFailed(error.to_string()),
-        WriteOutcome::Protocol(error) | WriteOutcome::BrokerViolation(error) => AppError::SendFailed(error.to_string()),
-        WriteOutcome::CommandChannelClosed | WriteOutcome::ControlChannelClosed => AppError::CommandChannelClosed,
-        // Peer loss / graceful protocol close: waiters must not see "channel closed".
-        WriteOutcome::Cancelled | WriteOutcome::Shutdown => AppError::ConnectionLost,
-        #[cfg(test)]
-        WriteOutcome::StubExit => AppError::CommandChannelClosed,
+        WriteOutcome::StubExit => ClientError::Stopped,
     }
 }
 

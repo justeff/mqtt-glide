@@ -149,85 +149,52 @@ pub enum ProtocolError {
     ReceiveMaximumExceeded,
 }
 
-/// Application-level failure (inbound sink closed, command channel closed).
+/// Why a call failed: a publish, subscribe, unsubscribe, request or re-authentication.
+///
+/// Each method's `# Errors` section lists the variants it can return. Why a connection ended is
+/// a [`ConnectionOutcome`] instead.
 ///
 /// `#[non_exhaustive]`: new failure kinds can be added without a breaking release.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
-pub enum AppError {
-    /// The injectable [`crate::InboundSink`] was closed or disconnected.
-    #[error("inbound sink closed")]
-    InboundSinkClosed,
-    /// The client command channel is no longer accepting work.
-    #[error("client command channel closed")]
-    CommandChannelClosed,
+pub enum ClientError {
+    /// The request itself is invalid (an empty filter list, a topic with a wildcard, a payload
+    /// larger than the broker takes); sending it again fails again.
+    #[error("invalid request: {0}")]
+    Invalid(ErrorDetail),
     /// Backpressure: a bounded resource is full; see [`BackpressureKind`] for which.
     #[error("backpressure: {0}")]
     Backpressure(BackpressureKind),
-    /// An internal driver task panicked or failed to join.
-    #[error("internal task failure: {0}")]
-    TaskJoin(String),
-    /// Internal invariant failure (for example a poisoned lock).
-    ///
-    /// Distinct from [`Self::TaskJoin`]: use this for shared-state corruption,
-    /// not for tokio task join failures.
-    #[error("internal error: {0}")]
-    Internal(String),
-    /// The broker answered Clean Start = 1 with Session Present = 1 ([MQTT-3.2.2-2]).
-    ///
-    /// Surfaces as [`ConnectionOutcome::Application`] so reconnect policies do not loop.
-    #[error("{0}")]
-    SessionPresentInconsistent(String),
-    /// SUBSCRIBE was sent but no matching SUBACK arrived before the deadline.
-    #[error("subscribe acknowledgement timed out after {0:?}")]
-    SubscribeAckTimeout(Duration),
-    /// UNSUBSCRIBE was sent but no matching UNSUBACK arrived before the deadline.
-    #[error("unsubscribe acknowledgement timed out after {0:?}")]
-    UnsubscribeAckTimeout(Duration),
-    /// The publish did not complete before the deadline: no PUBACK arrived for QoS 1, or a
-    /// QoS 0 publish was not written yet (it waited out a reconnect, say). The
-    /// [`PublishError::delivery`](crate::PublishError::delivery) it comes with says which for
-    /// QoS 1 (QoS 0: always `Unknown`); a publish that was not written by then never is.
-    #[error("publish did not complete within {0:?}")]
-    PublishTimeout(Duration),
-    /// Caller request was invalid (e.g. empty subscribe filter list).
-    #[error("invalid request: {0}")]
-    InvalidRequest(String),
-    /// Outbound encode/write failed while handling a client command.
-    #[error("send failed: {0}")]
-    SendFailed(String),
-    /// The connection ended while the request waited for its acknowledgement (or to be
-    /// sent): it may or may not have reached the broker (for a publish,
-    /// [`PublishError::delivery`](crate::PublishError::delivery) tells). Raised whichever side
-    /// of the connection noticed the loss first.
-    #[error("connection lost before acknowledgement")]
-    ConnectionLost,
-    /// Broker PUBACK completed the packet id with a non-success reason code (boxed: it
-    /// carries the broker's Reason String and User Properties).
-    #[error("publish rejected by broker: {0}")]
-    PublishRejected(Box<crate::ack::PublishRejection>),
-    /// A [`Requester`](crate::Requester) request got no response within its timeout.
-    #[error("no response within {0:?}")]
-    ResponseTimeout(Duration),
     /// No connection is up and [`ConnectOptions::fail_fast_when_disconnected`](crate::ConnectOptions::fail_fast_when_disconnected)
     /// is set, so the command was not queued for the next connection.
     #[error("not connected")]
     NotConnected,
-    /// [`MqttClient::reauthenticate`](crate::MqttClient::reauthenticate) failed: the
-    /// [`Authenticator`](crate::Authenticator) failed, or the broker refused the client. Except
-    /// for a failure of [`Authenticator::start`](crate::Authenticator::start), before anything
-    /// was sent, the connection was closed.
-    #[error("re-authentication failed: {0}")]
-    Auth(AuthError),
-    /// [`MqttClient::reauthenticate`](crate::MqttClient::reauthenticate): the broker did not
-    /// answer an AUTH within [`ConnectOptions::ack_timeout`](crate::ConnectOptions::ack_timeout),
-    /// so the connection was closed.
-    #[error("no answer to re-authentication within {0:?}")]
-    ReauthenticationTimeout(Duration),
     /// [`MqttClient::shutdown`](crate::MqttClient::shutdown) was called: no new commands are
     /// accepted while the driver drains and disconnects.
     #[error("client is shutting down")]
     ShuttingDown,
+    /// The connection driver has stopped for good (its [`ConnectionOutcome`] says why): nothing
+    /// sends the command any more.
+    #[error("the connection driver has stopped")]
+    Stopped,
+    /// The connection ended while the request waited for its acknowledgement (or to be
+    /// sent): it may or may not have reached the broker (for a publish,
+    /// [`PublishError::delivery`](crate::PublishError::delivery) tells). Raised whichever side
+    /// of the connection noticed the loss first; the session phase says why it ended.
+    #[error("connection lost before acknowledgement")]
+    ConnectionLost,
+    /// No acknowledgement within the call's time limit
+    /// ([`ConnectOptions::ack_timeout`](crate::ConnectOptions::ack_timeout) unless the call
+    /// set its own). For a publish: no PUBACK for QoS 1, or a QoS 0 publish not written yet (it
+    /// waited out a reconnect, say); [`PublishError::delivery`](crate::PublishError::delivery)
+    /// says which for QoS 1, and a publish not written by then never is. For a
+    /// re-authentication the connection was closed.
+    #[error("no acknowledgement within {0:?}")]
+    Timeout(Duration),
+    /// Broker PUBACK completed the packet id with a non-success reason code (boxed: it
+    /// carries the broker's Reason String and User Properties).
+    #[error("publish rejected by broker: {0}")]
+    PublishRejected(Box<crate::ack::PublishRejection>),
     /// A QoS 1 publish of a resumed session was given up: the last three connections it was
     /// sent on ended with a broker DISCONNECT with this Reason Code before its `PUBACK`, while
     /// it was the oldest unacknowledged publish (the broker acknowledges in order, so the one
@@ -258,6 +225,36 @@ pub enum AppError {
         /// The broker's diagnostic text, if it sent one.
         reason_string: Option<bytestring::ByteString>,
     },
+    /// A [`Requester`](crate::Requester) request got no response within its timeout.
+    #[error("no response within {0:?}")]
+    ResponseTimeout(Duration),
+    /// [`MqttClient::reauthenticate`](crate::MqttClient::reauthenticate) failed: the
+    /// [`Authenticator`](crate::Authenticator) failed, or the broker refused the client. Except
+    /// for a failure of [`Authenticator::start`](crate::Authenticator::start), before anything
+    /// was sent, the connection was closed.
+    #[error("re-authentication failed: {0}")]
+    Auth(AuthError),
+}
+
+/// Why the client itself ended the connection and stops: something a reconnect would not
+/// change. In [`ConnectionOutcome::Fatal`]; the driver does not ask the reconnect policy.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum FatalError {
+    /// The [`InboundSink`](crate::InboundSink) was closed: nothing takes the messages any more.
+    #[error("inbound sink closed")]
+    InboundSinkClosed,
+    /// The options cannot make a valid CONNECT (a Will or credentials the broker could never
+    /// take, say).
+    #[error("invalid options: {0}")]
+    InvalidOptions(ErrorDetail),
+    /// The broker answered Clean Start = 1 with Session Present = 1 ([MQTT-3.2.2-2]):
+    /// reconnecting into the same claim would loop.
+    #[error("broker set Session Present = 1 after Clean Start = 1 ([MQTT-3.2.2-2])")]
+    SessionPresentInconsistent,
+    /// A bug in the client: a task panicked, a lock was poisoned. Please report it.
+    #[error("internal error: {0}")]
+    Internal(ErrorDetail),
 }
 
 /// The details of an error: a description, the [`std::io::ErrorKind`] when an I/O error caused
@@ -375,7 +372,7 @@ impl From<std::io::Error> for ErrorDetail {
     }
 }
 
-/// What is full in an [`AppError::Backpressure`].
+/// What is full in a [`ClientError::Backpressure`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BackpressureKind {
@@ -417,11 +414,9 @@ pub enum ShutdownError {
     ClientDropped,
 }
 
-/// Outcome of a connection attempt or session end, fed to [`crate::ReconnectPolicy`].
-///
-/// Shares the same category taxonomy as [`ConnectError`] (auth / transport / protocol /
-/// application / shutdown). Prefer this type for session-lifetime and reconnect decisions;
-/// use [`ConnectError`] for the synchronous [`crate::connect`] precondition path.
+/// Why a connection attempt or session ended: in [`SessionPhase::Disconnected`](crate::SessionPhase::Disconnected),
+/// fed to [`crate::ReconnectPolicy`], and returned by [`Connection::run`](crate::Connection::run)
+/// when the driver stops.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ConnectionOutcome {
@@ -435,9 +430,10 @@ pub enum ConnectionOutcome {
     /// Protocol error — disconnect and reconnect per policy.
     #[error(transparent)]
     Protocol(ProtocolError),
-    /// Application-level failure — connection ends.
+    /// The client ended the connection for a reason a reconnect would not change — the driver
+    /// stops.
     #[error(transparent)]
-    Application(AppError),
+    Fatal(FatalError),
     /// Graceful shutdown — stop reconnecting.
     #[error(transparent)]
     Shutdown(ShutdownError),
@@ -450,64 +446,31 @@ impl ConnectionOutcome {
             Self::Auth(_) => "auth",
             Self::Transport(_) => "transport",
             Self::Protocol(_) => "protocol",
-            // Keep `"app"` (not `"application"`) to avoid dashboard / metric churn.
-            Self::Application(_) => "app",
+            // `"app"` as in 0.5, when this was `Application`: dashboards keep working.
+            Self::Fatal(_) => "app",
             Self::Shutdown(_) => "shutdown",
         }
     }
 }
 
-/// Error returned by [`crate::connect`] when the initial session cannot be established.
-///
-/// Connect-time subset of the same category taxonomy as [`ConnectionOutcome`].
-/// Variants mirror that enum so callers can match auth / transport / protocol /
-/// application / shutdown uniformly; convert with [`From`] rather than duplicating
-/// mapping logic.
-///
-/// [`crate::connect`] currently returns this only for synchronous preconditions
-/// (for example a closed handoff); TCP + CONNECT/CONNACK failures surface later via
-/// [`Connection::run`](crate::Connection::run) as [`ConnectionOutcome`].
+/// Why [`crate::connect`] or [`ClientBuilder::connect`](crate::builder::ClientBuilder::connect)
+/// returned no client.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ConnectError {
-    /// Authentication failed before or during CONNECT/CONNACK.
+    /// The options or the inbound sink cannot work (a closed sink, a Will or credentials the
+    /// broker could never take): fix them, a retry fails the same way.
+    #[error("invalid options: {0}")]
+    InvalidOptions(ErrorDetail),
+    /// [`ClientBuilder::connect`](crate::builder::ClientBuilder::connect) waits for the first
+    /// connection: it ended with this outcome before the session was up.
     #[error(transparent)]
-    Auth(#[from] AuthError),
-    /// Transport failure during connect.
-    #[error(transparent)]
-    Transport(#[from] TransportError),
-    /// Protocol error during connect handshake.
-    #[error(transparent)]
-    Protocol(#[from] ProtocolError),
-    /// Application precondition failed (for example closed handoff).
-    #[error(transparent)]
-    Application(#[from] AppError),
-    /// Connect aborted by shutdown.
-    #[error(transparent)]
-    Shutdown(#[from] ShutdownError),
+    Failed(ConnectionOutcome),
 }
 
 impl From<ConnectionOutcome> for ConnectError {
     fn from(outcome: ConnectionOutcome) -> Self {
-        match outcome {
-            ConnectionOutcome::Auth(error) => Self::Auth(error),
-            ConnectionOutcome::Transport(error) => Self::Transport(error),
-            ConnectionOutcome::Protocol(error) => Self::Protocol(error),
-            ConnectionOutcome::Application(error) => Self::Application(error),
-            ConnectionOutcome::Shutdown(error) => Self::Shutdown(error),
-        }
-    }
-}
-
-impl From<ConnectError> for ConnectionOutcome {
-    fn from(error: ConnectError) -> Self {
-        match error {
-            ConnectError::Auth(error) => Self::Auth(error),
-            ConnectError::Transport(error) => Self::Transport(error),
-            ConnectError::Protocol(error) => Self::Protocol(error),
-            ConnectError::Application(error) => Self::Application(error),
-            ConnectError::Shutdown(error) => Self::Shutdown(error),
-        }
+        Self::Failed(outcome)
     }
 }
 
@@ -540,24 +503,13 @@ mod tests {
             "protocol"
         );
         assert_eq!(
-            ConnectionOutcome::Application(AppError::InboundSinkClosed).category(),
+            ConnectionOutcome::Fatal(FatalError::InboundSinkClosed).category(),
             "app"
         );
         assert_eq!(
             ConnectionOutcome::Shutdown(ShutdownError::Requested).category(),
             "shutdown"
         );
-    }
-
-    #[test]
-    fn connect_error_round_trips_connection_outcome() {
-        let outcome = ConnectionOutcome::Application(AppError::Internal("lock poisoned".into()));
-        let connect: ConnectError = outcome.clone().into();
-        assert!(matches!(
-            &connect,
-            ConnectError::Application(AppError::Internal(message)) if message == "lock poisoned"
-        ));
-        assert_eq!(ConnectionOutcome::from(connect), outcome);
     }
 
     /// A detail compares by kind and text only, takes the kind of an I/O cause, keeps the cause

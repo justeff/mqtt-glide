@@ -7,10 +7,10 @@ use std::ops::Deref;
 use bytestring::ByteString;
 
 use crate::codec::{PublishAckReason, SubscribeAckReason, UnsubscribeAckReason, UserProperties, UserProperty};
-use crate::error::AppError;
+use crate::error::ClientError;
 
 /// A QoS 1 PUBLISH the broker refused (PUBACK reason code 0x80 or higher), carried by
-/// [`AppError::PublishRejected`](crate::AppError::PublishRejected).
+/// [`ClientError::PublishRejected`](crate::ClientError::PublishRejected).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PublishRejection {
@@ -81,7 +81,7 @@ impl PublishResponse {
 
     /// PUBACK reason code: [`PublishAckReason::Success`] or
     /// [`PublishAckReason::NoMatchingSubscribers`] (codes 0x80 and above fail the publish with
-    /// [`AppError::PublishRejected`](crate::AppError::PublishRejected)). `None` for QoS 0,
+    /// [`ClientError::PublishRejected`](crate::ClientError::PublishRejected)). `None` for QoS 0,
     /// which completes once written.
     pub fn reason(&self) -> Option<PublishAckReason> {
         self.reason
@@ -119,7 +119,7 @@ pub enum Delivery {
     /// written (one that was not is not written afterwards). And a resend (DUP) the broker
     /// refused: it may have taken the first transmission.
     Unknown,
-    /// The broker refused it ([`AppError::PublishRejected`](crate::AppError::PublishRejected)):
+    /// The broker refused it ([`ClientError::PublishRejected`](crate::ClientError::PublishRejected)):
     /// it is not delivered. A refused resend (DUP) after a reconnect is
     /// [`Unknown`](Self::Unknown) instead: the first transmission may have been delivered.
     Rejected,
@@ -127,21 +127,21 @@ pub enum Delivery {
 
 /// A publish that did not complete: the cause plus whether the broker can have it.
 ///
-/// Converts into [`AppError`](crate::AppError) (`?` in a function returning `AppError`), so
+/// Converts into [`ClientError`](crate::ClientError) (`?` in a function returning `ClientError`), so
 /// callers that do not care about [`Delivery`] are unaffected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{error}")]
 #[non_exhaustive]
 pub struct PublishError {
     /// Why the publish failed.
-    pub error: AppError,
+    pub error: ClientError,
     /// Whether the broker can have the message.
     pub delivery: Delivery,
 }
 
 impl PublishError {
     /// A publish that never reached a connection.
-    pub(crate) fn not_sent(error: AppError) -> Self {
+    pub(crate) fn not_sent(error: ClientError) -> Self {
         Self {
             error,
             delivery: Delivery::NotSent,
@@ -155,7 +155,7 @@ impl PublishError {
     }
 }
 
-impl From<PublishError> for AppError {
+impl From<PublishError> for ClientError {
     fn from(error: PublishError) -> Self {
         error.error
     }
@@ -166,7 +166,7 @@ impl From<PublishError> for AppError {
 /// Listed by [`MqttClient::refused_subscriptions`](crate::MqttClient::refused_subscriptions)
 /// when the broker refused to restore it after a reconnect: the client keeps asking for it on
 /// the same connection, with backoff, until the broker grants it or the application
-/// unsubscribes. Also the payload of [`AppError::SubscribeRefused`](crate::AppError::SubscribeRefused)
+/// unsubscribes. Also the payload of [`ClientError::SubscribeRefused`](crate::ClientError::SubscribeRefused)
 /// when a requester's response topic is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

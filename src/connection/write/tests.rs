@@ -238,7 +238,7 @@ async fn timed_out_subscribe_keeps_waiter_until_suback() {
         .expect("wire timeout")
         .expect("wired packet id");
 
-    // App SubscribeAckTimeout / cancel must not drop the waiter or free the packet id early.
+    // A subscribe timeout / cancel must not drop the waiter or free the packet id early.
     drop(reply_rx);
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
@@ -275,38 +275,38 @@ async fn timed_out_subscribe_keeps_waiter_until_suback() {
     let _ = timeout(Duration::from_secs(2), peer).await;
 }
 
-/// WriteOutcome → AppError mapping for waiter failure paths.
+/// WriteOutcome → ClientError mapping for waiter failure paths.
 #[test]
 fn app_error_from_write_outcome_mapping() {
     assert!(matches!(
         app_error_from_write_outcome(&WriteOutcome::Transport(TransportError::Connection(
             "broken pipe".into()
         ))),
-        AppError::SendFailed(_)
+        ClientError::ConnectionLost
     ));
     assert!(matches!(
         app_error_from_write_outcome(&WriteOutcome::Protocol(ProtocolError::Violation("encode".into()))),
-        AppError::SendFailed(_)
+        ClientError::ConnectionLost
     ));
     assert_eq!(
         app_error_from_write_outcome(&WriteOutcome::CommandChannelClosed),
-        AppError::CommandChannelClosed
+        ClientError::Stopped
     );
     assert_eq!(
         app_error_from_write_outcome(&WriteOutcome::ControlChannelClosed),
-        AppError::CommandChannelClosed
+        ClientError::Stopped
     );
     assert_eq!(
         app_error_from_write_outcome(&WriteOutcome::Cancelled),
-        AppError::ConnectionLost
+        ClientError::ConnectionLost
     );
     assert_eq!(
         app_error_from_write_outcome(&WriteOutcome::Shutdown),
-        AppError::ConnectionLost
+        ClientError::ConnectionLost
     );
     assert_eq!(
         app_error_from_write_outcome(&WriteOutcome::StubExit),
-        AppError::CommandChannelClosed
+        ClientError::Stopped
     );
 }
 
@@ -329,7 +329,7 @@ async fn fail_waiters_for_outcome_maps_transport_not_command_channel_closed() {
     assert!(!inflight.publish_contains(id));
     let err = rx.await.expect("oneshot").expect_err("waiter must fail");
     assert!(
-        matches!(err, AppError::ConnectionLost),
+        matches!(err, ClientError::ConnectionLost),
         "transport loss must fail waiters with ConnectionLost, got {err:?}"
     );
 }
@@ -383,18 +383,18 @@ async fn shutdown_fail_all_waiters_releases_subscribe_unsubscribe_and_publish() 
             .await
             .expect("subscribe reply")
             .expect_err("subscribe must fail"),
-        AppError::ConnectionLost
+        ClientError::ConnectionLost
     );
     assert_eq!(
         unsubscribe_rx
             .await
             .expect("unsubscribe reply")
             .expect_err("unsubscribe must fail"),
-        AppError::ConnectionLost
+        ClientError::ConnectionLost
     );
     assert_eq!(
         publish_rx.await.expect("publish reply").expect_err("publish must fail"),
-        AppError::ConnectionLost
+        ClientError::ConnectionLost
     );
 }
 
@@ -409,7 +409,7 @@ fn validate_subscribe_request_rejects_no_local_on_shared_filter() {
         },
     )];
     let err = validate_subscribe_request(&filters).expect_err("no_local on $share must fail");
-    assert!(matches!(err, AppError::InvalidRequest(_)));
+    assert!(matches!(err, ClientError::Invalid(_)));
 }
 
 /// A filter over the 65 535 bytes of a UTF-8 Encoded String fails the whole request before any
@@ -422,7 +422,7 @@ fn validate_subscribe_request_rejects_an_oversized_filter() {
         (long, SubscriptionOptions::default()),
     ];
     let err = validate_subscribe_request(&filters).expect_err("oversized filter must fail");
-    assert!(matches!(err, AppError::InvalidRequest(_)), "{err:?}");
+    assert!(matches!(err, ClientError::Invalid(_)), "{err:?}");
 }
 
 /// QoS 2 subscriptions would let the broker deliver QoS 2 PUBLISHes, which the read task
@@ -440,7 +440,7 @@ fn validate_subscribe_request_rejects_qos2() {
         ),
     ];
     let err = validate_subscribe_request(&filters).expect_err("QoS 2 subscription must fail");
-    assert!(matches!(err, AppError::InvalidRequest(_)));
+    assert!(matches!(err, ClientError::Invalid(_)));
 }
 
 /// [MQTT-4.7.3-1] Topic Filters MUST be at least one character long (subscribe + unsubscribe).
@@ -458,7 +458,7 @@ fn validate_request_rejects_empty_filter_string(#[case] op: FilterOp) {
             validate_unsubscribe_request(&filters).expect_err("empty filter must fail")
         }
     };
-    assert!(matches!(err, AppError::InvalidRequest(_)));
+    assert!(matches!(err, ClientError::Invalid(_)));
 }
 
 #[derive(Clone, Copy)]
@@ -487,12 +487,12 @@ fn validate_subscribe_request_rejects_invalid_share_name(#[case] filter: &str) {
     let filters = [(ByteString::from(filter), SubscriptionOptions::default())];
     let err = validate_subscribe_request(&filters).expect_err(filter);
     assert!(
-        matches!(err, AppError::InvalidRequest(_)),
-        "{filter}: expected InvalidRequest, got {err:?}"
+        matches!(err, ClientError::Invalid(_)),
+        "{filter}: expected Invalid, got {err:?}"
     );
 }
 
-/// Wiring smoke: placement rules reach subscribe/unsubscribe as InvalidRequest.
+/// Wiring smoke: placement rules reach subscribe/unsubscribe as `Invalid`.
 #[rstest]
 #[case::hash_glued("sport/tennis#")]
 #[case::plus_glued("sport+")]
@@ -500,14 +500,14 @@ fn validate_request_rejects_misplaced_wildcards(#[case] filter: &str) {
     let sub = [(ByteString::from(filter), SubscriptionOptions::default())];
     let sub_err = validate_subscribe_request(&sub).expect_err(filter);
     assert!(
-        matches!(sub_err, AppError::InvalidRequest(_)),
+        matches!(sub_err, ClientError::Invalid(_)),
         "subscribe {filter}: {sub_err:?}"
     );
 
     let unsub = [ByteString::from(filter)];
     let unsub_err = validate_unsubscribe_request(&unsub).expect_err(filter);
     assert!(
-        matches!(unsub_err, AppError::InvalidRequest(_)),
+        matches!(unsub_err, ClientError::Invalid(_)),
         "unsubscribe {filter}: {unsub_err:?}"
     );
 }
@@ -545,11 +545,11 @@ fn finish_publish_encode_error_maps_bad_topic_to_invalid_request(#[case] topic: 
     let err = encode_publish(&message, delivery, u32::MAX, &mut buf).expect_err(topic);
     let (reply_tx, reply_ticket) = publish_reply(true);
     let reply_rx = reply_ticket.rx;
-    finish_publish_encode_error(Some(reply_tx), &message, err).expect("session must stay up");
+    finish_publish_encode_error(reply_tx, &message, err).expect("session must stay up");
     let app_err = reply_rx.blocking_recv().expect("reply").expect_err("must reject");
     match app_err {
-        AppError::InvalidRequest(detail) => assert_eq!(detail, expected),
-        other => panic!("{topic:?}: expected InvalidRequest({expected:?}), got {other:?}"),
+        ClientError::Invalid(detail) => assert_eq!(detail.message(), expected),
+        other => panic!("{topic:?}: expected Invalid({expected:?}), got {other:?}"),
     }
 }
 
@@ -942,7 +942,7 @@ async fn complete_publish_ack_maps_failure_reason_to_publish_rejected() {
     assert!(!inflight.publish_contains(id));
     let err = rx.await.expect("oneshot").expect_err("failure PUBACK");
     assert!(
-        matches!(err, AppError::PublishRejected(_)),
+        matches!(err, ClientError::PublishRejected(_)),
         "expected PublishRejected, got {err:?}"
     );
 }
@@ -1213,7 +1213,7 @@ async fn shutdown_flushes_pending_inbound_publish_acks_before_disconnect() {
     assert_eq!(order[puback_pos].1, 42);
 }
 
-/// A publish the write path refuses is answered with `InvalidRequest` and writes nothing:
+/// A publish the write path refuses is answered with `Invalid` and writes nothing:
 /// a wildcard Topic Name ([MQTT-3.3.2-2], [MQTT-4.7.0-1]), a QoS above the broker's Maximum
 /// QoS ([MQTT-3.2.2-11]), retain when the broker has no Retain Available ([MQTT-3.2.2-14]),
 /// and QoS 2, refused although the broker would allow it (the client API refuses it first).
@@ -1307,7 +1307,7 @@ async fn handle_publish_rejects_without_wire_publish(
         .expect("reply timeout")
         .expect("oneshot")
         .expect_err("publish must be refused");
-    assert_eq!(err, AppError::InvalidRequest(expected.into()));
+    assert_eq!(err, ClientError::Invalid(expected.into()));
 
     drop(harness.command_tx);
     drop(harness.control_tx);
@@ -2476,7 +2476,7 @@ impl GracefulParts {
     }
 }
 
-type SubscribeResult = Result<crate::ack::SubscribeResponse, AppError>;
+type SubscribeResult = Result<crate::ack::SubscribeResponse, ClientError>;
 
 /// `shutdown()` waits for the SUBACK of a SUBSCRIBE already sent whose caller still waits,
 /// before it stops the read task and sends DISCONNECT.

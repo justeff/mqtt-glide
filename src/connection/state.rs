@@ -1,19 +1,4 @@
-//! Connection lifecycle state and generation binding.
-
-/// Coordinator lifecycle state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConnectionState {
-    /// A connect attempt is in progress.
-    Connecting,
-    /// Session is active after a successful connect.
-    Connected,
-    /// Graceful shutdown in progress.
-    Draining,
-    /// Waiting before the next reconnect attempt.
-    Backoff,
-    /// Driver stopped; no further reconnect.
-    Stopped,
-}
+//! Connection generation binding.
 
 /// Monotonic connection generation — incremented on each successful connect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

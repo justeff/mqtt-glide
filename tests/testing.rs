@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use mqtt_glide::testing::{FaultProxy, PubAck, TestBroker};
 use mqtt_glide::{
-    AppError, ClientBuilder, ConnectError, Delivery, InboundMessage, MqttClient, Publish, QoS, StandardReconnectPolicy,
-    Subscription, WillMessage,
+    ClientBuilder, ClientError, ConnectError, Delivery, InboundMessage, MqttClient, Publish, QoS,
+    StandardReconnectPolicy, Subscription, WillMessage,
 };
 use mqtt_glide::{ConnectAckReason, PublishAckReason, SubscribeAckReason, TransportError};
 use tokio::sync::mpsc;
@@ -391,7 +391,7 @@ async fn refusals_and_rejections_reach_the_application() {
         .await
         .expect_err("rejected");
     match error.error {
-        AppError::PublishRejected(rejection) => assert_eq!(rejection.reason, PublishAckReason::NotAuthorized),
+        ClientError::PublishRejected(rejection) => assert_eq!(rejection.reason, PublishAckReason::NotAuthorized),
         other => panic!("expected PublishRejected, got {other:?}"),
     }
     assert!(broker.received().is_empty(), "a rejected publish is not recorded");
@@ -405,10 +405,12 @@ async fn refusals_and_rejections_reach_the_application() {
     assert!(
         matches!(
             &refused,
-            Err(ConnectError::Transport(TransportError::ConnectRefused {
-                reason: ConnectAckReason::ServerUnavailable,
-                ..
-            }))
+            Err(ConnectError::Failed(mqtt_glide::ConnectionOutcome::Transport(
+                TransportError::ConnectRefused {
+                    reason: ConnectAckReason::ServerUnavailable,
+                    ..
+                }
+            )))
         ),
         "a CONNACK refusal surfaces as a connect error with its reason code: {:?}",
         refused.err()
@@ -567,7 +569,7 @@ async fn a_refused_resend_may_have_been_delivered() {
         .expect_err("refused");
     assert_eq!(error.delivery, Delivery::Unknown);
     assert!(error.may_have_been_delivered());
-    assert!(matches!(error.error, AppError::PublishRejected(_)), "{error:?}");
+    assert!(matches!(error.error, ClientError::PublishRejected(_)), "{error:?}");
 }
 
 /// A PUBACK lost on the way: the client resends the publish with DUP into its resumed
@@ -658,7 +660,7 @@ async fn the_builder_reconnects_by_default_but_fails_the_first_connect_at_once()
     assert!(
         matches!(
             &refused,
-            Err(ConnectError::Transport(TransportError::Connection(failure)))
+            Err(ConnectError::Failed(mqtt_glide::ConnectionOutcome::Transport(TransportError::Connection(failure))))
                 if failure.kind() == Some(std::io::ErrorKind::ConnectionRefused)
         ),
         "the I/O error's kind is kept: {:?}",
@@ -742,7 +744,7 @@ async fn requester_refuses_shared_topics_and_requests_after_close() {
     let broker = TestBroker::start().await.expect("broker");
     let (asking, _rx) = client(&broker.url(), "asking").await;
     let refused = asking.requester("$share/group/replies").await.expect_err("shared");
-    assert!(matches!(refused, AppError::InvalidRequest(_)), "{refused:?}");
+    assert!(matches!(refused, ClientError::Invalid(_)), "{refused:?}");
 
     let requester = asking.requester("replies/closed").await.expect("requester");
     let clone = requester.clone();
@@ -754,7 +756,7 @@ async fn requester_refuses_shared_topics_and_requests_after_close() {
     .await
     .expect("fails at once")
     .expect_err("closed");
-    assert!(matches!(failed, AppError::InvalidRequest(_)), "{failed:?}");
+    assert!(matches!(failed, ClientError::Invalid(_)), "{failed:?}");
 }
 
 /// A request waiting for its response ends with `ShuttingDown` once `shutdown()` stopped the
@@ -778,7 +780,7 @@ async fn a_waiting_request_ends_when_the_driver_shuts_down() {
         .expect("ends with the driver, not after 30 s")
         .expect("task")
         .expect_err("no response");
-    assert_eq!(failed, AppError::ShuttingDown);
+    assert_eq!(failed, ClientError::ShuttingDown);
 }
 
 /// A broker that refuses the response topic's SUBSCRIBE or UNSUBSCRIBE says so with its reason
@@ -795,7 +797,7 @@ async fn a_refused_response_topic_subscribe_or_unsubscribe_is_reported() {
     assert!(
         matches!(
             &refused,
-            AppError::SubscribeRefused(refusal)
+            ClientError::SubscribeRefused(refusal)
                 if refusal.filter == "replies/denied" && refusal.reason == SubscribeAckReason::NotAuthorized
         ),
         "{refused:?}"
@@ -807,7 +809,7 @@ async fn a_refused_response_topic_subscribe_or_unsubscribe_is_reported() {
     assert!(
         matches!(
             refused,
-            AppError::UnsubscribeRefused {
+            ClientError::UnsubscribeRefused {
                 reason: UnsubscribeAckReason::NotAuthorized,
                 ..
             }
@@ -904,7 +906,7 @@ async fn a_broker_that_drops_a_publish_is_left_after_the_ack_stall_timeout() {
         .await
         .expect("answered");
     assert!(
-        matches!(ended, Err(ref error) if error.error == AppError::ConnectionLost),
+        matches!(ended, Err(ref error) if error.error == ClientError::ConnectionLost),
         "{ended:?}"
     );
     let waited = started.elapsed();
@@ -948,7 +950,7 @@ async fn a_publish_left_unanswered_on_three_connections_is_given_up() {
         .await
         .expect("answered");
     let error = given_up.expect_err("given up");
-    assert_eq!(error.error, AppError::PublishUnanswered);
+    assert_eq!(error.error, ClientError::PublishUnanswered);
     assert!(error.may_have_been_delivered());
     let received = broker.received();
     assert_eq!(received.len(), 3, "sent on three connections");
@@ -1301,7 +1303,7 @@ async fn the_session_expiry_from_the_connack_decides_the_resend(
         assert!(broker.received()[1].dup);
     } else {
         let error = outcome.expect_err("lost");
-        assert_eq!(error.error, AppError::ConnectionLost);
+        assert_eq!(error.error, ClientError::ConnectionLost);
         assert!(broker.wait_for_connects(2, WAIT).await);
         assert_eq!(broker.received().len(), 1, "nothing resent into a fresh session");
     }

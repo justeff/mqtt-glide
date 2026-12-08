@@ -36,7 +36,9 @@ use tokio_util::sync::CancellationToken;
 use self::write::WriteOutcome;
 use crate::client::{ReconnectPolicy, SharedCredentials};
 use crate::codec::{Disconnect, DisconnectReason, Packet, V5Codec};
-use crate::error::{AppError, AuthError, ConnectionOutcome, ProtocolError, ShutdownError, TransportError};
+use crate::error::{
+    AuthError, ClientError, ConnectionOutcome, FatalError, ProtocolError, ShutdownError, TransportError,
+};
 use crate::inbound_sink::InboundSink;
 use crate::options::ConnectOptions;
 
@@ -56,7 +58,7 @@ pub(crate) use handshake::{topic_name_invalid_reason, validate_will_message};
 pub(crate) use io_batch::io_batch;
 pub use lifecycle::{LifecycleHook, NoopLifecycle, SessionPhase};
 pub(crate) use session_policy::{inbound_publish_policy, validate_publish_against_broker_limits};
-pub(crate) use state::{ConnectionState, Generation};
+pub(crate) use state::Generation;
 pub(crate) use stop::StopSignal;
 pub(crate) use subscriptions::SubscriptionRegistry;
 
@@ -175,7 +177,6 @@ pub struct Connection<H: InboundSink = mpsc::Sender<crate::codec::InboundMessage
     /// Acknowledgement timeouts of the client's publishes, swept while [`Self::run`] runs.
     ack_deadlines: AckDeadlines,
     generation: Generation,
-    state: ConnectionState,
     /// Publish vs subscribe/unsubscribe Packet-ID pots.
     ///
     /// Moved into the write task when [`Connection::run`] starts.
@@ -211,7 +212,6 @@ impl<H: InboundSink> std::fmt::Debug for Connection<H> {
         formatter
             .debug_struct("Connection")
             .field("generation", &self.generation)
-            .field("state", &self.state)
             .finish_non_exhaustive()
     }
 }
@@ -241,7 +241,6 @@ impl<H: InboundSink> Connection<H> {
             shutdown_notify,
             ack_deadlines,
             generation: Generation(0),
-            state: ConnectionState::Stopped,
             inflight,
             subscription_registry,
             session_carry,
@@ -260,9 +259,9 @@ impl<H: InboundSink> Connection<H> {
     fn fail_carried(&mut self) {
         if let Some(command_rx) = self.channels.command_rx.as_mut() {
             let refused = if self.cancel.is_cancelled() {
-                AppError::ShuttingDown
+                ClientError::ShuttingDown
             } else {
-                AppError::ConnectionLost
+                ClientError::ConnectionLost
             };
             channels::fail_queued_commands(command_rx, &refused);
         }
@@ -272,10 +271,10 @@ impl<H: InboundSink> Connection<H> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take_all();
         for entry in unacked {
-            entry.reply.send(Err(AppError::ConnectionLost));
+            entry.reply.send(Err(ClientError::ConnectionLost));
         }
         for publish in unsent {
-            publish.reply.send(Err(AppError::ConnectionLost));
+            publish.reply.send(Err(ClientError::ConnectionLost));
         }
     }
 
@@ -298,8 +297,8 @@ impl<H: InboundSink> Connection<H> {
             })
         );
         let give_up_with = match reason.filter(|&reason| refuses_publish(reason)) {
-            Some(reason) => AppError::PublishRefusedByDisconnect(reason),
-            None if unanswered => AppError::PublishUnanswered,
+            Some(reason) => ClientError::PublishRefusedByDisconnect(reason),
+            None if unanswered => ClientError::PublishUnanswered,
             None => {
                 carry.oldest_on_wire = None;
                 for entry in &mut carry.unacked {
@@ -339,7 +338,7 @@ impl<H: InboundSink> Connection<H> {
                 .unacked,
         );
         for entry in unacked {
-            entry.reply.send(Err(AppError::ConnectionLost));
+            entry.reply.send(Err(ClientError::ConnectionLost));
         }
     }
 
@@ -440,7 +439,6 @@ impl<H: InboundSink> Connection<H> {
         };
         loop {
             if self.cancel.is_cancelled() {
-                self.state = ConnectionState::Stopped;
                 self.fail_carried();
                 return Ok(());
             }
@@ -460,7 +458,6 @@ impl<H: InboundSink> Connection<H> {
 
     /// One TCP connect + supervised read/write session.
     async fn run_one_session(&mut self) -> SessionDisposition {
-        self.state = ConnectionState::Connecting;
         let deadline = crate::util::std_deadline_after(self.options.connect_timeout);
 
         // Dial under `select!` with borrowed `options` (no per-attempt `ConnectOptions` clone,
@@ -691,15 +688,14 @@ impl<H: InboundSink> Connection<H> {
         self.inflight.set_publish_capacity(session.server_receive_maximum);
 
         // Session Present = 1 after Clean Start = 1 is a broker bug. Reconnecting into the same
-        // claim would loop, so this stops (Application → no retry). Prefer a Protocol Error
+        // claim would loop, so this stops (Fatal → no retry). Prefer a Protocol Error
         // DISCONNECT before dropping TCP when the write half is still open.
         if !subscriptions::session_resume_consistent(self.options.clean_start, session.session_present) {
-            let message = "broker set Session Present = 1 after Clean Start = 1 ([MQTT-3.2.2-2])";
             // Bounded: a broker that stops reading must not hold the driver here.
             let outcome = subscriptions::refuse_packet(
                 &mut framed_write,
                 DisconnectReason::ProtocolError,
-                ConnectionOutcome::Application(AppError::SessionPresentInconsistent(message.into())),
+                ConnectionOutcome::Fatal(FatalError::SessionPresentInconsistent),
             )
             .await;
             drop((framed_read, framed_write));
@@ -723,8 +719,8 @@ impl<H: InboundSink> Connection<H> {
         let restoring = match begun {
             Some(restoring) => restoring,
             None => {
-                let poisoned = AppError::Internal("subscription registry lock poisoned".into());
-                return self.finish_session(ConnectionOutcome::Application(poisoned)).await;
+                let poisoned = FatalError::Internal("subscription registry lock poisoned".into());
+                return self.finish_session(ConnectionOutcome::Fatal(poisoned)).await;
             }
         };
 
@@ -912,7 +908,6 @@ impl<H: InboundSink> Connection<H> {
         self.notify_connected(self.generation.0, session);
         self.channels.stats.session_up();
         self.session_up_since = Some(Instant::now());
-        self.state = ConnectionState::Connected;
         true
     }
 
@@ -932,7 +927,6 @@ impl<H: InboundSink> Connection<H> {
             && self.follow_redirect(&redirect)
         {
             self.count_session_end(&outcome, from_active_session);
-            self.state = ConnectionState::Draining;
             // A redirecting CONNACK ended no session: the connect goes on, towards the other
             // server. Reporting it as a disconnect made `ClientBuilder::connect` give up on the
             // first connection instead of following.
@@ -1033,23 +1027,20 @@ impl<H: InboundSink> Connection<H> {
         };
         self.count_session_end(&outcome, from_active_session);
         self.redirects_in_row = 0;
-        self.state = ConnectionState::Draining;
         self.notify_disconnected(outcome.clone());
 
         let invalidate_credentials =
             matches!(&outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized)) && from_active_session;
 
         match &outcome {
-            ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Application(_) => {
-                self.state = ConnectionState::Stopped;
-                SessionDisposition::Stop(Self::map_final_result(outcome))
-            }
+            // A shutdown (requested, or cancelled before it could drain) ends the driver as asked.
+            ConnectionOutcome::Shutdown(_) => SessionDisposition::Stop(Ok(())),
+            ConnectionOutcome::Fatal(_) => SessionDisposition::Stop(Err(outcome)),
             ConnectionOutcome::Auth(_) => match self.reconnect_delay(&outcome, session_lasted) {
                 None => {
                     if invalidate_credentials {
                         self.invalidate_auth().await;
                     }
-                    self.state = ConnectionState::Stopped;
                     SessionDisposition::Stop(Err(outcome))
                 }
                 Some(delay) => {
@@ -1067,10 +1058,7 @@ impl<H: InboundSink> Connection<H> {
             },
             ConnectionOutcome::Transport(_) | ConnectionOutcome::Protocol(_) => {
                 match self.reconnect_delay(&outcome, session_lasted) {
-                    None => {
-                        self.state = ConnectionState::Stopped;
-                        SessionDisposition::Stop(Err(outcome))
-                    }
+                    None => SessionDisposition::Stop(Err(outcome)),
                     Some(delay) => self.backoff_then_retry(delay).await,
                 }
             }
@@ -1101,9 +1089,7 @@ impl<H: InboundSink> Connection<H> {
         );
         self.inflight = packet_id::InflightPots::new(self.options.receive_maximum);
 
-        self.state = ConnectionState::Backoff;
         if self.cancel.is_cancelled() {
-            self.state = ConnectionState::Stopped;
             return SessionDisposition::Stop(Ok(()));
         }
         if delay.is_zero() {
@@ -1113,17 +1099,8 @@ impl<H: InboundSink> Connection<H> {
         tokio::select! {
             () = tokio::time::sleep(delay) => SessionDisposition::Retry,
             () = self.cancel.cancelled() => {
-                self.state = ConnectionState::Stopped;
                 SessionDisposition::Stop(Ok(()))
             }
-        }
-    }
-
-    /// A shutdown (requested, or cancelled before it could drain) ends the driver as asked.
-    fn map_final_result(outcome: ConnectionOutcome) -> Result<(), ConnectionOutcome> {
-        match &outcome {
-            ConnectionOutcome::Shutdown(_) => Ok(()),
-            _ => Err(outcome),
         }
     }
 
@@ -1210,10 +1187,8 @@ impl<H: InboundSink> Connection<H> {
         match result {
             Ok(ReadOutcome::Cancelled) => ConnectionOutcome::Shutdown(ShutdownError::Cancelled),
             #[cfg(test)]
-            Ok(ReadOutcome::StubExit) => {
-                ConnectionOutcome::Application(AppError::Internal("test stub read exit".into()))
-            }
-            Ok(ReadOutcome::InboundSinkClosed) => ConnectionOutcome::Application(AppError::InboundSinkClosed),
+            Ok(ReadOutcome::StubExit) => ConnectionOutcome::Fatal(FatalError::Internal("test stub read exit".into())),
+            Ok(ReadOutcome::InboundSinkClosed) => ConnectionOutcome::Fatal(FatalError::InboundSinkClosed),
             Ok(ReadOutcome::PeerClosed) => {
                 ConnectionOutcome::Transport(TransportError::Connection("peer closed".into()))
             }
@@ -1221,7 +1196,7 @@ impl<H: InboundSink> Connection<H> {
             Ok(ReadOutcome::Transport(error)) => ConnectionOutcome::Transport(error),
             Ok(ReadOutcome::Protocol(error)) => ConnectionOutcome::Protocol(error),
             Ok(ReadOutcome::Auth(error)) => ConnectionOutcome::Auth(error),
-            Err(join_err) => ConnectionOutcome::Application(AppError::TaskJoin(join_err.to_string())),
+            Err(join_err) => ConnectionOutcome::Fatal(FatalError::Internal(crate::ErrorDetail::from_error(join_err))),
         }
     }
 
@@ -1230,16 +1205,17 @@ impl<H: InboundSink> Connection<H> {
             Ok(WriteOutcome::Cancelled) => ConnectionOutcome::Shutdown(ShutdownError::Cancelled),
             Ok(WriteOutcome::Shutdown) => ConnectionOutcome::Shutdown(ShutdownError::Requested),
             #[cfg(test)]
-            Ok(WriteOutcome::StubExit) => {
-                ConnectionOutcome::Application(AppError::Internal("test stub write exit".into()))
+            Ok(WriteOutcome::StubExit) => ConnectionOutcome::Fatal(FatalError::Internal("test stub write exit".into())),
+            // Every client handle is gone.
+            Ok(WriteOutcome::CommandChannelClosed) => ConnectionOutcome::Shutdown(ShutdownError::ClientDropped),
+            Ok(WriteOutcome::ControlChannelClosed) => {
+                ConnectionOutcome::Fatal(FatalError::Internal("the read task dropped its channel".into()))
             }
-            Ok(WriteOutcome::CommandChannelClosed) => ConnectionOutcome::Application(AppError::CommandChannelClosed),
-            Ok(WriteOutcome::ControlChannelClosed) => ConnectionOutcome::Application(AppError::CommandChannelClosed),
             Ok(WriteOutcome::Transport(error)) => ConnectionOutcome::Transport(error),
             Ok(WriteOutcome::Protocol(error) | WriteOutcome::BrokerViolation(error)) => {
                 ConnectionOutcome::Protocol(error)
             }
-            Err(join_err) => ConnectionOutcome::Application(AppError::TaskJoin(join_err.to_string())),
+            Err(join_err) => ConnectionOutcome::Fatal(FatalError::Internal(crate::ErrorDetail::from_error(join_err))),
         }
     }
 }

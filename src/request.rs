@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 
 use crate::client::MqttClient;
 use crate::codec::{InboundMessage, QoS};
-use crate::error::AppError;
+use crate::error::ClientError;
 use crate::publish::Publish;
 
 /// How long [`RequestBuilder`] waits for the response unless [`RequestBuilder::timeout`] says
@@ -130,7 +130,7 @@ impl Drop for PendingGuard {
 ///
 /// use mqtt_glide::{MqttClient, Publish, QoS};
 ///
-/// # async fn demo(client: MqttClient) -> Result<(), mqtt_glide::AppError> {
+/// # async fn demo(client: MqttClient) -> Result<(), mqtt_glide::ClientError> {
 /// // Asking side.
 /// let requester = client.requester("svc/replies/edge-01").await?;
 /// let reply = requester
@@ -142,7 +142,7 @@ impl Drop for PendingGuard {
 /// # Ok(())
 /// # }
 ///
-/// # async fn answer(client: MqttClient, request: mqtt_glide::InboundMessage) -> Result<(), mqtt_glide::AppError> {
+/// # async fn answer(client: MqttClient, request: mqtt_glide::InboundMessage) -> Result<(), mqtt_glide::ClientError> {
 /// // Answering side, for each request taken from the inbound sink.
 /// if let Some(reply) = Publish::reply_to(&request, "12:00") {
 ///     client.send(reply).await?;
@@ -159,16 +159,16 @@ pub struct Requester {
 }
 
 impl Requester {
-    pub(crate) async fn subscribe(client: &MqttClient, response_topic: ByteString) -> Result<Self, AppError> {
+    pub(crate) async fn subscribe(client: &MqttClient, response_topic: ByteString) -> Result<Self, ClientError> {
         if crate::connection::topic_name_invalid_reason(&response_topic).is_some() {
-            return Err(AppError::InvalidRequest(
+            return Err(ClientError::Invalid(
                 "response topic must be a non-empty topic name without wildcards or control characters".into(),
             ));
         }
         // Subscribing to `$share/{group}/{topic}` subscribes to `{topic}`, so the responses,
         // published to the Response Topic itself, would never arrive (§4.8.2).
         if crate::util::is_shared_subscription_filter(&response_topic) {
-            return Err(AppError::InvalidRequest(
+            return Err(ClientError::Invalid(
                 "response topic must not be a shared subscription ($share/...)".into(),
             ));
         }
@@ -193,7 +193,7 @@ impl Requester {
         drop(route);
         let response = subscribed?;
         if let Some(reason) = refused {
-            return Err(AppError::SubscribeRefused(Box::new(crate::RefusedSubscription {
+            return Err(ClientError::SubscribeRefused(Box::new(crate::RefusedSubscription {
                 filter: response_topic,
                 reason,
                 reason_string: response.reason_string,
@@ -231,10 +231,10 @@ impl Requester {
     ///
     /// # Errors
     ///
-    /// Those of [`MqttClient::unsubscribe`], and [`AppError::UnsubscribeRefused`] when the
+    /// Those of [`MqttClient::unsubscribe`], and [`ClientError::UnsubscribeRefused`] when the
     /// broker refuses: the subscription remains, and later messages on the topic reach the
     /// inbound sink; [`MqttClient::unsubscribe`] can try again.
-    pub async fn close(self) -> Result<(), AppError> {
+    pub async fn close(self) -> Result<(), ClientError> {
         // Another clone closed it already: the topic may be another requester's now.
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -244,7 +244,7 @@ impl Requester {
         }
         let response = self.client.unsubscribe([self.response_topic]).await?;
         match response.iter().find(|reason| !reason.is_success()) {
-            Some(&reason) => Err(AppError::UnsubscribeRefused {
+            Some(&reason) => Err(ClientError::UnsubscribeRefused {
                 reason,
                 reason_string: response.reason_string,
             }),
@@ -279,7 +279,7 @@ pub struct RequestBuilder<'a> {
 
 impl RequestBuilder<'_> {
     /// How long to wait for the response after the request went out (default
-    /// [`DEFAULT_REQUEST_TIMEOUT`]); then [`AppError::ResponseTimeout`].
+    /// [`DEFAULT_REQUEST_TIMEOUT`]); then [`ClientError::ResponseTimeout`].
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -323,16 +323,16 @@ impl RequestBuilder<'_> {
     ///
     /// # Errors
     ///
-    /// Those of [`MqttClient::send`]; [`AppError::ResponseTimeout`] when no response came in
-    /// time; [`AppError::ShuttingDown`] or [`AppError::ConnectionLost`] as soon as the driver
+    /// Those of [`MqttClient::send`]; [`ClientError::ResponseTimeout`] when no response came in
+    /// time; [`ClientError::ShuttingDown`] or [`ClientError::ConnectionLost`] as soon as the driver
     /// stops for good (after [`MqttClient::shutdown`], or when its reconnect policy gives up),
     /// not after the timeout. A response may still arrive after a reconnect, so a lost
     /// connection alone does not end the wait.
-    pub async fn send(self) -> Result<InboundMessage, AppError> {
+    pub async fn send(self) -> Result<InboundMessage, ClientError> {
         let requester = self.requester;
         // After `close()` nobody routes the response topic: the request would only time out.
         if requester.closed.load(Ordering::Acquire) {
-            return Err(AppError::InvalidRequest("requester is closed".into()));
+            return Err(ClientError::Invalid("requester is closed".into()));
         }
         let router = requester.client.response_router();
         let correlation = Bytes::copy_from_slice(uuid::Uuid::new_v4().as_bytes());
@@ -351,15 +351,15 @@ impl RequestBuilder<'_> {
         match tokio::time::timeout(self.timeout, reply_rx).await {
             Ok(Ok(response)) => Ok(response),
             // The driver stopped and dropped every waiting request.
-            Ok(Err(_closed)) if requester.client.is_shutting_down() => Err(AppError::ShuttingDown),
-            Ok(Err(_closed)) => Err(AppError::ConnectionLost),
-            Err(_elapsed) => Err(AppError::ResponseTimeout(self.timeout)),
+            Ok(Err(_closed)) if requester.client.is_shutting_down() => Err(ClientError::ShuttingDown),
+            Ok(Err(_closed)) => Err(ClientError::ConnectionLost),
+            Err(_elapsed) => Err(ClientError::ResponseTimeout(self.timeout)),
         }
     }
 }
 
 impl<'a> IntoFuture for RequestBuilder<'a> {
-    type Output = Result<InboundMessage, AppError>;
+    type Output = Result<InboundMessage, ClientError>;
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
 
     fn into_future(self) -> Self::IntoFuture {

@@ -151,7 +151,7 @@ async fn assert_publishes(client: &MqttClient, broker: &TestBroker) {
 
 fn tls_error(result: Result<MqttClient, ConnectError>) -> mqtt_glide::ErrorDetail {
     match result {
-        Err(ConnectError::Transport(TransportError::Tls(detail))) => detail,
+        Err(ConnectError::Failed(mqtt_glide::ConnectionOutcome::Transport(TransportError::Tls(detail)))) => detail,
         Err(other) => panic!("expected a TLS error, got {other:?}"),
         Ok(_) => panic!("expected a TLS error, the client connected"),
     }
@@ -232,7 +232,9 @@ async fn mutual_tls_without_a_client_certificate_is_refused() {
 
     let result = connect(&proxy.url("localhost"), TlsConfig::ca_pem(read("ca.pem")).expect("ca")).await;
     match result {
-        Err(ConnectError::Transport(TransportError::Tls(_) | TransportError::Connection(_))) => {}
+        Err(ConnectError::Failed(mqtt_glide::ConnectionOutcome::Transport(
+            TransportError::Tls(_) | TransportError::Connection(_),
+        ))) => {}
         Err(other) => panic!("expected a transport error, got {other:?}"),
         Ok(_) => panic!("the broker requires a client certificate"),
     }

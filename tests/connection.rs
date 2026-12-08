@@ -185,7 +185,7 @@ async fn auth_failure_reconnect_replenishes_channel_before_invalidate() {
     .await;
 
     // While the credentials provider is refreshing, the replenished command channel must
-    // accept application work (not AppError::CommandChannelClosed).
+    // accept application work (not ClientError::Stopped).
     let queued = started.client.try_start_publish(Publish::new("invalidate/order", "x"));
     assert!(
         queued.is_ok(),
@@ -277,8 +277,8 @@ async fn clean_start_session_present_stops_without_reconnect() {
     assert!(
         matches!(
             disconnected,
-            SessionPhase::Disconnected(ConnectionOutcome::Application(
-                mqtt_glide::AppError::SessionPresentInconsistent(_)
+            SessionPhase::Disconnected(ConnectionOutcome::Fatal(
+                mqtt_glide::FatalError::SessionPresentInconsistent
             ))
         ),
         "expected SessionPresentInconsistent stop, got {disconnected:?}"
@@ -291,8 +291,8 @@ async fn clean_start_session_present_stops_without_reconnect() {
     assert!(
         matches!(
             outcome,
-            Err(ConnectionOutcome::Application(
-                mqtt_glide::AppError::SessionPresentInconsistent(_)
+            Err(ConnectionOutcome::Fatal(
+                mqtt_glide::FatalError::SessionPresentInconsistent
             ))
         ),
         "driver must stop, got {outcome:?}"
@@ -543,7 +543,7 @@ async fn publish_the_broker_disconnects_on_is_given_up() {
     .expect_err("refused");
     assert_eq!(
         refused.error,
-        mqtt_glide::AppError::PublishRefusedByDisconnect(DisconnectReason::NotAuthorized)
+        mqtt_glide::ClientError::PublishRefusedByDisconnect(DisconnectReason::NotAuthorized)
     );
     assert_eq!(refused_sends.load(Ordering::SeqCst), 3);
 
@@ -1074,7 +1074,7 @@ async fn puback_right_before_close_completes_the_publish() {
             TestClient::connected(local_options(port, "ack-close"), static_credentials(), NoReconnect, tx).await;
         match started.client.publish("t/ack", "x").qos(QoS::AtLeastOnce).await {
             Ok(_) => {}
-            Err(error) if matches!(error.error, mqtt_glide::AppError::ConnectionLost) => lost += 1,
+            Err(error) if matches!(error.error, mqtt_glide::ClientError::ConnectionLost) => lost += 1,
             Err(error) => panic!("unexpected {error:?}"),
         }
         let _ = timeout(Duration::from_secs(5), started.run).await;
@@ -1585,7 +1585,7 @@ async fn a_refused_response_topic_carries_the_reason_string() {
     .await;
 
     let refused = started.client.requester("replies/denied").await.expect_err("refused");
-    let mqtt_glide::AppError::SubscribeRefused(refusal) = &refused else {
+    let mqtt_glide::ClientError::SubscribeRefused(refusal) = &refused else {
         panic!("{refused:?}");
     };
     assert_eq!(refusal.filter, "replies/denied");
@@ -1594,7 +1594,7 @@ async fn a_refused_response_topic_carries_the_reason_string() {
 
     let requester = started.client.requester("replies/kept").await.expect("requester");
     let refused = requester.close().await.expect_err("refused");
-    let mqtt_glide::AppError::UnsubscribeRefused {
+    let mqtt_glide::ClientError::UnsubscribeRefused {
         reason, reason_string, ..
     } = &refused
     else {
