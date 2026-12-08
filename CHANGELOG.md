@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- MQTT intervals are whole seconds in their wire type: `keep_alive(u16)` (was `Duration`; `0` turns it off) and `session_expiry(u32)` (was `Option<Duration>`; `0` ends the session with the connection, `u32::MAX` keeps it), as `message_expiry` and `will_delay_interval` already were; `will_delay_interval(0)` now leaves the property out, which means the same. `SessionParams::keep_alive` is `u16` (was `Duration`). Timeouts the client measures itself stay `Duration`. `WillMessage::payload_format_indicator` is a `bool` like the one in `PublishProperties`. Migration: `.keep_alive(Duration::from_secs(30))` → `.keep_alive(30)`, `.session_expiry(Some(Duration::from_secs(3600)))` → `.session_expiry(3600)`, `.session_expiry(None)` → `.session_expiry(0)`, `Some(true)` → `true` for the Will's indicator
 - `AppError::Backpressure` names what is full with a `BackpressureKind` (`CommandQueue`, `PacketIdentifiers`, `Reauthentication`) instead of a text. `TransportError::Connection` holds a `ConnectionFailure`: its text, and the `std::io::ErrorKind` when an I/O error caused it (`TimedOut` for a TCP, proxy, WebSocket or CONNACK step, or a re-authentication, that ran out of time; TLS failures stay `TransportError::Tls`); `codec::DecodeError::Io` and `EncodeError::Io` carry the same `ConnectionFailure`. Migration: match `Backpressure(_)` as before or on the kind; read `failure.message()` / `failure.kind()`; `Connection("text".into())` still builds one
 - `DisconnectReasonCode` is `DisconnectReason`, like the other reason codes, and every reason code has `is_success()` (`SubscribeAckReason::is_granted` is gone; use `is_success()`). `ConnectAckReason` keeps its `Unknown(u8)`: a refusal with a code newer than the client stays a refusal
 - `InboundMessage` and `WillMessage` are `#[non_exhaustive]`, so they can carry more later. Migration: build them with `InboundMessage::new(topic, payload)` (new) or `WillMessage::new`, then set fields or call setters, instead of a struct literal
@@ -51,7 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AppError::SubscribeRefused` (a `RefusedSubscription`: filter, reason code, Reason String) and `AppError::UnsubscribeRefused { reason, reason_string }`
 - `TransportError::ProxyRefused`, `AuthError::BadAuthenticationMethod`, `ProtocolError::ReceiveMaximumExceeded`, `ClientIdError::DisallowedCharacter`
 - `SessionParams::client_id`, `SessionParams::session_expiry`
-- `TestBroker::refuse_unsubscribe`, `TestBroker::session_expiry`, `UnsubscribeAckReason::is_success`
+- `TestBroker::refuse_unsubscribe`, `TestBroker::session_expiry` (`Option<u32>` seconds), `UnsubscribeAckReason::is_success`
 - `ConnectOptions::tcp_keepalive` with `TcpKeepalive` (idle, interval, retries; on Linux also `TCP_USER_TIMEOUT`), so a connection with MQTT Keep Alive off still notices a dead network path
 
 ### Fixed

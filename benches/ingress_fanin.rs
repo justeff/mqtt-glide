@@ -306,7 +306,7 @@ async fn start_session<H: InboundSink>(port: u16, index: usize, qos: BenchQos, s
     let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("broker url");
     let options = ConnectOptions::new(url)
         .client_id(GlideClientId::from_prefix(&next_id("fanin")))
-        .keep_alive(KEEP_ALIVE)
+        .keep_alive(u16::try_from(KEEP_ALIVE.as_secs()).expect("fits"))
         .receive_maximum(client_receive_maximum())
         .command_channel_capacity(NonZeroUsize::new(REQUEST_CAPACITY).expect("non-zero"));
     let (client, connection, mut phase) =

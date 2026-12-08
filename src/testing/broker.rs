@@ -568,9 +568,9 @@ impl TestBroker {
 
     /// Answers every following CONNECT with this Session Expiry Interval in CONNACK and keeps
     /// sessions that long, whatever the client asked for, like a broker that caps or raises it
-    /// (§3.2.2.3.2). `None`: the client's value again.
-    pub fn session_expiry(&self, expiry: Option<Duration>) {
-        lock(&self.shared).session_expiry = expiry.map(|expiry| u32::try_from(expiry.as_secs()).unwrap_or(u32::MAX));
+    /// (§3.2.2.3.2), in seconds. `None`: the client's value again.
+    pub fn session_expiry(&self, seconds: Option<u32>) {
+        lock(&self.shared).session_expiry = seconds;
     }
 
     /// Whether the broker keeps a session for the disconnected client `client_id`: it
@@ -651,7 +651,7 @@ fn will_delivery(will: WillMessage) -> Delivery {
                 message_expiry_interval: will.message_expiry_interval,
                 content_type: will.content_type,
                 user_properties: will.user_properties,
-                payload_format_indicator: will.payload_format_indicator.unwrap_or(false),
+                payload_format_indicator: will.payload_format_indicator,
                 response_topic: will.response_topic,
             }
             .into(),

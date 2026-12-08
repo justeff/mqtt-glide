@@ -188,7 +188,7 @@ mod tests {
                     message_expiry_interval: None,
                     content_type: None,
                     user_properties: Vec::new(),
-                    payload_format_indicator: None,
+                    payload_format_indicator: false,
                     response_topic: None,
                 }),
                 username: None,

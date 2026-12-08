@@ -2730,7 +2730,7 @@ mod tests {
         options_for(port)
             .client_id(crate::ClientId::try_new("resume-test").expect("client id"))
             .clean_start(false)
-            .session_expiry(Some(Duration::from_secs(60)))
+            .session_expiry(60)
     }
 
     /// Session Present after reconnect: both PUBLISHes are resent in order, with their
@@ -4514,7 +4514,7 @@ mod tests {
         let client = crate::ClientBuilder::new(format!("mqtt://127.0.0.1:{port}"))
             .expect("url")
             .credentials(static_test_credentials())
-            .options(|options| options.clean_start(false).session_expiry(Some(Duration::from_secs(60))))
+            .options(|options| options.clean_start(false).session_expiry(60))
             .reconnect(ImmediateReconnect)
             .wait_connected(false) // the broker drops the first connections at once
             .discard_inbound()
@@ -4690,7 +4690,7 @@ mod tests {
             let port =
                 spawn_mock_broker_keepalive_enforcer(Duration::from_secs(5), false, true, false, Arc::clone(&pings))
                     .await;
-            let (client, _rx, run) = start(options_for(port).keep_alive(Duration::from_secs(1))).await;
+            let (client, _rx, run) = start(options_for(port).keep_alive(1)).await;
 
             // The counter must match the PINGREQs the broker received: not doubled, and not
             // counting a ping that never reached the wire. `stats_until` panics if they never agree.

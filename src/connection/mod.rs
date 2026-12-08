@@ -820,7 +820,7 @@ impl<H: InboundSink> Connection<H> {
             .expect("command receiver between sessions");
         let write_session = write::WriteSession {
             generation,
-            keep_alive,
+            keep_alive: Duration::from_secs(u64::from(keep_alive)),
             subscription_registry: Arc::clone(&self.subscription_registry),
             cancel: write_cancel.clone(),
             shutdown_notify: self.shutdown_notify.clone(),
@@ -831,7 +831,7 @@ impl<H: InboundSink> Connection<H> {
             inbound_activity,
             bench_inbound_publish_ack_counter: self.options.bench_inbound_publish_ack_counter.clone(),
             session_carry: Some(Arc::clone(&self.session_carry)),
-            resumable: !self.options.clean_start && !session_expiry.is_zero(),
+            resumable: !self.options.clean_start && session_expiry != 0,
             read_stop,
             outbound_topic_aliases,
             subscription_identifiers_available,

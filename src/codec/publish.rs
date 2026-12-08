@@ -25,7 +25,8 @@ use crate::codec::v5::UserProperties;
 pub struct PublishProperties {
     /// Correlation Data (§3.3.2.3.6).
     pub correlation_data: Option<Bytes>,
-    /// Message Expiry Interval (§3.3.2.3.3).
+    /// Message Expiry Interval (§3.3.2.3.3), in seconds; `None`: the message does not expire,
+    /// `Some(0)`: the broker passes it only to subscribers it can deliver to at once.
     pub message_expiry_interval: Option<u32>,
     /// Content Type (§3.3.2.3.9).
     pub content_type: Option<ByteString>,
@@ -60,9 +61,8 @@ impl PublishProperties {
         self
     }
 
-    /// Sets Message Expiry Interval in **seconds** (§3.3.2.3.3).
-    ///
-    /// `0` clears expiry (property omitted).
+    /// Sets Message Expiry Interval in seconds (§3.3.2.3.3); `0` omits it, so the message does
+    /// not expire. A Message Expiry Interval of 0 itself is set on the field.
     #[inline]
     pub fn message_expiry(mut self, seconds: u32) -> Self {
         self.message_expiry_interval = (seconds != 0).then_some(seconds);

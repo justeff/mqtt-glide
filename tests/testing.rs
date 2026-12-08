@@ -496,7 +496,7 @@ async fn persistent_client(url: &str, id: &str) -> (MqttClient, mpsc::Receiver<I
             Duration::from_millis(20),
             Duration::from_millis(200),
         ))
-        .options(|options| options.clean_start(false).session_expiry(Some(Duration::from_secs(60))))
+        .options(|options| options.clean_start(false).session_expiry(60))
         .connect()
         .await
         .expect("connect");
@@ -862,7 +862,7 @@ async fn watched_client(url: &str, id: &str, resumable: bool) -> MqttClient {
                 .ack_timeout(Duration::from_millis(500))
                 .ack_stall_timeout(Some(Duration::from_secs(1)));
             if resumable {
-                options.clean_start(false).session_expiry(Some(Duration::from_secs(60)))
+                options.clean_start(false).session_expiry(60)
             } else {
                 options
             }
@@ -1157,10 +1157,10 @@ async fn retain_as_published_keeps_the_retain_flag() {
 #[tokio::test]
 async fn the_broker_can_set_the_session_expiry() {
     let broker = TestBroker::start().await.expect("broker");
-    broker.session_expiry(Some(Duration::ZERO));
+    broker.session_expiry(Some(0));
     let (short, _rx) = persistent_client(&broker.url(), "short").await;
     short.shutdown().await.expect("shutdown");
-    broker.session_expiry(Some(Duration::from_secs(60)));
+    broker.session_expiry(Some(60));
     let (kept, _rx) = client(&broker.url(), "kept").await;
     kept.shutdown().await.expect("shutdown");
     tokio::time::timeout(WAIT, async {
@@ -1184,7 +1184,7 @@ async fn a_client_without_an_id_keeps_the_assigned_one_and_resumes_its_session()
     let broker = TestBroker::start().await.expect("broker");
     let options = ConnectOptions::new(BrokerUrl::parse(&broker.url()).expect("url"))
         .clean_start(false)
-        .session_expiry(Some(Duration::from_secs(60)));
+        .session_expiry(60);
     let (tx, _rx) = mpsc::channel(16);
     let (client, connection, mut phase) = mqtt_glide::connect(
         options,
@@ -1233,18 +1233,18 @@ async fn a_client_without_an_id_keeps_the_assigned_one_and_resumes_its_session()
 /// raised above the client's 0 makes a lost unacknowledged publish session state, resent with
 /// DUP after the reconnect ([MQTT-4.4.0-1]); one lowered to 0 makes it fail as lost.
 #[rstest::rstest]
-#[case::raised(None, Some(60), true)]
-#[case::lowered(Some(60), Some(0), false)]
+#[case::raised(0, Some(60), true)]
+#[case::lowered(60, Some(0), false)]
 #[tokio::test]
 async fn the_session_expiry_from_the_connack_decides_the_resend(
-    #[case] asked: Option<u64>,
-    #[case] granted: Option<u64>,
+    #[case] asked: u32,
+    #[case] granted: Option<u32>,
     #[case] resent: bool,
 ) {
     use mqtt_glide::SessionPhase;
 
     let broker = TestBroker::start().await.expect("broker");
-    broker.session_expiry(granted.map(Duration::from_secs));
+    broker.session_expiry(granted);
     let (tx, _rx) = mpsc::channel(16);
     let client = ClientBuilder::new(broker.url())
         .expect("url")
@@ -1255,11 +1255,7 @@ async fn the_session_expiry_from_the_connack_decides_the_resend(
             Duration::from_millis(20),
             Duration::from_millis(20),
         ))
-        .options(|options| {
-            options
-                .clean_start(false)
-                .session_expiry(asked.map(Duration::from_secs))
-        })
+        .options(|options| options.clean_start(false).session_expiry(asked))
         .connect()
         .await
         .expect("connect");
@@ -1267,7 +1263,7 @@ async fn the_session_expiry_from_the_connack_decides_the_resend(
     let SessionPhase::Connected { session, .. } = phase else {
         panic!("{phase:?}")
     };
-    assert_eq!(session.session_expiry, Duration::from_secs(granted.unwrap_or(0)));
+    assert_eq!(session.session_expiry, granted.unwrap_or(0));
 
     broker.withhold_pubacks(true);
     let publish = client

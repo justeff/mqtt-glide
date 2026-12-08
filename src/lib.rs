@@ -147,31 +147,11 @@ mod readme_doctests {}
 /// or setters, not with a struct literal.
 ///
 /// ```compile_fail
-/// let _ = mqtt_glide::InboundMessage {
-///     topic: "t".into(),
-///     payload: mqtt_glide::bytes::Bytes::new(),
-///     properties: Default::default(),
-///     qos: mqtt_glide::QoS::AtMostOnce,
-///     retain: false,
-///     dup: false,
-///     subscription_ids: Vec::new(),
-/// };
+/// let _ = mqtt_glide::InboundMessage { retain: true, ..mqtt_glide::InboundMessage::new("t", "x") };
 /// ```
 ///
 /// ```compile_fail
-/// let _ = mqtt_glide::WillMessage {
-///     qos: mqtt_glide::QoS::AtMostOnce,
-///     retain: false,
-///     topic: "t".into(),
-///     payload: mqtt_glide::bytes::Bytes::new(),
-///     will_delay_interval: None,
-///     correlation_data: None,
-///     message_expiry_interval: None,
-///     content_type: None,
-///     user_properties: Vec::new(),
-///     payload_format_indicator: None,
-///     response_topic: None,
-/// };
+/// let _ = mqtt_glide::WillMessage { retain: true, ..mqtt_glide::WillMessage::new("t", "x") };
 /// ```
 ///
 /// ```

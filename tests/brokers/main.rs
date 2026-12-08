@@ -272,12 +272,7 @@ async fn mosquitto_broker_kill_reconnects_and_emits_connected() {
     let policy = CountingTransportReconnect {
         transport_consults: Arc::clone(&transport_consults),
     };
-    let mut c = connected(
-        options(port, "reconnect-kill").keep_alive(Duration::from_secs(5)),
-        policy,
-        8,
-    )
-    .await;
+    let mut c = connected(options(port, "reconnect-kill").keep_alive(5), policy, 8).await;
     let gen1 = c.generation;
     assert!(gen1 >= 1, "first successful connect must bump generation");
 
@@ -403,12 +398,7 @@ async fn mosquitto_handoff_full_keep_alive_no_spurious_reconnect() {
     // Short keep-alive so Mosquitto would drop us within a few seconds without PINGs.
     let keep_alive = Duration::from_secs(2);
     // Capacity 1: one fill saturates; next inbound publish stalls Read on handoff (§3.2).
-    let mut c = connected(
-        options(port, "keepalive").keep_alive(keep_alive),
-        TransportOnlyReconnect,
-        1,
-    )
-    .await;
+    let mut c = connected(options(port, "keepalive").keep_alive(2), TransportOnlyReconnect, 1).await;
     let gen_before = c.generation;
 
     let topic = "keepalive/stall";
@@ -557,12 +547,7 @@ async fn mosquitto_resubscribes_after_reconnect() {
     let Some((container, port)) = start_mosquitto().await else {
         return;
     };
-    let mut c = connected(
-        options(port, "resub").keep_alive(Duration::from_secs(5)),
-        TransportOnlyReconnect,
-        8,
-    )
-    .await;
+    let mut c = connected(options(port, "resub").keep_alive(5), TransportOnlyReconnect, 8).await;
 
     let topic = "resub/demo";
     let reasons = c

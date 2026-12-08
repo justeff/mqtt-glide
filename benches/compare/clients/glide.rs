@@ -94,7 +94,7 @@ async fn setup_ingress(cfg: &SessionCfg) -> GlideIngress {
     let qos = wire_qos(cfg.qos);
     let mut options = ConnectOptions::new(url)
         .client_id(GlideClientId::from_prefix(&cfg.client_id))
-        .keep_alive(KEEP_ALIVE)
+        .keep_alive(u16::try_from(KEEP_ALIVE.as_secs()).expect("fits"))
         .receive_maximum(client_receive_maximum())
         .command_channel_capacity(NonZeroUsize::new(REQUEST_CAPACITY).expect("non-zero"));
     if cfg.qos == BenchQos::AtLeastOnce {
@@ -124,7 +124,7 @@ async fn setup_outbound(cfg: &SessionCfg) -> GlideOutbound {
     let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{}", cfg.port)).expect("broker url");
     let options = ConnectOptions::new(url)
         .client_id(GlideClientId::from_prefix(&cfg.client_id))
-        .keep_alive(KEEP_ALIVE)
+        .keep_alive(u16::try_from(KEEP_ALIVE.as_secs()).expect("fits"))
         .receive_maximum(client_receive_maximum())
         .command_channel_capacity(NonZeroUsize::new(REQUEST_CAPACITY).expect("non-zero"));
     let (handoff_tx, _handoff_rx) = mpsc::channel::<InboundMessage>(HANDOFF_CAPACITY);

@@ -342,7 +342,7 @@ async fn first_connect_resumes_an_existing_broker_session() {
     let options = ConnectOptions::new(local_url(port))
         .client_id(ClientId::try_new("restarted-service").expect("client id"))
         .clean_start(false)
-        .session_expiry(Some(Duration::from_secs(60)))
+        .session_expiry(60)
         .connect_timeout(Duration::from_secs(1));
     let (tx, mut rx) = mpsc::channel(4);
     let mut started = TestClient::spawn(options, static_credentials(), NoReconnect, tx);
@@ -385,7 +385,7 @@ async fn lost_session_resubscribes_on_reconnect() {
 
     let options = local_options(port, "resub")
         .clean_start(false)
-        .session_expiry(Some(Duration::from_secs(60)))
+        .session_expiry(60)
         .connect_timeout(Duration::from_secs(1));
     let policy = StandardReconnectPolicy::backoff(Duration::from_millis(50), Duration::from_secs(1));
     let (tx, _rx) = mpsc::channel(4);
@@ -529,7 +529,7 @@ async fn publish_the_broker_disconnects_on_is_given_up() {
     let options = ConnectOptions::new(local_url(port))
         .client_id(ClientId::try_new("refused-publish").expect("client id"))
         .clean_start(false)
-        .session_expiry(Some(Duration::from_secs(3600)));
+        .session_expiry(3600);
     let (tx, _rx) = mpsc::channel(4);
     let started = TestClient::connected(options, static_credentials(), quick_retry(), tx).await;
     let client = &started.client;
@@ -597,7 +597,7 @@ async fn slow_but_progressing_publish_keeps_the_connection() {
     .await;
 
     let options = local_options(port, "slow-out")
-        .keep_alive(Duration::from_secs(1))
+        .keep_alive(1)
         .tcp_send_buffer_size(std::num::NonZeroU32::new(16 * 1024).expect("nz"));
     let (tx, _rx) = mpsc::channel(4);
     let mut started = TestClient::connected(options, static_credentials(), NoReconnect, tx).await;
@@ -658,7 +658,7 @@ async fn slow_but_progressing_inbound_publish_keeps_the_connection() {
     .await;
 
     let options = local_options(port, "slow-in")
-        .keep_alive(Duration::from_secs(1))
+        .keep_alive(1)
         .max_packet_size(std::num::NonZeroU32::new(4 * 1024 * 1024).expect("nz"));
     let (tx, mut rx) = mpsc::channel(4);
     let started = TestClient::connected(options, static_credentials(), NoReconnect, tx).await;
@@ -889,7 +889,7 @@ async fn resubscribe_held_by_a_full_sink_keeps_pinging() {
     .await;
 
     let options = local_options(port, "pinging-restore")
-        .keep_alive(Duration::from_secs(1))
+        .keep_alive(1)
         .ack_timeout(Duration::from_secs(1));
     let (tx, mut rx) = mpsc::channel(1);
     let started = TestClient::connected(options, static_credentials(), quick_retry(), tx).await;
@@ -1667,7 +1667,7 @@ async fn interrupted_restore_is_finished_on_a_resumed_session() {
 
     let options = local_options(port, "half-restored")
         .clean_start(false)
-        .session_expiry(Some(Duration::from_secs(60)))
+        .session_expiry(60)
         .connect_timeout(Duration::from_secs(1));
     let (tx, _rx) = mpsc::channel(4);
     let started = TestClient::connected(options, static_credentials(), quick_retry(), tx).await;

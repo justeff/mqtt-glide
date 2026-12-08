@@ -249,7 +249,8 @@ impl<H> ClientBuilder<H> {
         self
     }
 
-    /// Sets Will Delay Interval in **seconds**. Call after [`Self::will`]; no-op otherwise.
+    /// Sets Will Delay Interval in seconds; `0` omits it (no delay). Call after [`Self::will`];
+    /// no-op otherwise.
     pub fn will_delay_interval(mut self, seconds: u32) -> Self {
         self.config.options = self.config.options.will_delay_interval(seconds);
         self

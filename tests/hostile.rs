@@ -374,7 +374,7 @@ impl ReconnectPolicy for Reconnect {
 fn base_options(port: u16) -> ConnectOptions {
     ConnectOptions::new(BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url"))
         .client_id(ClientId::try_new("hostile").expect("id"))
-        .keep_alive(Duration::from_secs(60))
+        .keep_alive(60)
         .ack_timeout(Duration::from_secs(5))
         .connect_timeout(Duration::from_secs(5))
         .graceful_disconnect_timeout(Duration::from_secs(1))
@@ -874,11 +874,7 @@ async fn keep_alive_detects_a_stalled_broker(#[case] stall: Stall) {
         p.wait_eof().await;
     })
     .await;
-    let mut h = Harness::start(
-        base_options(port).keep_alive(Duration::from_secs(1)),
-        Reconnect::never(),
-        16,
-    );
+    let mut h = Harness::start(base_options(port).keep_alive(1), Reconnect::never(), 16);
     let result = h.finish(10).await;
     assert!(
         matches!(
@@ -905,9 +901,7 @@ async fn broker_that_stops_reading_gets_the_connection_dropped() {
         drop(p);
     })
     .await;
-    let opts = base_options(port)
-        .keep_alive(Duration::from_secs(2))
-        .ack_timeout(Duration::from_millis(500));
+    let opts = base_options(port).keep_alive(2).ack_timeout(Duration::from_millis(500));
     let mut h = Harness::start(opts, Reconnect::never(), 16);
     h.connected().await;
     let payload = bytes::Bytes::from(vec![7u8; 512 * 1024]);
@@ -1505,7 +1499,7 @@ impl Fleet {
     fn client(proxy: &FaultProxy, name: &str, sink: impl InboundSink) -> (MqttClient, Driver) {
         let options = ConnectOptions::new(BrokerUrl::parse(&proxy.url()).unwrap())
             .client_id(ClientId::try_new(name).unwrap())
-            .keep_alive(Duration::from_secs(2))
+            .keep_alive(2)
             .ack_timeout(Duration::from_secs(3))
             .command_channel_capacity(std::num::NonZeroUsize::new(256).unwrap());
         let policy = StandardReconnectPolicy::backoff(Duration::from_millis(100), Duration::from_secs(1));

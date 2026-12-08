@@ -111,7 +111,7 @@ async fn broker_that_stops_reading_ends_the_session(#[case] keep_alive: Duration
     .await;
     let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
     let options = ConnectOptions::new(url)
-        .keep_alive(keep_alive)
+        .keep_alive(u16::try_from(keep_alive.as_secs()).expect("fits"))
         .ack_timeout(Duration::from_millis(500))
         .ack_stall_timeout(ack_stall);
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);

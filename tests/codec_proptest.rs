@@ -576,7 +576,7 @@ fn arb_will_message() -> impl Strategy<Value = WillMessage> {
             prop::option::of(any::<u32>()),
             arb_opt_text(),
             arb_v5_user_properties(),
-            prop::option::of(any::<bool>()),
+            any::<bool>(),
             arb_opt_text(), // Response Topic: a valid Topic Name (no wildcards / NUL)
         ),
     )

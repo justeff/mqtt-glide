@@ -313,7 +313,7 @@ impl RequestBuilder<'_> {
         self
     }
 
-    /// Sets the request's Message Expiry Interval in seconds.
+    /// Sets the request's Message Expiry Interval in seconds; `0` omits it.
     pub fn message_expiry(mut self, seconds: u32) -> Self {
         self.publish = self.publish.message_expiry(seconds);
         self

@@ -71,18 +71,18 @@ pub struct WillMessage {
     /// Will Payload (§3.1.3.4).
     pub payload: Bytes,
 
-    /// Will Delay Interval (§3.1.3.2.2).
+    /// Will Delay Interval (§3.1.3.2.2), in seconds; `None` is the same as 0.
     pub will_delay_interval: Option<u32>,
     /// Correlation Data (§3.1.3.2.7).
     pub correlation_data: Option<Bytes>,
-    /// Message Expiry Interval (§3.1.3.2.4).
+    /// Message Expiry Interval (§3.1.3.2.4), in seconds; `None`: the Will does not expire.
     pub message_expiry_interval: Option<u32>,
     /// Content Type (§3.1.3.2.5).
     pub content_type: Option<ByteString>,
     /// User Property (§3.1.3.2.8).
     pub user_properties: UserProperties,
-    /// Payload Format Indicator (§3.1.3.2.3).
-    pub payload_format_indicator: Option<bool>,
+    /// Payload Format Indicator (§3.1.3.2.3); `true` = UTF-8 payload, `false` omits it.
+    pub payload_format_indicator: bool,
     /// Response Topic (§3.1.3.2.6).
     pub response_topic: Option<ByteString>,
 }
@@ -104,7 +104,7 @@ impl WillMessage {
             message_expiry_interval: None,
             content_type: None,
             user_properties: Vec::new(),
-            payload_format_indicator: None,
+            payload_format_indicator: false,
             response_topic: None,
         }
     }
@@ -123,27 +123,22 @@ impl WillMessage {
         self
     }
 
-    /// Sets Will Delay Interval in **seconds** (§3.1.3.2.2).
+    /// Sets Will Delay Interval in seconds (§3.1.3.2.2); `0` omits it (no delay).
     #[inline]
     pub fn will_delay_interval(mut self, seconds: u32) -> Self {
-        self.will_delay_interval = Some(seconds);
+        self.will_delay_interval = (seconds != 0).then_some(seconds);
         self
     }
 
     /// Sets Payload Format Indicator (§3.1.3.2.3); `true` means UTF-8 payload.
-    ///
-    /// `None` (default) omits the property; `Some(false)` encodes indicator `0` on the wire
-    /// (unlike [`crate::PublishProperties::payload_format_indicator`], which is a plain `bool`
-    /// that omits the default `false`).
     #[inline]
     pub fn payload_format_indicator(mut self, is_utf8: bool) -> Self {
-        self.payload_format_indicator = Some(is_utf8);
+        self.payload_format_indicator = is_utf8;
         self
     }
 
-    /// Sets Message Expiry Interval in **seconds** (§3.1.3.2.4).
-    ///
-    /// `0` clears expiry (property omitted).
+    /// Sets Message Expiry Interval in seconds (§3.1.3.2.4); `0` omits it, so the Will does not
+    /// expire. A Message Expiry Interval of 0 itself is set on the field.
     #[inline]
     pub fn message_expiry(mut self, seconds: u32) -> Self {
         self.message_expiry_interval = (seconds != 0).then_some(seconds);
@@ -189,7 +184,7 @@ impl WillMessage {
             + encoded_property_size(&self.correlation_data)
             + encoded_property_size(&self.message_expiry_interval)
             + encoded_property_size(&self.content_type)
-            + encoded_property_size(&self.payload_format_indicator)
+            + encoded_property_size_default(&self.payload_format_indicator, false)
             + encoded_property_size(&self.response_topic)
             + self.user_properties.encoded_size()
     }
@@ -416,7 +411,7 @@ fn decode_will_message(src: &mut Bytes, flags: ConnectFlags) -> Result<WillMessa
         message_expiry_interval,
         content_type,
         user_properties,
-        payload_format_indicator,
+        payload_format_indicator: payload_format_indicator.unwrap_or(false),
         response_topic,
     })
 }
@@ -531,7 +526,7 @@ impl WireBodyEncode for Connect {
             utils::write_variable_length(prop_len as u32, buf)?; // safe: whole message size is checked for max already
 
             encode_property(&will.will_delay_interval, pt::WILL_DELAY_INT, buf)?;
-            encode_property(&will.payload_format_indicator, pt::UTF8_PAYLOAD, buf)?;
+            encode_property_default(&will.payload_format_indicator, false, pt::UTF8_PAYLOAD, buf)?;
             encode_property(&will.message_expiry_interval, pt::MSG_EXPIRY_INT, buf)?;
             encode_property(&will.content_type, pt::CONTENT_TYPE, buf)?;
             encode_property(&will.response_topic, pt::RESP_TOPIC, buf)?;
@@ -745,5 +740,18 @@ mod tests {
     fn receive_max_zero_leaves_the_property_out() {
         assert_eq!(Connect::default().receive_max(5).receive_max, NonZeroU16::new(5));
         assert_eq!(Connect::default().receive_max(5).receive_max(0).receive_max, None);
+    }
+
+    /// `0` leaves the Will's Delay and Expiry Interval out of the CONNECT (0.5 sent a Will Delay
+    /// of 0, which means the same).
+    #[test]
+    fn will_intervals_of_zero_are_omitted() {
+        let will = WillMessage::new("t", "x").will_delay_interval(5).message_expiry(9);
+        assert_eq!(
+            (will.will_delay_interval, will.message_expiry_interval),
+            (Some(5), Some(9))
+        );
+        let will = will.will_delay_interval(0).message_expiry(0);
+        assert_eq!((will.will_delay_interval, will.message_expiry_interval), (None, None));
     }
 }

@@ -1008,7 +1008,7 @@ mod tests {
             max_packet_size: Some(1024),
             ..Default::default()
         };
-        let session = apply_connack(Duration::from_secs(60), 0, "", &ack).expect("success");
+        let session = apply_connack(60, 0, "", &ack).expect("success");
         apply_session_limits_to_codecs(&mut framed_write, &session);
 
         // Outbound capped by broker CONNACK ([MQTT-3.2.2-15]); this unit test starts with

@@ -38,7 +38,7 @@ pub const DEFAULT_MAX_PACKET_SIZE: NonZeroU32 = nonzero!(1_048_576u32);
 pub const DEFAULT_RECEIVE_MAXIMUM: NonZeroU16 = nonzero!(256u16);
 
 /// Default MQTT keep-alive interval when not overridden.
-const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(60);
+const DEFAULT_KEEP_ALIVE: u16 = 60;
 
 /// Default deadline waiting for PUBACK / SUBACK / UNSUBACK after the matching request.
 pub const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -78,7 +78,7 @@ pub const DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2)
 /// use mqtt_glide::{BrokerUrl, ConnectOptions, TcpKeepalive};
 ///
 /// let options = ConnectOptions::new(BrokerUrl::parse("mqtt://127.0.0.1:1883").expect("valid"))
-///     .keep_alive(Duration::ZERO)
+///     .keep_alive(0)
 ///     .tcp_keepalive(TcpKeepalive::new(Duration::from_secs(60), Duration::from_secs(10), 3));
 /// # drop(options);
 /// ```
@@ -165,8 +165,8 @@ pub struct ConnectOptions {
     pub broker_url: BrokerUrl,
     /// MQTT client identifier sent in CONNECT, if set.
     pub client_id: Option<ClientId>,
-    /// MQTT keep-alive interval.
-    pub keep_alive: Duration,
+    /// MQTT Keep Alive in seconds; 0: off.
+    pub keep_alive: u16,
     /// Client **Receive Maximum** (inbound QoS-1 pipelining window).
     pub receive_maximum: NonZeroU16,
     /// MQTT v5 **Clean Start** flag.
@@ -175,12 +175,12 @@ pub struct ConnectOptions {
     /// QoS 1 publishes are then resent with DUP after a reconnect ([MQTT-4.4.0-1]; in memory,
     /// not across restarts), and subscriptions are re-issued whenever the broker answers
     /// `session_present = false`. Resume also needs a non-zero [`Self::session_expiry`] —
-    /// with the default (`None` → 0 on the wire) the broker ends the session on disconnect.
+    /// with the default 0 the broker ends the session on disconnect.
     /// Cross-process resume requires a stable [`ClientId`] (via [`ClientId::try_new`]).
     /// [`ClientId::from_prefix`] always mints a fresh UUID.
     pub clean_start: bool,
-    /// Optional **Session Expiry Interval** (omit property when `None`).
-    pub session_expiry: Option<Duration>,
+    /// **Session Expiry Interval** in seconds; 0: the session ends with the connection.
+    pub session_expiry: u32,
     /// Whether `TCP_NODELAY` is enabled on the underlying socket.
     pub tcp_nodelay: bool,
     /// Socket send buffer (`SO_SNDBUF`) in bytes, set before connecting. `None` (default)
@@ -303,7 +303,7 @@ impl ConnectOptions {
             keep_alive: DEFAULT_KEEP_ALIVE,
             receive_maximum: DEFAULT_RECEIVE_MAXIMUM,
             clean_start: true,
-            session_expiry: None,
+            session_expiry: 0,
             tcp_nodelay: true,
             tcp_send_buffer_size: None,
             tcp_recv_buffer_size: None,
@@ -384,18 +384,17 @@ impl ConnectOptions {
     ///
     /// Use [`ClientId::try_new`] for a stable ID across process restarts, or
     /// [`ClientId::from_prefix`] for a fresh random ID. Without one (only with [`crate::connect`];
-    /// the builder generates one) the broker assigns an ID, which the client keeps for its later
+    /// (the builder generates one), the broker assigns an ID, which the client keeps for its later
     /// connections to that broker ([`SessionParams::client_id`](crate::SessionParams::client_id)).
     pub fn client_id(mut self, client_id: ClientId) -> Self {
         self.client_id = Some(client_id);
         self
     }
 
-    /// Sets the MQTT keep-alive interval: whole seconds, fractions dropped (under one second
-    /// turns keep-alive off), at most 65 535 s. With keep-alive off a dead network path is
-    /// not noticed; [`Self::tcp_keepalive`] can still notice it.
-    pub fn keep_alive(mut self, keep_alive: Duration) -> Self {
-        self.keep_alive = keep_alive;
+    /// Sets the MQTT Keep Alive in seconds (§3.1.2.10); `0` turns it off. With Keep Alive off a
+    /// dead network path is not noticed; [`Self::tcp_keepalive`] can still notice it.
+    pub fn keep_alive(mut self, seconds: u16) -> Self {
+        self.keep_alive = seconds;
         self
     }
 
@@ -432,9 +431,11 @@ impl ConnectOptions {
         self
     }
 
-    /// Sets optional **Session Expiry Interval** (omit property when `None`).
-    pub fn session_expiry(mut self, session_expiry: Option<Duration>) -> Self {
-        self.session_expiry = session_expiry;
+    /// Sets the **Session Expiry Interval** in seconds (§3.1.2.11.2): how long the broker keeps
+    /// the session after the connection ends. `0` (the default) ends it with the connection,
+    /// `u32::MAX` keeps it for good.
+    pub fn session_expiry(mut self, seconds: u32) -> Self {
+        self.session_expiry = seconds;
         self
     }
 
@@ -556,13 +557,12 @@ impl ConnectOptions {
         self
     }
 
-    /// Sets Will Delay Interval in **seconds** on an existing Will (§3.1.3.2.2).
+    /// Sets Will Delay Interval in seconds on an existing Will (§3.1.3.2.2); `0` omits it (no
+    /// delay).
     ///
     /// No-op if [`Self::will`] was not called. Only meaningful with non-zero Session Expiry.
     pub fn will_delay_interval(mut self, seconds: u32) -> Self {
-        if let Some(will) = self.will_message.as_mut() {
-            will.will_delay_interval = Some(seconds);
-        }
+        self.will_message = self.will_message.map(|will| will.will_delay_interval(seconds));
         self
     }
 
@@ -585,14 +585,14 @@ mod tests {
         let url = BrokerUrl::parse("ssl://broker.example").expect("valid url");
         let options = ConnectOptions::new(url);
 
-        assert_eq!(options.keep_alive, Duration::from_secs(60));
+        assert_eq!(options.keep_alive, 60);
         assert!(options.clean_start);
         assert!(options.tcp_nodelay);
         assert!(options.tcp_send_buffer_size.is_none());
         assert!(options.tcp_keepalive.is_none());
         assert!(options.tcp_recv_buffer_size.is_none());
         assert!(!options.request_response_information);
-        assert!(options.session_expiry.is_none());
+        assert_eq!(options.session_expiry, 0);
         assert!(options.tls.is_none());
         assert!(options.will_message.is_none());
 

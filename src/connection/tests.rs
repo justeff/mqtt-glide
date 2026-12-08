@@ -529,7 +529,7 @@ async fn keep_alive_survives_handoff_stall_without_spurious_reconnect() {
 
     let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
     let options = ConnectOptions::new(url)
-        .keep_alive(keep_alive)
+        .keep_alive(u16::try_from(keep_alive.as_secs()).expect("fits"))
         .receive_maximum(NonZeroU16::new(8).expect("nz"));
     // NoReconnect: a keepalive-death must surface as Disconnected, not be masked by retry.
     let (client, connection, mut phase) = connect(
@@ -612,7 +612,7 @@ async fn missing_pingresp_disconnects_after_keep_alive() {
 
     let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
     let options = ConnectOptions::new(url)
-        .keep_alive(keep_alive)
+        .keep_alive(u16::try_from(keep_alive.as_secs()).expect("fits"))
         .receive_maximum(NonZeroU16::new(8).expect("nz"));
     let (client, connection, mut phase) = connect(
         options,
@@ -667,7 +667,7 @@ async fn inbound_publish_clears_keepalive_watchdog_without_pingresp() {
 
     let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
     let options = ConnectOptions::new(url)
-        .keep_alive(keep_alive)
+        .keep_alive(u16::try_from(keep_alive.as_secs()).expect("fits"))
         .receive_maximum(NonZeroU16::new(8).expect("nz"));
     let (client, connection, mut phase) = connect(
         options,
@@ -757,7 +757,7 @@ async fn server_keep_alive_from_connack_drives_pingreq_interval() {
 
     let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
     let options = ConnectOptions::new(url)
-        .keep_alive(client_keep_alive)
+        .keep_alive(u16::try_from(client_keep_alive.as_secs()).expect("fits"))
         .receive_maximum(NonZeroU16::new(8).expect("nz"));
     let (client, connection, mut phase) = connect(
         options,

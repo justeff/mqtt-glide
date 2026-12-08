@@ -237,7 +237,7 @@ Without an explicit `client_id`, the builder mints a fresh UUID (`ClientId::from
 
 ### No session
 
-`clean_start` is `true` and `session_expiry` is unset (property omitted; MQTT default 0 s), so the broker drops your subscriptions and anything queued for you as soon as the connection ends. Resuming a session needs `clean_start(false)` plus a non-zero `session_expiry`; when CONNACK reports `session_present = false`, the client subscribes again to everything the application subscribed to.
+`clean_start` is `true` and `session_expiry` is 0 (property omitted), so the broker drops your subscriptions and anything queued for you as soon as the connection ends. Resuming a session needs `clean_start(false)` plus a non-zero `session_expiry`; when CONNACK reports `session_present = false`, the client subscribes again to everything the application subscribed to.
 
 A service restarted with `clean_start(false)`, the same client ID and an unexpired session resumes the session the broker kept for it, and receives what was queued meanwhile. The broker keeps that session's subscriptions as well, including ones the new version no longer wants. A service that changes its subscriptions between versions should unsubscribe the old filters, or connect once with Clean Start to discard the session.
 
@@ -260,7 +260,7 @@ A caller that stops waiting earlier (its `ack_timeout` ran out during a long rec
 |---------|--------:|----------------|
 | reconnect policy | `StandardReconnectPolicy::default()`: backoff from 1 s, doubling up to 30 s, with jitter; the first connect fails at once | other bounds (`StandardReconnectPolicy::backoff`), or `NoReconnect` for a one-shot tool whose dropped connection should stay dropped |
 | `client_id` | random UUID | you need session resume across restarts (`.client_id("…")?`) |
-| `clean_start` / `session_expiry` | `true` / unset | same (needs the stable `client_id` too) |
+| `clean_start` / `session_expiry` | `true` / `0` | same (needs the stable `client_id` too) |
 | `topic_alias_maximum` / `outbound_topic_aliases` | `0` / `0` | long topics published or received often: aliases replace the topic bytes after the first message per connection |
 | `fail_fast_when_disconnected` | `false` (queue) | a publish that cannot go out now is worthless, or you buffer yourself: commands then fail with `AppError::NotConnected` during reconnects; check `client.is_connected()` for a snapshot |
 | `command_channel_capacity` | `32` | you keep more than ~32 publishes in flight |
@@ -285,7 +285,7 @@ let client = ClientBuilder::new("mqtt://127.0.0.1:1883")?
     .options(|options| {
         options
             .clean_start(false)
-            .session_expiry(Some(Duration::from_secs(3600)))
+            .session_expiry(3600)
             .fail_fast_when_disconnected(true)
             .topic_alias_maximum(16)
             .follow_server_redirects(true)
@@ -597,7 +597,7 @@ Legend: ✅ supported · ⚠️ partial / deferred · ❌ not implemented (open 
 | Request/response | ✅ | `client.requester(response_topic)` → `request(topic, payload).await` resolves with the response (correlation handled, responses bypass the inbound sink, `ResponseTimeout`); `Publish::reply_to(&request, payload)` on the answering side. Opt-in `request_response_information(true)` asks the broker for a response topic prefix (`SessionParams::response_information`) |
 | Will message (`CONNECT`) | ✅ | `.will(topic, payload)` (+ `.will_qos` / `.will_retain`); QoS 0\|1; power: `WillMessage` |
 | Socket buffers (`SO_SNDBUF` / `SO_RCVBUF`) | ✅ opt-in | `ConnectOptions::tcp_send_buffer_size` / `tcp_recv_buffer_size`, set before the TCP handshake; unset, the OS default (with its autotuning) applies |
-| TCP keepalive | ✅ opt-in | `ConnectOptions::tcp_keepalive(TcpKeepalive::new(idle, interval, retries))`; on Linux also `TCP_USER_TIMEOUT` for the same total. For connections with MQTT Keep Alive off |
+| TCP keepalive | ✅ opt-in | `ConnectOptions::tcp_keepalive(Some(TcpKeepalive::new(idle, interval, retries)))`; on Linux also `TCP_USER_TIMEOUT` for the same total. For connections with MQTT Keep Alive off |
 | Broker diagnostics (Reason String, User Properties) | ✅ | Passed through on `PUBACK` rejections (`PublishRejection`), `SUBACK` / `UNSUBACK` (`SubscribeResponse` / `UnsubscribeResponse`), and in the outcome of a broker `DISCONNECT` / refused `CONNACK`. The client's own outbound `DISCONNECT` carries no reason string |
 | Client counters (`MqttClient::stats`) | ✅ opt-in | `stats` feature; see [Metrics](#metrics). No dependencies, no metrics system chosen for you |
 | Test helpers (`TestBroker`, `FaultProxy`) | ✅ opt-in | `testing` feature; see [Testing your application](#testing-your-application) |

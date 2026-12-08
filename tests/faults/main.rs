@@ -141,7 +141,7 @@ async fn reset_mid_burst_resumed_session_delivers_everything() {
         options(proxy.port())
             .client_id(ClientId::try_new("faults-resume").expect("client id"))
             .clean_start(false)
-            .session_expiry(Some(Duration::from_secs(60))),
+            .session_expiry(60),
     )
     .await;
 
@@ -228,7 +228,7 @@ async fn stalled_link_is_detected_by_keep_alive() {
     let proxy = FaultProxy::start(([127, 0, 0, 1], broker_port).into())
         .await
         .expect("fault proxy");
-    let mut session = start(options(proxy.port()).keep_alive(Duration::from_secs(1))).await;
+    let mut session = start(options(proxy.port()).keep_alive(1)).await;
 
     let stalled_at = Instant::now();
     proxy.set_stalled(true);
@@ -380,7 +380,7 @@ async fn reset_with_topic_aliases_rebinds_on_the_new_connection() {
         options(proxy.port())
             .client_id(ClientId::try_new("faults-alias").expect("client id"))
             .clean_start(false)
-            .session_expiry(Some(Duration::from_secs(60)))
+            .session_expiry(60)
             .outbound_topic_aliases(4),
     )
     .await;
@@ -483,7 +483,7 @@ async fn websocket_reset_mid_burst_resumed_session_delivers_everything() {
         ConnectOptions::new(url)
             .client_id(ClientId::try_new("faults-ws-resume").expect("client id"))
             .clean_start(false)
-            .session_expiry(Some(Duration::from_secs(60))),
+            .session_expiry(60),
     )
     .await;
 

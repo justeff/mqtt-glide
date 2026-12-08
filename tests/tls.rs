@@ -424,7 +424,7 @@ async fn slow_but_progressing_publish_over_tls_keeps_the_connection() {
         mqtt_glide::BrokerUrl::parse(&format!("mqtts://localhost:{port}")).expect("url"),
     )
     .tls(TlsConfig::ca_pem(read("ca.pem")).expect("ca"))
-    .keep_alive(Duration::from_secs(1))
+    .keep_alive(1)
     .tcp_send_buffer_size(std::num::NonZeroU32::new(4096).expect("nz"));
     let (tx, _rx) = tokio::sync::mpsc::channel::<mqtt_glide::InboundMessage>(4);
     let (client, connection, mut phase) = mqtt_glide::connect(

@@ -87,7 +87,8 @@ macro_rules! publish_setters {
             self
         }
 
-        /// Sets Message Expiry Interval in **seconds** (§3.3.2.3.3); `0` omits the property.
+        /// Sets Message Expiry Interval in seconds (§3.3.2.3.3); `0` omits it, so the message does
+        /// not expire. A Message Expiry Interval of 0 itself is set on the field.
         #[inline]
         pub fn message_expiry(mut self, seconds: u32) -> Self {
             self.inner_mut().message.properties.message_expiry_interval = (seconds != 0).then_some(seconds);
