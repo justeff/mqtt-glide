@@ -168,4 +168,20 @@ fn main() {
         })
     };
     bench_decode("decode PUBACK (minimal)", &puback_template);
+
+    // The broker side of QoS 1 (the mock broker answers every PUBLISH this way).
+    let mut codec = V5Codec::default();
+    let mut buf = BytesMut::with_capacity(4096);
+    let start = Instant::now();
+    for i in 0..ITERS {
+        if buf.len() > 4000 {
+            buf.clear();
+        }
+        let ack = Packet::PublishAck(PublishAck {
+            packet_id: NonZeroU16::new((i % 65_535 + 1) as u16).expect("non-zero"),
+            ..Default::default()
+        });
+        codec.encode_packet(ack, &mut buf).expect("encode");
+    }
+    report("encode PUBACK (minimal)", start.elapsed(), ITERS);
 }
