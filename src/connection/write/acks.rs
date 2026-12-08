@@ -68,7 +68,7 @@ pub(super) fn publish_ack_to_result(ack: PublishAck, resent: bool) -> Result<cra
 /// [MQTT-3.11.3-2]); one that does not leaves the client unable to tell which ones the
 /// broker holds, so the connection ends with DISCONNECT 0x82.
 fn reason_count_violation(packet: &str, filters: usize, reasons: usize) -> WriteOutcome {
-    WriteOutcome::BrokerViolation(ProtocolError::Violation(format!(
+    WriteOutcome::BrokerViolation(ProtocolError::Violation(detail!(
         "{packet} carries {reasons} reason codes for {filters} topic filters"
     )))
 }

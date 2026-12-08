@@ -131,7 +131,7 @@ impl AuthExchange for ScramExchange {
 }
 
 fn protocol(what: &str) -> AuthError {
-    AuthError::Provider(format!("SCRAM: broker sent {what}"))
+    AuthError::Provider(format!("SCRAM: broker sent {what}").into())
 }
 
 fn utf8(data: Option<Bytes>) -> Result<String, AuthError> {

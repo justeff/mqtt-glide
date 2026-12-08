@@ -44,7 +44,7 @@ impl InboundTopicAliases {
         if packet.message.topic.is_empty() {
             let topic = self.topics[index]
                 .as_ref()
-                .ok_or_else(|| ProtocolError::Violation(format!("PUBLISH used unbound Topic Alias {alias}")))?;
+                .ok_or_else(|| ProtocolError::Violation(detail!("PUBLISH used unbound Topic Alias {alias}")))?;
             packet.message.topic = topic.clone();
         } else {
             // A copy, not the frame's slice: the binding lives as long as the connection, and a

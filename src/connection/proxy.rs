@@ -76,7 +76,7 @@ async fn read_response_head<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Stri
 }
 
 fn proxy_io(error: std::io::Error) -> TransportError {
-    TransportError::Connection(crate::error::ConnectionFailure::new(
+    TransportError::Connection(crate::error::ErrorDetail::new(
         Some(error.kind()),
         format!("HTTP proxy: {error}"),
     ))

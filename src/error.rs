@@ -25,7 +25,7 @@ pub enum AuthError {
     /// Does **not** invalidate cached credentials; the reconnect policy decides whether to try
     /// again.
     #[error("credentials provider failed: {0}")]
-    Provider(String),
+    Provider(ErrorDetail),
     /// The broker does not accept the [`Authenticator`](crate::Authenticator)'s method (CONNACK
     /// or DISCONNECT 0x8C Bad authentication method). Does not invalidate credentials: other
     /// ones would not help.
@@ -39,7 +39,7 @@ pub enum AuthError {
 pub enum TransportError {
     /// The TCP connection could not be established or was reset.
     #[error("connection failed: {0}")]
-    Connection(ConnectionFailure),
+    Connection(ErrorDetail),
     /// The broker refused the connection: a CONNACK with a reason code of 0x80 or above
     /// (§3.2.2.2) other than an authentication failure ([`ConnectionOutcome::Auth`]), for
     /// example 0x88 Server unavailable, 0x89 Server busy, 0x8A Banned or 0x9F Connection rate
@@ -77,7 +77,7 @@ pub enum TransportError {
     },
     /// TLS handshake or certificate validation failed.
     #[error("tls error: {0}")]
-    Tls(String),
+    Tls(ErrorDetail),
     /// The connection was open but the broker did not answer: no reply to what the client
     /// was waiting for came within `after`, while the client itself kept up. The client ends
     /// such a connection and reconnects.
@@ -136,10 +136,10 @@ impl fmt::Display for Awaited {
 pub enum ProtocolError {
     /// A received frame could not be decoded.
     #[error("decode error: {0}")]
-    Decode(String),
+    Decode(ErrorDetail),
     /// An unexpected or disallowed packet was received.
     #[error("protocol violation: {0}")]
-    Violation(String),
+    Violation(ErrorDetail),
     /// Inbound Topic Alias is not supported (Topic Alias Maximum = 0).
     #[error("inbound topic alias is not supported")]
     TopicAliasNotSupported,
@@ -260,24 +260,57 @@ pub enum AppError {
     },
 }
 
-/// Why a connection failed, in [`TransportError::Connection`]: a description and, when an I/O
-/// error caused it, its [`std::io::ErrorKind`] (also [`TimedOut`](std::io::ErrorKind::TimedOut)
-/// for a step that ran out of time).
+/// The details of an error: a description, the [`std::io::ErrorKind`] when an I/O error caused
+/// it (also [`TimedOut`](std::io::ErrorKind::TimedOut) for a step that ran out of time), and the
+/// error that caused it, if any.
 ///
-/// Built from a text with `From<&str>` / `From<String>`, for example to test a reconnect policy:
-/// `TransportError::Connection("reset".into())`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectionFailure {
+/// Displays as its description, which already holds the cause's own text; the cause itself is
+/// reachable with [`Self::get_ref`], for example to downcast to a `rustls::Error` (of the
+/// rustls version this crate uses), and its [`source`](std::error::Error::source) continues the
+/// chain, as [`std::io::Error`] does.
+///
+/// Two details are equal when kind and description are, whatever their causes.
+///
+/// Built from a text with `From<&str>` / `From<String>` (`TransportError::Connection("reset".into())`
+/// to test a reconnect policy), or from an error with [`Self::from_error`] (a
+/// [`CredentialsProvider`](crate::CredentialsProvider) that wraps the error of its token service).
+#[derive(Debug, Clone)]
+pub struct ErrorDetail {
     kind: Option<std::io::ErrorKind>,
     message: String,
+    cause: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
 }
 
-impl ConnectionFailure {
-    /// A failure of `kind`, described by `message`.
+// The cause is only ever read, through `source()`; without these, a `dyn Error` would take
+// unwind safety from every error type of the crate (as `anyhow::Error` also declares).
+impl std::panic::UnwindSafe for ErrorDetail {}
+impl std::panic::RefUnwindSafe for ErrorDetail {}
+
+impl ErrorDetail {
+    /// A detail of `kind`, described by `message`, with no cause.
     pub(crate) fn new(kind: Option<std::io::ErrorKind>, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
+            cause: None,
+        }
+    }
+
+    /// The detail of `error`: its text, and `error` as the cause (with its kind when it is an
+    /// [`std::io::Error`]).
+    pub fn from_error(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::caused_by(error.to_string(), error)
+    }
+
+    /// `cause`, described by `message`, which should hold the cause's text.
+    pub(crate) fn caused_by(message: impl Into<String>, cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+        let kind = (&cause as &dyn std::error::Error)
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind);
+        Self {
+            kind,
+            message: message.into(),
+            cause: Some(std::sync::Arc::new(cause)),
         }
     }
 
@@ -292,33 +325,53 @@ impl ConnectionFailure {
         &self.message
     }
 
+    /// The error that caused it, if one did.
+    pub fn get_ref(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
+        self.cause.as_deref()
+    }
+
     /// A step that ran out of time.
     pub(crate) fn timed_out(message: impl Into<String>) -> Self {
         Self::new(Some(std::io::ErrorKind::TimedOut), message)
     }
 }
 
-impl fmt::Display for ConnectionFailure {
+impl PartialEq for ErrorDetail {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.message == other.message
+    }
+}
+
+impl Eq for ErrorDetail {}
+
+impl fmt::Display for ErrorDetail {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.message)
     }
 }
 
-impl From<&str> for ConnectionFailure {
+impl std::error::Error for ErrorDetail {
+    /// The cause's own source: the cause's text is already in the description.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause.as_ref()?.source()
+    }
+}
+
+impl From<&str> for ErrorDetail {
     fn from(message: &str) -> Self {
         Self::new(None, message)
     }
 }
 
-impl From<String> for ConnectionFailure {
+impl From<String> for ErrorDetail {
     fn from(message: String) -> Self {
         Self::new(None, message)
     }
 }
 
-impl From<std::io::Error> for ConnectionFailure {
+impl From<std::io::Error> for ErrorDetail {
     fn from(error: std::io::Error) -> Self {
-        Self::new(Some(error.kind()), error.to_string())
+        Self::from_error(error)
     }
 }
 
@@ -505,5 +558,33 @@ mod tests {
             ConnectError::Application(AppError::Internal(message)) if message == "lock poisoned"
         ));
         assert_eq!(ConnectionOutcome::from(connect), outcome);
+    }
+
+    /// A detail compares by kind and text only, takes the kind of an I/O cause, keeps the cause
+    /// for a downcast and continues the chain with the cause's own source.
+    #[test]
+    fn an_error_detail_keeps_its_cause_out_of_equality() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("outer: inner gone")]
+        struct Outer(#[source] std::io::Error);
+
+        let io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset by peer");
+        let detail = ErrorDetail::from(io);
+        assert_eq!(detail.kind(), Some(std::io::ErrorKind::ConnectionReset));
+        assert_eq!(
+            detail,
+            ErrorDetail::new(Some(std::io::ErrorKind::ConnectionReset), "reset by peer")
+        );
+        assert!(detail.get_ref().is_some_and(|cause| cause.is::<std::io::Error>()));
+        assert!(
+            std::error::Error::source(&detail).is_none(),
+            "the cause's text is the description"
+        );
+
+        let wrapped = ErrorDetail::from_error(Outer(std::io::Error::other("inner gone")));
+        assert_eq!(wrapped.message(), "outer: inner gone");
+        assert_eq!(wrapped.kind(), None);
+        let next = std::error::Error::source(&wrapped).expect("the cause's source");
+        assert_eq!(next.to_string(), "inner gone");
     }
 }

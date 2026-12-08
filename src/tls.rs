@@ -83,11 +83,11 @@ pub enum TlsConfigError {
     NoPrivateKey,
     /// The PEM data is malformed.
     #[error("invalid PEM: {0}")]
-    InvalidPem(String),
+    InvalidPem(crate::ErrorDetail),
     /// rustls refused a certificate or key: not a valid CA certificate, a key type the crypto
     /// provider does not support, or a key whose public half differs from the certificate's.
     #[error("rejected by rustls: {0}")]
-    Rejected(String),
+    Rejected(crate::ErrorDetail),
     /// Not a DNS name or IP address.
     #[error("invalid TLS server name: {0}")]
     InvalidServerName(String),
@@ -241,7 +241,7 @@ impl TlsConfig {
     /// written file or none.
     ///
     /// Blocks: it reads files and the OS trust store. The connect runs it on the blocking pool.
-    pub(crate) fn client_config(&self) -> Result<rustls::ClientConfig, String> {
+    pub(crate) fn client_config(&self) -> Result<rustls::ClientConfig, crate::ErrorDetail> {
         match self.build_client_config() {
             Err(_) if self.reads_files() => {
                 std::thread::sleep(ROTATION_RETRY_DELAY);
@@ -251,7 +251,7 @@ impl TlsConfig {
         }
     }
 
-    fn build_client_config(&self) -> Result<rustls::ClientConfig, String> {
+    fn build_client_config(&self) -> Result<rustls::ClientConfig, crate::ErrorDetail> {
         let roots = match &self.roots {
             Roots::System => system_root_store(RootCertStore::empty(), true)?,
             Roots::Custom { anchors, system } => {
@@ -259,7 +259,7 @@ impl TlsConfig {
                     Anchors::Parsed(anchors) => root_store(anchors),
                     Anchors::File(path) => root_store(&parse_certificates(&read_file(path)?).map_err(at(path))?),
                 }
-                .map_err(|error| error.to_string())?;
+                .map_err(crate::ErrorDetail::from_error)?;
                 if *system {
                     system_root_store(store, false)?
                 } else {
@@ -274,14 +274,19 @@ impl TlsConfig {
         let builder = || {
             rustls::ClientConfig::builder_with_provider(Arc::new(selected_crypto_provider()))
                 .with_safe_default_protocol_versions()
-                .map_err(|error| format!("rustls protocol versions unavailable for selected crypto provider: {error}"))
+                .map_err(|error| {
+                    crate::ErrorDetail::caused_by(
+                        format!("rustls protocol versions unavailable for selected crypto provider: {error}"),
+                        error,
+                    )
+                })
                 .map(|builder| builder.with_root_certificates(Arc::clone(&roots)))
         };
         let mut config = match &self.client_auth {
             None => builder()?.with_no_client_auth(),
             Some(ClientAuth::Parsed { chain, key }) => builder()?
                 .with_client_auth_cert(chain.to_vec(), key.clone_key())
-                .map_err(|error| format!("client certificate: {error}"))?,
+                .map_err(|error| crate::ErrorDetail::caused_by(format!("client certificate: {error}"), error))?,
             Some(ClientAuth::Files { chain, key }) => {
                 let (chain_pem, key_pem) = (read_file(chain)?, Zeroizing::new(read_file(key)?));
                 client_auth_from_pem(builder()?, chain, &chain_pem, key, &key_pem)?
@@ -301,12 +306,12 @@ fn client_auth_from_pem(
     chain_pem: &[u8],
     key: &Path,
     key_pem: &[u8],
-) -> Result<rustls::ClientConfig, String> {
+) -> Result<rustls::ClientConfig, crate::ErrorDetail> {
     let certificates = parse_certificates(chain_pem).map_err(at(chain))?;
     let key_der = parse_private_key(key_pem).map_err(at(key))?;
-    builder
-        .with_client_auth_cert(certificates, key_der)
-        .map_err(|error| format!("client certificate {}: {error}", chain.display()))
+    builder.with_client_auth_cert(certificates, key_der).map_err(|error| {
+        crate::ErrorDetail::caused_by(format!("client certificate {}: {error}", chain.display()), error)
+    })
 }
 
 impl fmt::Debug for TlsConfig {
@@ -396,21 +401,22 @@ fn pem_error(error: pem::Error) -> TlsConfigError {
         pem::Error::SectionTooLarge => "a section is larger than 256 MB",
         _ => "unreadable PEM",
     };
-    TlsConfigError::InvalidPem(reason.to_owned())
+    // Not the pem error as the cause: it holds the line it failed on, which can be key material.
+    TlsConfigError::InvalidPem(reason.into())
 }
 
 fn root_store(anchors: &[CertificateDer<'static>]) -> Result<RootCertStore, TlsConfigError> {
     let mut store = RootCertStore::empty();
     for anchor in anchors {
-        store
-            .add(anchor.clone())
-            .map_err(|error| TlsConfigError::Rejected(format!("CA certificate: {error}")))?;
+        store.add(anchor.clone()).map_err(|error| {
+            TlsConfigError::Rejected(crate::ErrorDetail::caused_by(format!("CA certificate: {error}"), error))
+        })?;
     }
     Ok(store)
 }
 
 /// Adds the OS trust store; with `required`, finding no usable anchor is an error.
-fn system_root_store(mut store: RootCertStore, required: bool) -> Result<RootCertStore, String> {
+fn system_root_store(mut store: RootCertStore, required: bool) -> Result<RootCertStore, crate::ErrorDetail> {
     let native = rustls_native_certs::load_native_certs();
     // One certificate the OS store holds but rustls cannot parse must not fail every TLS
     // connect: it is skipped, as browsers do. Only a store with no usable anchor is an error.
@@ -419,11 +425,10 @@ fn system_root_store(mut store: RootCertStore, required: bool) -> Result<RootCer
         tracing::warn!(skipped, "system trust store: skipped certificates rustls cannot parse");
     }
     if required && store.is_empty() {
-        return Err(native
-            .errors
-            .first()
-            .map(|error| error.to_string())
-            .unwrap_or_else(|| "no system trust anchors found".into()));
+        return Err(native.errors.into_iter().next().map_or_else(
+            || "no system trust anchors found".into(),
+            crate::ErrorDetail::from_error,
+        ));
     }
     Ok(store)
 }
@@ -432,20 +437,21 @@ fn system_root_store(mut store: RootCertStore, required: bool) -> Result<RootCer
 fn check_client_auth(chain: &[CertificateDer<'static>], key: &PrivateKeyDer<'static>) -> Result<(), TlsConfigError> {
     rustls::ClientConfig::builder_with_provider(Arc::new(selected_crypto_provider()))
         .with_safe_default_protocol_versions()
-        .map_err(|error| TlsConfigError::Rejected(error.to_string()))?
+        .map_err(|error| TlsConfigError::Rejected(crate::ErrorDetail::from_error(error)))?
         .with_root_certificates(RootCertStore::empty())
         .with_client_auth_cert(chain.to_vec(), key.clone_key())
         .map(drop)
-        .map_err(|error| TlsConfigError::Rejected(error.to_string()))
+        .map_err(|error| TlsConfigError::Rejected(crate::ErrorDetail::from_error(error)))
 }
 
 /// Reads a certificate or key file; the error names the path, never the content.
-fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|error| format!("reading {}: {error}", path.display()))
+fn read_file(path: &Path) -> Result<Vec<u8>, crate::ErrorDetail> {
+    std::fs::read(path)
+        .map_err(|error| crate::ErrorDetail::caused_by(format!("reading {}: {error}", path.display()), error))
 }
 
-fn at(path: &Path) -> impl Fn(TlsConfigError) -> String + '_ {
-    move |error| format!("{}: {error}", path.display())
+fn at(path: &Path) -> impl Fn(TlsConfigError) -> crate::ErrorDetail + '_ {
+    move |error| crate::ErrorDetail::caused_by(format!("{}: {error}", path.display()), error)
 }
 
 #[cfg(test)]

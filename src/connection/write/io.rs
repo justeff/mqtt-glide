@@ -900,6 +900,6 @@ where
 pub(super) fn map_encode_error(error: EncodeError) -> WriteOutcome {
     match error {
         EncodeError::Io(failure) => WriteOutcome::Transport(TransportError::Connection(failure)),
-        other => WriteOutcome::Protocol(ProtocolError::Violation(other.to_string())),
+        other => WriteOutcome::Protocol(ProtocolError::Violation(crate::ErrorDetail::from_error(other))),
     }
 }

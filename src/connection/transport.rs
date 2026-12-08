@@ -20,7 +20,7 @@ use crate::auth::check_auth_data;
 use crate::client::SharedCredentials;
 use crate::codec::v5::ToReasonCode;
 use crate::codec::{Auth, AuthReasonCode, ConnectAck, DecodeError, DecodedFrame, DisconnectReason, Packet, V5Codec};
-use crate::error::ConnectionFailure;
+use crate::error::ErrorDetail;
 use crate::error::{ConnectionOutcome, ProtocolError, TransportError};
 use crate::options::ConnectOptions;
 
@@ -30,7 +30,7 @@ type TlsIo = TlsStream<MarkWritten<TcpStream>>;
 #[derive(Default)]
 pub(crate) struct TlsConfigLoad {
     /// A read that outlived its attempt; the next one waits for it.
-    loading: Option<tokio::task::JoinHandle<Result<rustls::ClientConfig, String>>>,
+    loading: Option<tokio::task::JoinHandle<Result<rustls::ClientConfig, ErrorDetail>>>,
     /// The configuration of a [`crate::TlsConfig`] that names no files, kept: the OS trust
     /// store is not read again for every connection, and reconnects can resume the TLS session
     /// from its cache. Dropped after a failed handshake, so a changed trust store counts then.
@@ -180,7 +180,7 @@ where
     progress.last_write = Some(tokio::time::Instant::now());
 
     let ack = loop {
-        let challenge = match read_connack(framed_read, deadline, options.connect_timeout).await {
+        let challenge = match within_connect(deadline, options, "CONNACK", read_connack(framed_read)).await? {
             Ok(HandshakePacket::ConnectAck(ack)) => break ack,
             Ok(HandshakePacket::Auth(auth)) => auth,
             Err((outcome, None)) => return Err(outcome),
@@ -325,7 +325,7 @@ async fn within_connect<T>(
     timeout_at(tokio::time::Instant::from_std(deadline), step)
         .await
         .map_err(|_| {
-            ConnectionOutcome::Transport(TransportError::Connection(ConnectionFailure::timed_out(format!(
+            ConnectionOutcome::Transport(TransportError::Connection(ErrorDetail::timed_out(format!(
                 "{what} timed out after {:?}",
                 options.connect_timeout
             ))))
@@ -339,7 +339,7 @@ pub(crate) fn check_broker_auth(
     expected: AuthReasonCode,
 ) -> Result<(), ProtocolError> {
     if auth.reason_code != expected {
-        return Err(ProtocolError::Violation(format!(
+        return Err(ProtocolError::Violation(detail!(
             "broker AUTH with reason {:?} where {expected:?} belongs",
             auth.reason_code
         )));
@@ -393,17 +393,9 @@ pub(crate) async fn open_tcp(options: &ConnectOptions, deadline: Instant) -> Res
         None => (host, port),
     };
     let dial = connect_tcp(addr.0, addr.1, options, deadline);
-    let mut stream = match timeout_at(tokio::time::Instant::from_std(deadline), dial).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            return Err(ConnectionOutcome::Transport(TransportError::Connection(error.into())));
-        }
-        Err(_) => {
-            return Err(ConnectionOutcome::Transport(TransportError::Connection(
-                ConnectionFailure::timed_out(format!("TCP connect timed out after {:?}", options.connect_timeout)),
-            )));
-        }
-    };
+    let mut stream = within_connect(deadline, options, "TCP connect", dial)
+        .await?
+        .map_err(|error| ConnectionOutcome::Transport(TransportError::Connection(error.into())))?;
 
     let configured = stream
         .set_nodelay(options.tcp_nodelay)
@@ -417,18 +409,9 @@ pub(crate) async fn open_tcp(options: &ConnectOptions, deadline: Instant) -> Res
 
     if let Some(proxy) = &options.http_proxy {
         let tunnel = super::proxy::tunnel(&mut stream, proxy, host, port);
-        match timeout_at(tokio::time::Instant::from_std(deadline), tunnel).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(ConnectionOutcome::Transport(error)),
-            Err(_) => {
-                return Err(ConnectionOutcome::Transport(TransportError::Connection(
-                    ConnectionFailure::timed_out(format!(
-                        "HTTP proxy tunnel timed out after {:?}",
-                        options.connect_timeout
-                    )),
-                )));
-            }
-        }
+        within_connect(deadline, options, "HTTP proxy tunnel", tunnel)
+            .await?
+            .map_err(ConnectionOutcome::Transport)?;
     }
 
     Ok(stream)
@@ -583,8 +566,10 @@ async fn tls_connect(
     load: &mut TlsConfigLoad,
 ) -> Result<TlsIo, ConnectionOutcome> {
     let tls = options.tls.clone().unwrap_or_default();
-    let tls_error = |message| ConnectionOutcome::Transport(TransportError::Tls(message));
-    let server_name = tls.server_name_for(options.broker_url.host()).map_err(tls_error)?;
+    let tls_error = |detail: ErrorDetail| ConnectionOutcome::Transport(TransportError::Tls(detail));
+    let server_name = tls
+        .server_name_for(options.broker_url.host())
+        .map_err(|error| tls_error(error.into()))?;
     let config = match load.built.clone() {
         Some(config) => config,
         None => {
@@ -601,14 +586,19 @@ async fn tls_connect(
                     load.loading = None;
                     match loaded {
                         Ok(config) => Arc::new(config.map_err(tls_error)?),
-                        Err(error) => return Err(tls_error(format!("TLS configuration failed: {error}"))),
+                        Err(error) => {
+                            return Err(tls_error(ErrorDetail::caused_by(
+                                format!("TLS configuration failed: {error}"),
+                                error,
+                            )));
+                        }
                     }
                 }
                 Err(_) => {
-                    return Err(tls_error(format!(
+                    return Err(tls_error(ErrorDetail::timed_out(format!(
                         "reading the TLS configuration timed out after {:?}",
                         options.connect_timeout
-                    )));
+                    ))));
                 }
             };
             if keep {
@@ -627,12 +617,11 @@ async fn tls_connect(
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(error)) => {
             load.built = None;
-            Err(ConnectionOutcome::Transport(TransportError::Tls(error.to_string())))
+            Err(ConnectionOutcome::Transport(TransportError::Tls(error.into())))
         }
-        Err(_) => Err(ConnectionOutcome::Transport(TransportError::Tls(format!(
-            "TLS handshake timed out after {:?}",
-            options.connect_timeout
-        )))),
+        Err(_) => Err(ConnectionOutcome::Transport(TransportError::Tls(
+            ErrorDetail::timed_out(format!("TLS handshake timed out after {:?}", options.connect_timeout)),
+        ))),
     }
 }
 
@@ -646,36 +635,13 @@ enum HandshakePacket {
 /// broker sent a packet that is broken or has no place before CONNACK.
 type ConnackRead = Result<HandshakePacket, (ConnectionOutcome, Option<DisconnectReason>)>;
 
-async fn read_connack<R>(
-    framed_read: &mut FramedRead<R, V5Codec>,
-    deadline: Instant,
-    connect_timeout: Duration,
-) -> ConnackRead
-where
-    R: AsyncRead + Unpin,
-{
-    timeout_at(
-        tokio::time::Instant::from_std(deadline),
-        read_connack_unbounded(framed_read),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        Err((
-            ConnectionOutcome::Transport(TransportError::Connection(ConnectionFailure::timed_out(format!(
-                "CONNACK timed out after {connect_timeout:?}"
-            )))),
-            None,
-        ))
-    })
-}
-
-async fn read_connack_unbounded<R>(framed_read: &mut FramedRead<R, V5Codec>) -> ConnackRead
+async fn read_connack<R>(framed_read: &mut FramedRead<R, V5Codec>) -> ConnackRead
 where
     R: AsyncRead + Unpin,
 {
     let unexpected = |packet: String| {
         Err((
-            ConnectionOutcome::Protocol(ProtocolError::Violation(format!("expected CONNACK, got {packet}"))),
+            ConnectionOutcome::Protocol(ProtocolError::Violation(detail!("expected CONNACK, got {packet}"))),
             Some(DisconnectReason::ProtocolError),
         ))
     };
@@ -687,10 +653,13 @@ where
         Some(Err(DecodeError::Io(failure))) => {
             Err((ConnectionOutcome::Transport(TransportError::Connection(failure)), None))
         }
-        Some(Err(error)) => Err((
-            ConnectionOutcome::Protocol(ProtocolError::Decode(error.to_string())),
-            Some(error.to_reason_code()),
-        )),
+        Some(Err(error)) => {
+            let reason = error.to_reason_code();
+            Err((
+                ConnectionOutcome::Protocol(ProtocolError::Decode(ErrorDetail::from_error(error))),
+                Some(reason),
+            ))
+        }
         None => Err((
             ConnectionOutcome::Transport(TransportError::Connection("connection closed before CONNACK".into())),
             None,

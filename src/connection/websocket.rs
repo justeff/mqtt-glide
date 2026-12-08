@@ -76,7 +76,7 @@ where
         Ok(result) => result.map_err(ws_error)?,
         Err(_) => {
             return Err(ConnectionOutcome::Transport(TransportError::Connection(
-                crate::error::ConnectionFailure::timed_out(format!(
+                crate::error::ErrorDetail::timed_out(format!(
                     "WebSocket handshake timed out after {:?}",
                     options.connect_timeout
                 )),
@@ -125,7 +125,7 @@ fn ws_error(error: tungstenite::Error) -> ConnectionOutcome {
         tungstenite::Error::Io(io) => Some(io.kind()),
         _ => None,
     };
-    ConnectionOutcome::Transport(TransportError::Connection(crate::error::ConnectionFailure::new(
+    ConnectionOutcome::Transport(TransportError::Connection(crate::error::ErrorDetail::new(
         kind,
         format!("WebSocket: {error}"),
     )))

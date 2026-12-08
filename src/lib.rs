@@ -57,6 +57,13 @@
 #[cfg(not(any(feature = "tls-rustls-aws-lc", feature = "tls-rustls-ring")))]
 compile_error!("enable `tls-rustls-aws-lc` or `tls-rustls-ring`");
 
+/// An [`ErrorDetail`] described by `format!` arguments.
+macro_rules! detail {
+    ($($arg:tt)*) => {
+        $crate::ErrorDetail::from(format!($($arg)*))
+    };
+}
+
 mod ack;
 mod auth;
 pub mod builder;
@@ -112,7 +119,7 @@ pub use codec::{
 };
 pub use connection::{Connection, LifecycleHook, NoopLifecycle, SessionParams, SessionPhase};
 pub use error::{
-    AppError, AuthError, Awaited, BackpressureKind, ConnectError, ConnectionFailure, ConnectionOutcome, ProtocolError,
+    AppError, AuthError, Awaited, BackpressureKind, ConnectError, ConnectionOutcome, ErrorDetail, ProtocolError,
     ShutdownError, TransportError,
 };
 pub use inbound_sink::{InboundSink, InboundSinkClosed, InboundTrySendError, OnInboundSink};
@@ -222,4 +229,10 @@ const _: () = {
     let _ = unwind_safe::<Requester>;
     let _ = unwind_safe::<PublishBuilder<'static>>;
     let _ = unwind_safe::<RequestBuilder<'static>>;
+    let _ = unwind_safe::<ErrorDetail>;
+    let _ = unwind_safe::<ConnectError>;
+    let _ = unwind_safe::<ConnectionOutcome>;
+    let _ = unwind_safe::<PublishError>;
+    let _ = unwind_safe::<SessionPhase>;
+    let _ = unwind_safe::<TlsConfigError>;
 };

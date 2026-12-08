@@ -96,7 +96,7 @@ impl ConnectCredentials {
     pub(crate) fn check(&self) -> Result<(), AuthError> {
         let max = usize::from(u16::MAX);
         if self.username.len() > max {
-            return Err(AuthError::Provider(format!(
+            return Err(AuthError::Provider(detail!(
                 "user name of {} bytes is longer than {max}",
                 self.username.len()
             )));
@@ -108,7 +108,7 @@ impl ConnectCredentials {
         }
         let password = self.password.expose().len();
         if password > max {
-            return Err(AuthError::Provider(format!(
+            return Err(AuthError::Provider(detail!(
                 "password of {password} bytes is longer than {max}"
             )));
         }

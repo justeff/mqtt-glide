@@ -1431,7 +1431,7 @@ pub(crate) fn map_broker_disconnect_outcome(disconnect: &Disconnect) -> Connecti
                 disconnect.reason_string.as_deref(),
                 disconnect.server_reference.as_deref(),
             );
-            ConnectionOutcome::Protocol(ProtocolError::Violation(format!(
+            ConnectionOutcome::Protocol(ProtocolError::Violation(detail!(
                 "broker DISCONNECT: {reason:?}{detail}"
             )))
         }

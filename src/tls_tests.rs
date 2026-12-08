@@ -160,13 +160,13 @@ fn a_missing_file_names_its_path() {
     let error = TlsConfig::ca_pem_file(&missing)
         .client_config()
         .expect_err("missing file");
-    assert!(error.contains("missing-ca.pem"), "{error}");
+    assert!(error.message().contains("missing-ca.pem"), "{error}");
 
     let dir = certs_dir();
     let tls =
         TlsConfig::ca_pem_file(dir.join("ca.pem")).client_auth_pem_files(dir.join("client.pem"), dir.join("nope.key"));
     let error = tls.client_config().expect_err("missing key");
-    assert!(error.contains("nope.key"), "{error}");
+    assert!(error.message().contains("nope.key"), "{error}");
 }
 
 #[test]
@@ -176,7 +176,7 @@ fn a_key_file_without_key_names_its_path_but_not_its_content() {
         .client_auth_pem_files(dir.join("client.pem"), dir.join("client.pem"));
     let error = tls.client_config().expect_err("no key");
     assert!(
-        error.contains("client.pem") && error.contains("no private key"),
+        error.message().contains("client.pem") && error.message().contains("no private key"),
         "{error}"
     );
 }

@@ -224,7 +224,7 @@ impl SharedAuthenticator {
 /// in the encoder and end the connection as a protocol error, so it is the authenticator's.
 pub(crate) fn check_auth_data(data: &Option<Bytes>) -> Result<(), AuthError> {
     match data {
-        Some(data) if data.len() > usize::from(u16::MAX) => Err(AuthError::Provider(format!(
+        Some(data) if data.len() > usize::from(u16::MAX) => Err(AuthError::Provider(detail!(
             "authentication data of {} bytes is longer than 65535",
             data.len()
         ))),

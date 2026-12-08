@@ -149,9 +149,9 @@ async fn assert_publishes(client: &MqttClient, broker: &TestBroker) {
     assert_eq!(broker.wait_for_publishes(1, TIMEOUT).await.len(), 1);
 }
 
-fn tls_error(result: Result<MqttClient, ConnectError>) -> String {
+fn tls_error(result: Result<MqttClient, ConnectError>) -> mqtt_glide::ErrorDetail {
     match result {
-        Err(ConnectError::Transport(TransportError::Tls(message))) => message,
+        Err(ConnectError::Transport(TransportError::Tls(detail))) => detail,
         Err(other) => panic!("expected a TLS error, got {other:?}"),
         Ok(_) => panic!("expected a TLS error, the client connected"),
     }
@@ -176,10 +176,25 @@ async fn a_broker_on_a_private_ca_is_refused_with_system_roots_or_another_ca() {
     let proxy = TlsProxy::start(&broker, false, &[]).await;
 
     let message = tls_error(connect(&proxy.url("localhost"), TlsConfig::system_roots()).await);
-    assert!(message.contains("UnknownIssuer"), "{message}");
+    assert!(message.message().contains("UnknownIssuer"), "{message}");
     let other = TlsConfig::ca_pem(read("other-ca.pem")).expect("other ca");
-    let message = tls_error(connect(&proxy.url("localhost"), other).await);
-    assert!(message.contains("UnknownIssuer"), "{message}");
+    let detail = tls_error(connect(&proxy.url("localhost"), other).await);
+    assert!(detail.message().contains("UnknownIssuer"), "{detail}");
+    // The rustls error itself is there for a program to look at.
+    let rustls_error = detail
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+        .and_then(std::io::Error::get_ref)
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+    assert!(
+        matches!(
+            rustls_error,
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ),
+        "{rustls_error:?}"
+    );
     assert_eq!(broker.connect_count(), 0);
 }
 
@@ -258,7 +273,7 @@ async fn server_name_overrides_the_url_host_for_verification_and_sni() {
 
     let tls = ca.server_name("wrong.internal").expect("name");
     let message = tls_error(connect(&proxy.url("127.0.0.1"), tls).await);
-    assert!(message.contains("not valid for name"), "{message}");
+    assert!(message.message().contains("not valid for name"), "{message}");
 }
 
 /// A renewed client certificate on disk is presented from the next reconnect on.
@@ -338,7 +353,8 @@ async fn a_hanging_certificate_file_is_bounded_by_the_connect_timeout() {
         .expect("driver task");
     match outcome {
         Err(mqtt_glide::ConnectionOutcome::Transport(TransportError::Tls(message))) => {
-            assert!(message.contains("timed out"), "{message}");
+            assert!(message.message().contains("timed out"), "{message}");
+            assert_eq!(message.kind(), Some(std::io::ErrorKind::TimedOut), "{message}");
         }
         other => panic!("expected a TLS timeout, got {other:?}"),
     }
@@ -349,14 +365,52 @@ async fn a_hanging_certificate_file_is_bounded_by_the_connect_timeout() {
     drop(listener);
 }
 
+/// A server that takes the TCP connection but never answers the TLS handshake fails the
+/// connect within `connect_timeout`, as a timeout.
+#[tokio::test]
+async fn a_silent_tls_server_is_a_timed_out_handshake() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("mqtts://localhost:{}", listener.local_addr().expect("addr").port());
+    let hold = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("accept");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(socket);
+    });
+
+    let options = mqtt_glide::ConnectOptions::new(mqtt_glide::BrokerUrl::parse(&url).expect("url"))
+        .tls(TlsConfig::ca_pem(read("ca.pem")).expect("ca"))
+        .connect_timeout(Duration::from_millis(300));
+    let (tx, _rx) = tokio::sync::mpsc::channel::<mqtt_glide::InboundMessage>(1);
+    let (_client, connection, _phase) = mqtt_glide::connect(
+        options,
+        mqtt_glide::AnonymousCredentials,
+        NoReconnect,
+        tx,
+        mqtt_glide::NoopLifecycle,
+    )
+    .expect("wiring");
+    let outcome = tokio::time::timeout(Duration::from_secs(3), connection.run())
+        .await
+        .expect("the driver gives up within the connect timeout");
+    match outcome {
+        Err(mqtt_glide::ConnectionOutcome::Transport(TransportError::Tls(detail))) => {
+            assert!(detail.message().contains("handshake timed out"), "{detail}");
+            assert_eq!(detail.kind(), Some(std::io::ErrorKind::TimedOut), "{detail}");
+        }
+        other => panic!("expected a TLS handshake timeout, got {other:?}"),
+    }
+    hold.abort();
+}
+
 #[tokio::test]
 async fn a_missing_ca_file_fails_the_connect_naming_the_file() {
     let broker = TestBroker::start().await.expect("broker");
     let proxy = TlsProxy::start(&broker, false, &[]).await;
 
     let missing = cert_path("does-not-exist.pem");
-    let message = tls_error(connect(&proxy.url("localhost"), TlsConfig::ca_pem_file(&missing)).await);
-    assert!(message.contains("does-not-exist.pem"), "{message}");
+    let detail = tls_error(connect(&proxy.url("localhost"), TlsConfig::ca_pem_file(&missing)).await);
+    assert!(detail.message().contains("does-not-exist.pem"), "{detail}");
+    assert_eq!(detail.kind(), Some(std::io::ErrorKind::NotFound));
 }
 
 /// A publish over TLS that drains slower than the stall limit (1.5 x Keep Alive) is no dead

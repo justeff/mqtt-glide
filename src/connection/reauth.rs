@@ -342,7 +342,7 @@ impl Reauth {
                 }
             },
             (State::Starting { reply, .. }, Event::TimedOut) => {
-                let error = AuthError::Provider(format!("authenticator did not start within {:?}", self.ack_timeout));
+                let error = AuthError::Provider(detail!("authenticator did not start within {:?}", self.ack_timeout));
                 let _ = reply.send(Err(AppError::Auth(error)));
                 Ok(())
             }
@@ -358,7 +358,7 @@ impl Reauth {
                 Err(error) => Err(failed(reply, error)),
             },
             (State::Responding { reply, .. } | State::Finishing { reply, .. }, Event::TimedOut) => {
-                let error = AuthError::Provider(format!("authenticator did not answer within {:?}", self.ack_timeout));
+                let error = AuthError::Provider(detail!("authenticator did not answer within {:?}", self.ack_timeout));
                 Err(failed(reply, error))
             }
             (State::Finishing { reply, .. }, Event::Finished(result)) => match result {
@@ -373,12 +373,9 @@ impl Reauth {
                 // [MQTT-4.12.1-2] A failed re-authentication closes the connection.
                 Err(Failure {
                     reason: Some(DisconnectReason::UnspecifiedError),
-                    outcome: ReadOutcome::Transport(TransportError::Connection(
-                        crate::error::ConnectionFailure::timed_out(format!(
-                            "no answer to re-authentication within {:?}",
-                            self.ack_timeout
-                        )),
-                    )),
+                    outcome: ReadOutcome::Transport(TransportError::Connection(crate::error::ErrorDetail::timed_out(
+                        format!("no answer to re-authentication within {:?}", self.ack_timeout),
+                    ))),
                 })
             }
             // `next_event` only yields the event of the current state.
@@ -407,7 +404,7 @@ impl Reauth {
                     self.challenges = self.challenges.saturating_add(1);
                     if self.challenges > MAX_CHALLENGES {
                         let error =
-                            AuthError::Provider(format!("broker kept challenging: more than {MAX_CHALLENGES} rounds"));
+                            AuthError::Provider(detail!("broker kept challenging: more than {MAX_CHALLENGES} rounds"));
                         return Err(failed(reply, error));
                     }
                 }
@@ -437,7 +434,7 @@ impl Reauth {
             // an AUTH here belongs to no exchange.
             state => {
                 self.state = state;
-                Err(protocol_failure(ProtocolError::Violation(format!(
+                Err(protocol_failure(ProtocolError::Violation(detail!(
                     "broker AUTH {:?} outside a re-authentication",
                     auth.reason_code
                 ))))
@@ -496,7 +493,7 @@ impl Reauth {
         if let Some(max) = self.broker_max_packet_size
             && encoded_len(&auth).is_none_or(|len| len > max)
         {
-            let error = AuthError::Provider(format!(
+            let error = AuthError::Provider(detail!(
                 "Authentication Data does not fit the broker's Maximum Packet Size of {max} bytes"
             ));
             if reason_code == AuthReasonCode::ReAuth {

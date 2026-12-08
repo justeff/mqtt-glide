@@ -818,7 +818,7 @@ async fn dispatch_control(
             .await,
         ),
         other => {
-            let error = ProtocolError::Violation(format!(
+            let error = ProtocolError::Violation(detail!(
                 "unexpected control packet on connected session: {:?}",
                 other.packet_type()
             ));
@@ -892,7 +892,7 @@ async fn decode_error_disconnect(control_tx: &mpsc::Sender<ControlMessage>, erro
 fn map_decode_error(error: DecodeError) -> ReadOutcome {
     match error {
         DecodeError::Io(failure) => ReadOutcome::Transport(TransportError::Connection(failure)),
-        other => ReadOutcome::Protocol(ProtocolError::Decode(other.to_string())),
+        other => ReadOutcome::Protocol(ProtocolError::Decode(crate::ErrorDetail::from_error(other))),
     }
 }
 

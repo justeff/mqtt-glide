@@ -37,7 +37,7 @@ pub enum DecodeError {
     #[error("Max size exceeded: size={size}, max={max}")]
     MaxSizeExceeded { size: u32, max: u32 },
     #[error("io error, {_0}")]
-    Io(crate::error::ConnectionFailure),
+    Io(crate::error::ErrorDetail),
 }
 
 impl From<io::Error> for DecodeError {
@@ -99,7 +99,7 @@ pub enum EncodeError {
     #[error("Packet id is required")]
     PacketIdRequired,
     #[error("io error, {_0}")]
-    Io(crate::error::ConnectionFailure),
+    Io(crate::error::ErrorDetail),
 }
 
 impl From<io::Error> for EncodeError {
