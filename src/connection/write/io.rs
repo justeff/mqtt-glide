@@ -14,6 +14,7 @@ use crate::codec::{
     Disconnect, DisconnectReason, EncodeError, Packet, PublishDelivery, PublishMessage, V5Codec, encode_publish,
     encode_publish_ack, encode_publish_with_alias,
 };
+use crate::connection::channels::OutboundAuth;
 use crate::connection::packet_id::InflightPots;
 use crate::connection::subscriptions::SubscriptionRegistry;
 use crate::connection::{
@@ -183,7 +184,7 @@ where
                     // A re-authentication still running on the read task: its answer goes out,
                     // or the broker's next challenge would never come and the exchange time out.
                     Some(ControlMessage::Auth(auth)) => {
-                        send_packet(framed, Packet::Auth(*auth), flush_abort).await?;
+                        send_auth(framed, *auth, flush_abort).await?;
                     }
                     // The read task saw a protocol violation: nothing more will be acknowledged.
                     Some(ControlMessage::ProtocolDisconnect(reason)) => {
@@ -692,7 +693,7 @@ where
             }
             flush_writes(framed, flush_abort).await.err()
         }
-        ControlMessage::Auth(auth) => send_packet(framed, Packet::Auth(*auth), flush_abort).await.err(),
+        ControlMessage::Auth(auth) => send_auth(framed, *auth, flush_abort).await.err(),
         ControlMessage::FlushWrites => flush_writes(framed, flush_abort).await.err(),
         // Coalesce already completed these ACKs; deferred path is a defensive vacuum.
         ControlMessage::SubscribeAck { .. }
@@ -818,6 +819,20 @@ where
     flush_before_feed(framed, flush_abort).await?;
     feed_packet(framed, packet).await?;
     flush_writes(framed, flush_abort).await
+}
+
+/// [`send_packet`] for a re-authentication AUTH, noting when it went out.
+pub(super) async fn send_auth<W>(
+    framed: &mut FramedWrite<W, V5Codec>,
+    outbound: OutboundAuth,
+    flush_abort: FlushAbort<'_>,
+) -> Result<(), WriteOutcome>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    send_packet(framed, Packet::Auth(outbound.auth), flush_abort).await?;
+    let _ = outbound.written.set(tokio::time::Instant::now());
+    Ok(())
 }
 
 /// Sends the DISCONNECT the read task asked for over a broken packet, the last packet of the

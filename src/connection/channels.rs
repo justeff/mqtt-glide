@@ -90,7 +90,7 @@ pub(crate) enum ControlMessage {
     },
     /// Client → broker AUTH of a re-authentication (§4.12.1), queued by the read task, which
     /// runs the exchange.
-    Auth(Box<Auth>),
+    Auth(Box<OutboundAuth>),
     /// The read task queued client → broker PUBACKs for accepted inbound QoS-1 PUBLISHes in
     /// the shared writer's pending queue (`write::PendingAcks`) while the writer was taken.
     AcksPending,
@@ -107,6 +107,14 @@ pub(crate) enum ControlMessage {
     #[doc(hidden)]
     #[expect(dead_code, reason = "test-only variant; supervision tests use stub-exit mpsc")]
     StubExitWrite,
+}
+
+/// An AUTH for the write task, which notes when it wrote it: the broker's answer is due an
+/// `ack_timeout` after that, not after the AUTH was queued behind other packets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboundAuth {
+    pub(crate) auth: Auth,
+    pub(crate) written: Arc<std::sync::OnceLock<tokio::time::Instant>>,
 }
 
 /// Reply channel for [`ClientCommand::Subscribe`].

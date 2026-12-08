@@ -700,9 +700,10 @@ impl MqttClient {
     /// agreed). Calls made during an exchange run after it.
     ///
     /// The exchange runs on the connection's read task. Each step (an authenticator call, the
-    /// broker's answer) has [`ConnectOptions::ack_timeout`], but time the read task waits for
-    /// room in a full inbound sink does not count, so with a stalled consumer the call is not
-    /// bounded in wall-clock time. When it must finish by a token's expiry, wrap it in your
+    /// broker's answer counted from when the AUTH was written) has
+    /// [`ConnectOptions::ack_timeout`], but time the read task waits for room in a full
+    /// inbound sink does not count, so with a stalled consumer or a socket that takes nothing
+    /// the call is not bounded in wall-clock time. When it must finish by a token's expiry, wrap it in your
     /// own timeout.
     ///
     /// # Errors

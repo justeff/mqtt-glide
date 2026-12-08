@@ -19,6 +19,7 @@ use super::ControlMessage;
 use super::transport::check_broker_auth;
 use crate::auth::{ExchangeErased, SharedAuthenticator, Started, check_auth_data};
 use crate::codec::{Auth, AuthReasonCode, DisconnectReason};
+use crate::connection::channels::OutboundAuth;
 use crate::error::{AuthError, ClientError, ConnectionOutcome, ProtocolError, TransportError};
 
 use super::read::ReadOutcome;
@@ -165,6 +166,8 @@ enum State {
     Waiting {
         reply: ReauthReply,
         exchange: Box<dyn ExchangeErased>,
+        /// When the write task wrote the AUTH; unset while it still waits in the queue.
+        written: Arc<std::sync::OnceLock<Instant>>,
     },
     /// [`AuthExchange::respond`](crate::AuthExchange::respond) runs.
     Responding {
@@ -210,6 +213,9 @@ pub(crate) struct Reauth {
     /// Time the read task spent away from the exchange since the timer was armed, added to the
     /// deadline only when the timer fires, so a busy inbound path does not reset it per message.
     held_up: Duration,
+    /// All of `held_up` moved into the running step's deadline so far: also owed to a deadline
+    /// counted again from when the AUTH was written.
+    extended: Duration,
     /// Broker challenges (AUTH Continue Authentication) of the running exchange.
     challenges: u8,
     /// The deadline of the broker's answer passed once already and the frames received by then
@@ -235,6 +241,7 @@ impl Reauth {
             state: State::Idle,
             timer: Box::pin(sleep_until(Instant::now())),
             held_up: Duration::ZERO,
+            extended: Duration::ZERO,
             challenges: 0,
             timeout_deferred: false,
             broker_max_packet_size: link.broker_max_packet_size,
@@ -281,25 +288,34 @@ impl Reauth {
             generation,
             timer,
             held_up,
+            extended,
+            ack_timeout,
             ..
         } = self;
         match state {
             State::Idle => Event::Request(requests.next(*generation).await),
             // Every step is bounded like the broker's answer: a hung token endpoint must not
             // hold the caller (or, mid-exchange, the broker) forever.
-            State::Starting { step, .. } => match bounded(step, timer, held_up).await {
+            State::Starting { step, .. } => match bounded(step, timer, held_up, extended).await {
                 Some(started) => Event::Started(started),
                 None => Event::TimedOut,
             },
-            State::Waiting { .. } => {
-                expired(timer, held_up).await;
-                Event::TimedOut
-            }
-            State::Responding { step, .. } => match bounded(step, timer, held_up).await {
+            // Due an `ack_timeout` after the AUTH was written, which may be later than it was
+            // queued: the write task can be busy with a large publish or a slow socket.
+            State::Waiting { written, .. } => loop {
+                expired(timer, held_up, extended).await;
+                let written = *written.get().unwrap_or(&Instant::now());
+                let due = crate::util::extend_deadline(written, ack_timeout.saturating_add(*extended));
+                if due <= Instant::now() {
+                    break Event::TimedOut;
+                }
+                timer.as_mut().reset(due);
+            },
+            State::Responding { step, .. } => match bounded(step, timer, held_up, extended).await {
                 Some((exchange, result)) => Event::Responded(exchange, result),
                 None => Event::TimedOut,
             },
-            State::Finishing { step, .. } => match bounded(step, timer, held_up).await {
+            State::Finishing { step, .. } => match bounded(step, timer, held_up, extended).await {
                 Some(finished) => Event::Finished(finished),
                 None => Event::TimedOut,
             },
@@ -502,7 +518,12 @@ impl Reauth {
             }
             return Err(failed(reply, error));
         }
-        if control_tx.send(ControlMessage::Auth(Box::new(auth))).await.is_err() {
+        let written = Arc::default();
+        let outbound = OutboundAuth {
+            auth,
+            written: Arc::clone(&written),
+        };
+        if control_tx.send(ControlMessage::Auth(Box::new(outbound))).await.is_err() {
             let _ = reply.send(Err(ClientError::ConnectionLost));
             return Err(Failure {
                 reason: None,
@@ -510,13 +531,18 @@ impl Reauth {
             });
         }
         self.arm();
-        self.state = State::Waiting { reply, exchange };
+        self.state = State::Waiting {
+            reply,
+            exchange,
+            written,
+        };
         Ok(())
     }
 
     /// Starts the deadline of a step that begins now.
     fn arm(&mut self) {
         self.held_up = Duration::ZERO;
+        self.extended = Duration::ZERO;
         self.timeout_deferred = false;
         self.timer.as_mut().reset(crate::util::deadline_after(self.ack_timeout));
     }
@@ -532,24 +558,31 @@ fn encoded_len(auth: &Auth) -> Option<u32> {
 }
 
 /// The step's output, or `None` once its deadline passed.
-async fn bounded<T>(step: &mut Step<T>, timer: &mut Pin<Box<Sleep>>, held_up: &mut Duration) -> Option<T> {
+async fn bounded<T>(
+    step: &mut Step<T>,
+    timer: &mut Pin<Box<Sleep>>,
+    held_up: &mut Duration,
+    extended: &mut Duration,
+) -> Option<T> {
     tokio::select! {
         // Like `timeout_at`: a step that is ready wins over a deadline passing at the same time.
         biased;
         output = step => Some(output),
-        () = expired(timer, held_up) => None,
+        () = expired(timer, held_up, extended) => None,
     }
 }
 
 /// Completes once the deadline, moved by the time the read task was held up, has passed.
 /// Cancel-safe: a move is applied to the timer before waiting on it again.
-async fn expired(timer: &mut Pin<Box<Sleep>>, held_up: &mut Duration) {
+async fn expired(timer: &mut Pin<Box<Sleep>>, held_up: &mut Duration, extended: &mut Duration) {
     loop {
         timer.as_mut().await;
         if held_up.is_zero() {
             return;
         }
-        let deadline = crate::util::extend_deadline(timer.deadline(), std::mem::take(held_up));
+        let by = std::mem::take(held_up);
+        *extended = extended.saturating_add(by);
+        let deadline = crate::util::extend_deadline(timer.deadline(), by);
         timer.as_mut().reset(deadline);
     }
 }
@@ -683,14 +716,20 @@ mod tests {
             answer
         }
 
+        /// One event, handled; an AUTH it queued counts as written at once, as by a write task
+        /// with nothing else to do.
         async fn step(&mut self) -> Result<(), Failure> {
             let event = self.reauth.next_event().await;
-            self.reauth.handle(event, &self.control_tx).await
+            let result = self.reauth.handle(event, &self.control_tx).await;
+            if let State::Waiting { written, .. } = &self.reauth.state {
+                let _ = written.set(Instant::now());
+            }
+            result
         }
 
         fn sent(&mut self) -> Auth {
             match self.control_rx.try_recv() {
-                Ok(ControlMessage::Auth(auth)) => *auth,
+                Ok(ControlMessage::Auth(outbound)) => outbound.auth,
                 other => panic!("expected an AUTH, got {other:?}"),
             }
         }
@@ -990,6 +1029,54 @@ mod tests {
         assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
         assert!(matches!(failure.outcome, ReadOutcome::Transport(_)));
         assert_eq!(answer.await, Ok(Err(ClientError::Timeout(Duration::from_millis(50)))));
+    }
+
+    /// The broker's answer is due an ack timeout after the AUTH was written, not after it was
+    /// queued: an AUTH still waiting behind other packets times nothing out.
+    #[tokio::test(start_paused = true)]
+    async fn the_answer_is_due_from_when_the_auth_was_written() {
+        let mut rig = rig(Scripted::default(), Duration::from_millis(50));
+        let _answer = rig.request();
+        rig.step().await.expect("request");
+        let event = rig.reauth.next_event().await;
+        rig.reauth.handle(event, &rig.control_tx).await.expect("AUTH queued");
+        let queued = tokio::time::timeout(Duration::from_millis(500), rig.reauth.next_event()).await;
+        assert!(queued.is_err(), "not written yet, so not late");
+
+        let written_at = Instant::now();
+        let _ = rig.control_rx.try_recv().map(|message| match message {
+            ControlMessage::Auth(outbound) => outbound.written.set(written_at),
+            other => panic!("expected an AUTH, got {other:?}"),
+        });
+        assert!(matches!(rig.reauth.next_event().await, Event::TimedOut));
+        assert!(written_at.elapsed() >= Duration::from_millis(50));
+    }
+
+    /// Time the read task was held up still counts after the deadline moved to the write: it
+    /// is not used up on the deadline counted from the queueing.
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_up_also_moves_the_deadline_counted_from_the_write() {
+        let ack_timeout = Duration::from_millis(100);
+        let held_up = Duration::from_millis(300);
+        let mut rig = rig(Scripted::default(), ack_timeout);
+        let _answer = rig.request();
+        rig.step().await.expect("request");
+        let event = rig.reauth.next_event().await;
+        rig.reauth.handle(event, &rig.control_tx).await.expect("AUTH queued");
+        rig.reauth.extend_deadline(held_up);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let written_at = Instant::now();
+        let _ = rig.control_rx.try_recv().map(|message| match message {
+            ControlMessage::Auth(outbound) => outbound.written.set(written_at),
+            other => panic!("expected an AUTH, got {other:?}"),
+        });
+        assert!(matches!(rig.reauth.next_event().await, Event::TimedOut));
+        assert!(
+            written_at.elapsed() >= ack_timeout + held_up,
+            "{:?}",
+            written_at.elapsed()
+        );
     }
 
     /// When the connection ends, the open request learns why (a broker refusal is an auth

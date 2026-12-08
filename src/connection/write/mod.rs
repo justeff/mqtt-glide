@@ -1067,7 +1067,7 @@ where
                 // The queued PUBACKs just fed count toward the coalesce budget.
                 self.coalesce_control(framed, command_rx, fed).await?;
             }
-            ControlMessage::Auth(auth) => send_packet(framed, Packet::Auth(*auth), self.flush_abort).await?,
+            ControlMessage::Auth(auth) => io::send_auth(framed, *auth, self.flush_abort).await?,
             #[cfg(test)]
             ControlMessage::StubExitRead => {}
         }
