@@ -94,7 +94,7 @@ async fn queued_publish_survives_a_failed_reconnect_attempt() {
         "went through the failed attempt"
     );
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(3), run).await;
 }
 
@@ -150,7 +150,7 @@ async fn broker_that_stops_reading_ends_the_session(#[case] keep_alive: Duration
         }
         other => panic!("expected a transport loss within 8 s, got {other:?}"),
     }
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(3), run).await;
 }
 
@@ -316,7 +316,7 @@ async fn inbound_topic_alias_binding_does_not_survive_a_reconnect() {
         .expect("broker result");
     assert_eq!(reason, Some(crate::codec::DisconnectReason::ProtocolError));
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(3), run).await;
 }
 
@@ -389,6 +389,6 @@ async fn outbound_topic_aliases_are_reset_on_reconnect() {
         "the new connection starts without bindings"
     );
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(3), run).await;
 }

@@ -26,6 +26,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     pipe.drain().await?;
 
-    client.shutdown().await?;
+    client.shutdown().await;
     Ok(())
 }

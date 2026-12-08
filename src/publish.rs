@@ -409,7 +409,7 @@ mod tests {
         assert_eq!(&*frames[1].2, b"owned");
         assert_eq!(&*frames[2].2, b"via-await");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 }

@@ -44,7 +44,7 @@ async fn mosquitto_mutual_tls_with_a_private_ca() {
         .expect("message in time")
         .expect("inbound open");
     assert_eq!(&*message.payload, b"over mtls");
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
 
     // Without a client certificate Mosquitto ends the handshake.
     let refused = ClientBuilder::new(&url)

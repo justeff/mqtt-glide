@@ -37,7 +37,7 @@ use crate::publish::Publish;
 ///     pipe.push(Publish::new(format!("out/{i}"), "x").qos(QoS::AtLeastOnce)).await?;
 /// }
 /// pipe.drain().await?;
-/// client.shutdown().await?;
+/// client.shutdown().await;
 /// # Ok(())
 /// # }
 /// ```
@@ -163,7 +163,7 @@ mod tests {
             assert_eq!(&**payload, &[i as u8]);
         }
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -207,7 +207,7 @@ mod tests {
             .await
             .expect("drain must not fail on broker Receive Maximum");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -224,7 +224,7 @@ mod tests {
         assert!(!pipe.is_empty());
         pipe.drain().await.expect("drain");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -248,7 +248,7 @@ mod tests {
             assert_eq!(&**payload, &[i as u8]);
         }
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 }

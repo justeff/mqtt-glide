@@ -167,7 +167,7 @@ async fn a_broker_on_a_private_ca_is_trusted_with_that_ca() {
         .expect("connect");
     assert_publishes(&client, &broker).await;
     assert_eq!(proxy.last().sni.as_deref(), Some("localhost"));
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
 }
 
 #[tokio::test]
@@ -206,7 +206,7 @@ async fn the_private_ca_works_next_to_the_system_roots() {
     let tls = TlsConfig::ca_pem_file(cert_path("ca.pem")).with_system_roots();
     let client = connect(&proxy.url("localhost"), tls).await.expect("connect");
     assert_publishes(&client, &broker).await;
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
 }
 
 #[tokio::test]
@@ -220,7 +220,7 @@ async fn mutual_tls_presents_the_client_certificate() {
     let client = connect(&proxy.url("localhost"), tls).await.expect("connect");
     assert_publishes(&client, &broker).await;
     assert_eq!(proxy.last().client_certificate, Some(certificate("client.pem")));
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
 }
 
 /// Under TLS 1.3 the client finishes its handshake before the broker has checked the client
@@ -251,13 +251,13 @@ async fn alpn_offers_the_configured_protocols() {
         .expect("tls");
     let client = connect(&proxy.url("localhost"), tls).await.expect("connect");
     assert_eq!(proxy.last().alpn.as_deref(), Some(&b"x-amzn-mqtt-ca"[..]));
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
 
     let client = connect(&proxy.url("localhost"), TlsConfig::ca_pem(read("ca.pem")).expect("ca"))
         .await
         .expect("connect");
     assert_eq!(proxy.last().alpn, None, "no ALPN unless configured");
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
 }
 
 /// The override names the certificate to expect and the SNI to send; the URL still names where
@@ -271,7 +271,7 @@ async fn server_name_overrides_the_url_host_for_verification_and_sni() {
     let tls = ca.clone().server_name("broker.internal").expect("name");
     let client = connect(&proxy.url("127.0.0.1"), tls).await.expect("connect");
     assert_eq!(proxy.last().sni.as_deref(), Some("broker.internal"));
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
 
     let tls = ca.server_name("wrong.internal").expect("name");
     let message = tls_error(connect(&proxy.url("127.0.0.1"), tls).await);
@@ -309,7 +309,7 @@ async fn certificate_files_are_read_again_on_reconnect() {
     assert!(broker.wait_for_connects(2, TIMEOUT).await, "reconnected");
     assert_eq!(proxy.last().client_certificate, Some(certificate("client2.pem")));
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -512,7 +512,7 @@ async fn slow_but_progressing_publish_over_tls_keeps_the_connection() {
         lost = lost => panic!("connection closed while the publish was going out: {lost:?}"),
     }
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = tokio::time::timeout(TIMEOUT, run).await;
     broker.abort();
 }

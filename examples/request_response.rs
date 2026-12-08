@@ -50,8 +50,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     requester.close().await?;
-    client.shutdown().await?;
-    responder.shutdown().await?;
+    client.shutdown().await;
+    responder.shutdown().await;
     responder_task.abort();
     Ok(())
 }

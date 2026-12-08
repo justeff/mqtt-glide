@@ -80,7 +80,7 @@ pub async fn connected(
 impl Client {
     /// Shuts down, checks the driver ends cleanly and hands back the inbound sink.
     pub async fn stop(self) -> mpsc::Receiver<InboundMessage> {
-        self.client.shutdown().await.expect("shutdown");
+        self.client.shutdown().await;
         join_run_after_shutdown(self.run).await;
         self.inbound
     }

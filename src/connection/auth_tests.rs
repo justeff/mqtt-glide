@@ -163,7 +163,7 @@ async fn only_auth_goes_out_before_the_connack() {
     let publish = client.publish("after/connack", "x").qos(QoS::AtMostOnce).try_start();
     assert!(publish.is_ok(), "queued");
     assert_eq!(timeout(WAIT, report).await.expect("script").expect("report"), Ok(()));
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     driver_result(driver).await.expect("clean stop");
 }
 
@@ -380,7 +380,7 @@ async fn answer_that_arrived_while_the_read_task_was_away_beats_the_timeout() {
         let reauthenticated = timeout(WAIT, client.reauthenticate()).await.expect("in time");
         assert_eq!(reauthenticated, Ok(()));
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = driver_result(driver).await;
     }
 }
@@ -446,7 +446,7 @@ async fn reauthentication_answers_go_out_during_the_shutdown_drain() {
         async move { client.reauthenticate().await }
     });
     timeout(WAIT, reauth_seen_rx).await.expect("AUTH 0x19").expect("seen");
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
 
     assert_eq!(
         timeout(WAIT, report).await.expect("script").expect("report"),
@@ -511,7 +511,7 @@ async fn reauthenticate_calls_that_gave_up_leave_room() {
     let waiting = timeout(Duration::from_millis(200), client.reauthenticate()).await;
     assert!(waiting.is_err(), "waits for its turn instead of failing: {waiting:?}");
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(WAIT, driver).await;
 }
 

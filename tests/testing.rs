@@ -168,7 +168,7 @@ async fn a_worker_leaving_a_shared_group_hands_over_and_its_channel_ends() {
     }
 
     a.unsubscribe(["$share/workers/jobs"]).await.expect("unsubscribe");
-    a.shutdown().await.expect("shutdown");
+    a.shutdown().await;
     tokio::time::timeout(WAIT, async { while a_rx.recv().await.is_some() {} })
         .await
         .expect("the channel ends once the driver has finished");
@@ -306,7 +306,7 @@ async fn shutdown_discards_the_will() {
         .expect("subscribe");
     let (device, _device_rx) = device_with_a_will(&broker).await;
 
-    device.shutdown().await.expect("shutdown");
+    device.shutdown().await;
     drop(device);
     let will = tokio::time::timeout(Duration::from_millis(500), observer_rx.recv()).await;
     assert!(will.is_err(), "{will:?}");
@@ -616,7 +616,7 @@ async fn sessions_end_without_expiry_or_with_clean_start() {
         .subscribe([("a/#", QoS::AtLeastOnce)])
         .await
         .expect("subscribe");
-    persistent.shutdown().await.expect("shutdown");
+    persistent.shutdown().await;
     tokio::time::timeout(WAIT, async {
         while !broker.has_session("fresh") {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -647,7 +647,7 @@ async fn the_builder_reconnects_by_default_but_fails_the_first_connect_at_once()
         broker.wait_for_connects(2, WAIT).await,
         "reconnected after the default delay"
     );
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
 
     let port = broker.port();
     drop(broker);
@@ -774,7 +774,7 @@ async fn a_waiting_request_ends_when_the_driver_shuts_down() {
     });
     let sent = broker.wait_for_publishes(1, Duration::from_secs(5)).await;
     assert_eq!(sent.len(), 1, "request sent");
-    asking.shutdown().await.expect("shutdown");
+    asking.shutdown().await;
     let failed = tokio::time::timeout(Duration::from_secs(5), request)
         .await
         .expect("ends with the driver, not after 30 s")
@@ -1183,10 +1183,10 @@ async fn the_broker_can_set_the_session_expiry() {
     let broker = TestBroker::start().await.expect("broker");
     broker.session_expiry(Some(0));
     let (short, _rx) = persistent_client(&broker.url(), "short").await;
-    short.shutdown().await.expect("shutdown");
+    short.shutdown().await;
     broker.session_expiry(Some(60));
     let (kept, _rx) = client(&broker.url(), "kept").await;
-    kept.shutdown().await.expect("shutdown");
+    kept.shutdown().await;
     tokio::time::timeout(WAIT, async {
         while !broker.connected_clients().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1249,7 +1249,7 @@ async fn a_client_without_an_id_keeps_the_assigned_one_and_resumes_its_session()
     assert!(received[1].dup, "resent into the resumed session");
     assert_eq!(received[1].client_id, &*first.client_id, "under the same id");
     assert_eq!(broker.connect_count(), 2);
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = run.await;
 }
 
@@ -1328,7 +1328,7 @@ async fn shutdown_after_a_reconnect_ends_the_new_connection() {
     .expect("connected again")
     .expect("phase");
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let ended = tokio::time::timeout(
         WAIT,
         phase.wait_for(|phase| matches!(phase, SessionPhase::Disconnected(_))),

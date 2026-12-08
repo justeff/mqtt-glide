@@ -704,7 +704,7 @@ async fn mosquitto_two_parallel_connections_isolated_handoff_and_phase() {
     );
 
     // Shutting down A must not tear down B's session / phase watch.
-    client_a.shutdown().await.expect("shutdown A");
+    client_a.shutdown().await;
     helpers::join_run_after_shutdown(run_a).await;
 
     // B still alive: publish again and receive on B only.
@@ -933,6 +933,6 @@ async fn mosquitto_request_response() {
 
     answering.abort();
     requester_client.stop().await;
-    responder.shutdown().await.expect("shutdown");
+    responder.shutdown().await;
     helpers::join_run_after_shutdown(responder_run).await;
 }

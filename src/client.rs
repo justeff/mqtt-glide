@@ -1213,11 +1213,10 @@ impl MqttClient {
     /// Returns once shutdown is requested, not when the driver finished; await the
     /// [`Connection::run`] handle (or watch the session phase) for that. Connect / backoff
     /// phases stop at once.
-    pub async fn shutdown(&self) -> Result<(), ClientError> {
+    pub async fn shutdown(&self) {
         // Signalled via tokens, not the command channel, so a full channel cannot delay it.
         self.handles.shutting_down.store(true, Ordering::Release);
         self.handles.shut_down();
-        Ok(())
     }
 
     /// Whether [`Self::shutdown`] was called.
@@ -1816,13 +1815,9 @@ mod tests {
             client.try_send_noop().expect("channel has capacity");
         }
 
-        let shutdown = timeout(Duration::from_secs(3), client.shutdown())
+        timeout(Duration::from_secs(3), client.shutdown())
             .await
             .expect("shutdown must not hang behind a full command channel");
-        assert!(
-            shutdown.is_ok(),
-            "shutdown must complete despite full command channel, got {shutdown:?}"
-        );
 
         let result = timeout(Duration::from_secs(5), run)
             .await
@@ -1854,7 +1849,7 @@ mod tests {
             "reason codes must pass through unchanged (not collapsed to bool)"
         );
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -1877,7 +1872,7 @@ mod tests {
             "expected ClientError::Timeout, got {err:?}"
         );
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -1900,7 +1895,7 @@ mod tests {
             ]
         );
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -1928,7 +1923,7 @@ mod tests {
         assert_eq!(frames[0].1, None, "QoS 0 must not carry a packet identifier");
         assert_eq!(&*frames[0].2, b"fire");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -1950,7 +1945,7 @@ mod tests {
         assert_eq!(frames[0].0, QoS::AtLeastOnce);
         assert!(frames[0].1.is_some(), "QoS 1 must allocate a packet identifier");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -1972,7 +1967,7 @@ mod tests {
         assert_eq!(frames[0].0, QoS::AtLeastOnce);
         assert!(frames[0].1.is_some(), "QoS 1 must allocate a packet identifier");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -2042,7 +2037,7 @@ mod tests {
             "{result:?}"
         );
         client.publish("t/after", "marker").await.expect("qos 0 publish");
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
 
         // The broker records on its own task: the driver can be done before it read the marker.
@@ -2119,7 +2114,7 @@ mod tests {
                 .expect("acked");
         }
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -2199,7 +2194,7 @@ mod tests {
         .expect("publish must complete after matching PUBACK")
         .expect("QoS 1 publish after matching PUBACK");
 
-        client_shutdown.shutdown().await.expect("shutdown");
+        client_shutdown.shutdown().await;
         let _ = run.await;
     }
 
@@ -2276,7 +2271,7 @@ mod tests {
         assert_eq!(qos0.1, None, "QoS 0 must not take a packet identifier / permit");
 
         qos1.abort();
-        client_qos0.shutdown().await.expect("shutdown");
+        client_qos0.shutdown().await;
         let _ = run.await;
     }
 
@@ -2380,7 +2375,7 @@ mod tests {
         );
 
         first.abort();
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -2487,7 +2482,7 @@ mod tests {
 
         publish_task.abort();
         parked_task.abort();
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -2544,7 +2539,7 @@ mod tests {
             }
         }
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -2656,7 +2651,7 @@ mod tests {
             }
         }
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -2779,7 +2774,7 @@ mod tests {
             assert_eq!(original.3, resent.3, "resend keeps send order ([MQTT-4.6.0-1])");
         }
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -2857,7 +2852,7 @@ mod tests {
         assert_eq!(expiry_of(1, "long"), Some(99));
         assert_eq!(expiry_of(1, "none"), None);
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -2919,7 +2914,7 @@ mod tests {
         let frames = seen.lock().await.clone();
         assert_eq!(frames.len(), 1, "sent once, not again: {frames:?}");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -3006,7 +3001,7 @@ mod tests {
             assert_eq!((original.1, &original.3), (resent.1, &resent.3), "same id and order");
         }
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -3039,7 +3034,7 @@ mod tests {
             "nothing may be resent into a fresh session"
         );
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -3064,7 +3059,7 @@ mod tests {
         assert!(matches!(err.error, ClientError::ConnectionLost), "got {err:?}");
         assert_eq!(err.delivery, crate::Delivery::Unknown, "it was written");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -3154,7 +3149,7 @@ mod tests {
         assert_eq!(resumed[0].3.as_ref(), b"marker");
         assert!(!resumed[0].2, "the marker is a first transmission, not DUP");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -3228,7 +3223,7 @@ mod tests {
         let completion = client
             .try_start_publish(Publish::new("t/drain", "x").qos(QoS::AtLeastOnce))
             .expect("enqueue");
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         completion
             .wait()
             .await
@@ -3248,7 +3243,7 @@ mod tests {
         let completion = client
             .try_start_publish(Publish::new("t/drain", "x").qos(QoS::AtLeastOnce))
             .expect("enqueue");
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         completion.wait().await.expect("PUBACK during drain");
         let _ = timeout(Duration::from_secs(3), run).await.expect("driver stops");
         assert_eq!(
@@ -3272,7 +3267,7 @@ mod tests {
                     .expect("enqueue")
             })
             .collect();
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let refused = client.publish("t/late", "x").await;
         assert!(
             matches!(
@@ -3314,7 +3309,7 @@ mod tests {
             assert_eq!(recorded_at_least(&events, 1).await, ["publish"]);
         }
         let started = std::time::Instant::now();
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let err = completion.wait().await.expect_err("never-acked publish must fail");
         assert!(matches!(err.error, ClientError::ConnectionLost), "got {err:?}");
         let _ = timeout(Duration::from_secs(3), run).await.expect("driver stops");
@@ -3403,7 +3398,7 @@ mod tests {
         assert_eq!(resent, (1..40u8).collect::<Vec<_>>(), "sent once each, in order");
         assert!(frames.iter().all(|f| !f.2), "never-sent publishes are new, not DUP");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -3519,7 +3514,7 @@ mod tests {
             .expect_err("subscribe too");
         assert!(matches!(err, ClientError::NotConnected), "got {err:?}");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = timeout(Duration::from_secs(3), run).await;
     }
 
@@ -3568,7 +3563,7 @@ mod tests {
             "second publish must be waiting for room"
         );
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let result = timeout(Duration::from_secs(2), waiter)
             .await
             .expect("waiter released promptly");
@@ -3631,7 +3626,7 @@ mod tests {
             "got {result:?}"
         );
         assert!(elapsed < LIMIT * 13 / 10, "took {elapsed:?}, not one ack_timeout");
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = timeout(Duration::from_secs(2), run).await;
     }
 
@@ -3683,7 +3678,7 @@ mod tests {
         assert!(!second.retain && !second.dup);
         assert_eq!(second.qos, QoS::AtMostOnce);
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -3731,7 +3726,7 @@ mod tests {
         let frames: Vec<(&str, Option<u16>)> = frames.iter().map(|(t, a)| (t.as_str(), *a)).collect();
         assert_eq!(frames, expected);
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -3764,7 +3759,7 @@ mod tests {
         let frames = recorded_at_least(&seen, 2).await;
         assert_eq!(frames, [("dev/a".to_owned(), None), ("dev/a".to_owned(), None)]);
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -3783,7 +3778,7 @@ mod tests {
         assert!(client.is_connected());
         client.publish("t", "x").await.expect("session still usable");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -3853,7 +3848,7 @@ mod tests {
             .await
             .expect("session still usable");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -3932,7 +3927,7 @@ mod tests {
             assert_eq!(&*message.topic, "sensors/hall/temperature");
             assert_eq!(&*message.payload, payload.as_bytes());
         }
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -4082,7 +4077,7 @@ mod tests {
                 .expect_err("out-of-range id");
             assert!(matches!(err, ClientError::Invalid(_)), "{bad}: {err:?}");
         }
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -4122,7 +4117,7 @@ mod tests {
             .subscribe([("a/#", QoS::AtMostOnce)])
             .await
             .expect("plain subscribe still works");
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -4196,7 +4191,7 @@ mod tests {
                 (Some(2), vec!["b/#".to_owned()]),
             ]
         );
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -4257,7 +4252,7 @@ mod tests {
             "one PUBACK per inbound packet id"
         );
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
     }
 
     /// Without an Authentication Method the client never sends AUTH ([MQTT-4.12.0-7]): not for
@@ -4324,7 +4319,7 @@ mod tests {
             .qos(QoS::AtLeastOnce)
             .await
             .expect("QoS 1 publish");
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = timeout(Duration::from_secs(3), run).await;
         timeout(Duration::from_secs(3), done_rx.recv_async())
             .await
@@ -4409,7 +4404,7 @@ mod tests {
             assert!(!clean_start, "the session is kept across reconnects");
         }
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -4474,7 +4469,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(&*session.client_id, "srv-2");
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
         let _ = run.await;
     }
 
@@ -4537,7 +4532,7 @@ mod tests {
             assert!(!clean_start, "the session is kept across reconnects");
         }
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
     }
 
     /// `MqttClient::stats()` counters against scripted brokers, asserted to exact values.
@@ -4601,7 +4596,7 @@ mod tests {
             let inbound = client.stats().inbound;
             assert_eq!((inbound.publishes_qos1, inbound.duplicates), (3, 1), "{inbound:?}");
 
-            client.shutdown().await.expect("shutdown");
+            client.shutdown().await;
             let _ = run.await;
         }
 
@@ -4640,7 +4635,7 @@ mod tests {
                 "{outbound:?}"
             );
 
-            client.shutdown().await.expect("shutdown");
+            client.shutdown().await;
             let _ = run.await;
         }
 
@@ -4685,7 +4680,7 @@ mod tests {
                 .outbound;
             assert_eq!((outbound.awaiting_ack, outbound.awaiting_quota), (1, 1), "{outbound:?}");
 
-            client.shutdown().await.expect("shutdown");
+            client.shutdown().await;
             let _ = run.await;
         }
 
@@ -4706,7 +4701,7 @@ mod tests {
             })
             .await;
 
-            client.shutdown().await.expect("shutdown");
+            client.shutdown().await;
             let _ = run.await;
         }
 
@@ -4762,7 +4757,7 @@ mod tests {
                 "{outbound:?}"
             );
 
-            client.shutdown().await.expect("shutdown");
+            client.shutdown().await;
             let _ = run.await;
         }
 
@@ -4857,7 +4852,7 @@ mod tests {
             assert_eq!(stats.outbound.bytes, read, "{stats:?}");
             assert_eq!(stats.inbound.bytes, written, "{stats:?}");
 
-            client.shutdown().await.expect("shutdown");
+            client.shutdown().await;
             let _ = run.await;
         }
     }

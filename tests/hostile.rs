@@ -428,7 +428,7 @@ impl Harness {
 
     /// Orderly end of a test: shutdown, then the driver must be done.
     async fn close(mut self) {
-        let _ = self.client.shutdown().await;
+        self.client.shutdown().await;
         let _ = self.finish(10).await;
         assert_no_library_panic();
     }
@@ -490,7 +490,7 @@ async fn run_attack(attack: Vec<u8>, sentinel: bool) -> (Seen, Result<(), Connec
     let mut h = Harness::start(attack_options(port), Reconnect::never(), 1024);
     let (seen, peer) = within(30, broker).await.expect("broker task");
     if seen.acked {
-        h.client.shutdown().await.expect("shutdown");
+        h.client.shutdown().await;
     }
     let result = h.finish(10).await;
     drop(peer);
@@ -1043,7 +1043,7 @@ async fn a_broker_that_drops_every_session_at_once_is_dialled_with_growing_delay
     let run = tokio::spawn(connection.run());
     tokio::time::sleep(Duration::from_secs(3)).await;
     let n = connects.load(Ordering::SeqCst);
-    client.shutdown().await.unwrap();
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(10), run).await;
     broker.abort();
     // At least 0.15, 0.3, 0.5, 0.5, … s apart: 8 connects at most in 3 s.
@@ -1302,7 +1302,7 @@ async fn shutdown_towards_silent_broker(
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let started = Instant::now();
-    within(10, h.client.shutdown()).await.expect("shutdown");
+    within(10, h.client.shutdown()).await;
     let result = h.finish(10).await;
     let elapsed = started.elapsed();
     let mut outcomes = Vec::new();
@@ -1597,7 +1597,7 @@ impl Fleet {
             );
         }
         for (client, run) in self.clients {
-            client.shutdown().await.unwrap();
+            client.shutdown().await;
             let r = timeout(Duration::from_secs(10), run)
                 .await
                 .expect("driver hung at shutdown");
@@ -1855,7 +1855,7 @@ async fn shutdown_during_a_flood_past_receive_maximum_drains_at_once() {
     .expect("start_publish");
     tokio::time::sleep(Duration::from_millis(100)).await;
     let started = Instant::now();
-    within(10, h.client.shutdown()).await.expect("shutdown");
+    within(10, h.client.shutdown()).await;
     let _ = h.finish(10).await;
     let elapsed = started.elapsed();
     let (acked, disconnect) = within(10, broker).await.expect("broker");

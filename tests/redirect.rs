@@ -98,7 +98,7 @@ async fn connack_redirect_is_followed_at_once() {
     .await;
     assert!(client.is_connected());
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await.expect("run join");
     join_peer(origin).await;
     target.abort();
@@ -150,7 +150,7 @@ async fn an_assigned_client_id_is_not_taken_to_the_redirect_target() {
         .expect("target alive");
     assert_eq!(client_id, "", "the origin's assigned id stays with the origin");
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await.expect("run join");
     join_peer(origin).await;
     target.abort();
@@ -247,7 +247,7 @@ async fn builder_connect_follows_a_connack_redirect() {
     .expect("the redirect is followed");
     assert!(client.is_connected());
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     join_peer(origin).await;
     target.abort();
 }
@@ -344,7 +344,7 @@ async fn server_moved_is_permanent() {
     )
     .await;
     join_peer(origin).await;
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await.expect("run join");
     target.abort();
 }
@@ -396,7 +396,7 @@ async fn use_another_server_is_one_connection_only() {
     )
     .await;
     join_peer(target).await;
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await.expect("run join");
     origin.abort();
 }

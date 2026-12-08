@@ -155,7 +155,7 @@ async fn hivemq_shutdown_drains_outbound() {
         let publish = Publish::new("interop/drain", i.to_string()).qos(QoS::AtLeastOnce);
         completions.push(publisher.client.start_publish(publish).await.expect("enqueue"));
     }
-    publisher.client.shutdown().await.expect("shutdown");
+    publisher.client.shutdown().await;
     for completion in completions {
         completion
             .wait()

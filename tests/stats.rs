@@ -118,7 +118,7 @@ async fn counts_reconnects_and_failed_attempts() {
     assert_eq!(stats.connection.connection_losses, 2);
 
     let mut phase = app.session_phase();
-    app.shutdown().await.expect("shutdown");
+    app.shutdown().await;
     tokio::time::timeout(
         Duration::from_secs(5),
         phase.wait_for(|phase| {

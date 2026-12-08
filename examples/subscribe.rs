@@ -45,6 +45,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let unsub = client.unsubscribe([filter, "demo/glide/cmd"]).await?;
     println!("UNSUBACK: {unsub:?}");
 
-    client.shutdown().await?;
+    client.shutdown().await;
     Ok(())
 }

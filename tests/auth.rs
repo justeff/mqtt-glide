@@ -345,7 +345,7 @@ async fn reauthenticate_needs_an_authenticator_and_a_connection() {
         .expect("watch");
     assert_eq!(client.reauthenticate().await, Err(ClientError::NotConnected));
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     assert_eq!(client.reauthenticate().await, Err(ClientError::ShuttingDown));
 }
 
@@ -395,7 +395,7 @@ async fn reauthenticate_does_not_wait_for_the_next_connection() {
             matches!(late, Err(ClientError::NotConnected | ClientError::ConnectionLost)),
             "{late:?}"
         );
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
     }
 }
 

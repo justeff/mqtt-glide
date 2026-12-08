@@ -64,6 +64,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let filter = shared_filter("workers", "jobs/inbox")?;
     client.subscribe([(filter, QoS::AtLeastOnce)]).await?;
 
-    client.shutdown().await?;
+    client.shutdown().await;
     Ok(())
 }

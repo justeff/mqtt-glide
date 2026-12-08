@@ -58,6 +58,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     println!("published over TLS to {broker}");
-    client.shutdown().await?;
+    client.shutdown().await;
     Ok(())
 }

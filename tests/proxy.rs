@@ -98,7 +98,7 @@ async fn session_runs_through_the_tunnel() {
         "{head}"
     );
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await.expect("run join");
     broker.abort();
     proxy.abort();

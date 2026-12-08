@@ -118,7 +118,7 @@ impl TestClient {
 
     /// Shut the client down and wait for its driver to stop.
     pub async fn shutdown(self) {
-        self.client.shutdown().await.expect("shutdown");
+        self.client.shutdown().await;
         let _ = timeout(Duration::from_secs(5), self.run)
             .await
             .expect("driver stops after shutdown")

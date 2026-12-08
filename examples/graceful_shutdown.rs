@@ -62,7 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("unsubscribe before shutdown failed: {error}");
     }
     // 2. Drain and DISCONNECT.
-    client.shutdown().await?;
+    client.shutdown().await;
     // 3. Wait until the worker has handled the rest.
     worker.await?;
     Ok(())

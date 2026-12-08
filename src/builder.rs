@@ -44,7 +44,7 @@
 //!     .qos(QoS::AtLeastOnce)
 //!     .send()
 //!     .await?;
-//! client.shutdown().await?;
+//! client.shutdown().await;
 //! # Ok(())
 //! # }
 //! ```
@@ -300,7 +300,7 @@ async fn finish_connect<S: InboundSink>(config: BuilderConfig, sink: S) -> Resul
     if wait_connected && let Err(err) = wait_until_connected(&mut phase, wait).await {
         // `finish_session` notifies Disconnected before reconnect delay — wait can
         // fail while a retrying policy would still loop. Stop the driver first.
-        let _ = client.shutdown().await;
+        client.shutdown().await;
         let _ = timeout(Duration::from_secs(5), run_handle).await;
         return Err(err);
     }
@@ -407,7 +407,7 @@ mod tests {
         let id = observed_client_id.lock().await.clone().expect("CONNECT seen");
         assert!(id.starts_with("glide-"), "default client_id prefix glide, got {id}");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
     }
 
     /// Explicit stable client ID is sent on CONNECT unchanged.
@@ -436,7 +436,7 @@ mod tests {
         let id = observed_client_id.lock().await.clone().expect("CONNECT seen");
         assert_eq!(id, "stable-edge-01");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
     }
 
     /// Explicit handoff + `publish` QoS 1 roundtrip through the builder, with a User Property
@@ -498,7 +498,7 @@ mod tests {
             "user property on the wire"
         );
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
     }
 
     /// `from_options` + `wait_connected(false)` returns without waiting for CONNACK: the broker
@@ -527,7 +527,7 @@ mod tests {
         .expect("connect without wait");
         assert!(!client.is_connected(), "no CONNACK was sent");
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
     }
 
     /// Tokio `mpsc` is a valid [`crate::InboundSink`] for builder connect.
@@ -542,7 +542,7 @@ mod tests {
             .connect()
             .await
             .expect("connect with mpsc handoff");
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
     }
 
     /// `on_inbound` delivers inbound QoS 1 and PUBACKs only after the handler returns.
@@ -602,7 +602,7 @@ mod tests {
         assert_eq!(acked, NonZeroU16::new(9).expect("nz"));
         assert_eq!(seen.load(Ordering::SeqCst), 1);
 
-        client.shutdown().await.expect("shutdown");
+        client.shutdown().await;
     }
 
     /// A broker that takes the CONNECT and never answers fails `connect()` with the driver's

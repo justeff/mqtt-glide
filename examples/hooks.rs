@@ -79,6 +79,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .send()
         .await?;
 
-    client.shutdown().await?;
+    client.shutdown().await;
     Ok(())
 }

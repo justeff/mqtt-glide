@@ -1204,7 +1204,7 @@ async fn cancelled_requester_leaves_no_route_behind() {
         .expect("delivered to the application")
         .expect("open");
     assert_eq!(&*message.topic, "svc/replies");
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     broker.abort();
 }
 
@@ -1235,7 +1235,7 @@ async fn shutdown_before_the_connack_sends_disconnect() {
         .expect("CONNECT in time")
         .expect("peer alive");
 
-    started.client.shutdown().await.expect("shutdown");
+    started.client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), started.run)
         .await
         .expect("driver stops");

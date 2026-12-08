@@ -72,7 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .send()
         .await?;
 
-    client.shutdown().await?;
+    client.shutdown().await;
     Ok(())
 }
 ```
@@ -99,7 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("{}: {} bytes", msg.topic, msg.payload.len());
     }
 
-    client.shutdown().await?;
+    client.shutdown().await;
     Ok(())
 }
 ```
@@ -293,7 +293,7 @@ let client = ClientBuilder::new("mqtt://127.0.0.1:1883")?
     .discard_inbound()
     .connect()
     .await?;
-# client.shutdown().await?;
+# client.shutdown().await;
 # Ok(())
 # }
 ```

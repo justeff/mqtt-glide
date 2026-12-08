@@ -97,7 +97,7 @@ async fn run_returns_observable_result_on_shutdown() {
     let run = tokio::spawn(connection.run());
     // Wait until the session is active so Shutdown reaches the write task (DISCONNECT path).
     await_connected(&mut phase).await;
-    client.shutdown().await.expect("shutdown not backpressured");
+    client.shutdown().await;
     let result = run.await.expect("join run task");
     assert!(result.is_ok(), "shutdown of an active session: {result:?}");
 }
@@ -145,7 +145,7 @@ async fn commands_queued_in_the_backoff_fail_when_shutdown_stops_the_driver() {
     // Polled once, the subscribe is in the command channel and waits for an answer.
     let mut subscribe = std::pin::pin!(client.subscribe([("t/queued", crate::QoS::AtLeastOnce)]));
     assert!(futures_util::poll!(subscribe.as_mut()).is_pending());
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
 
     let result = timeout(Duration::from_secs(5), run)
         .await
@@ -195,7 +195,7 @@ async fn run_returns_ok_after_shutdown_in_every_phase(#[case] drop_client: bool)
             if drop_client {
                 drop(client);
             } else {
-                client.shutdown().await.expect("shutdown");
+                client.shutdown().await;
             }
         };
         let mut client = Some(client);
@@ -504,7 +504,7 @@ async fn write_can_progress_while_handoff_stalls() {
         .expect("Connection control path must accept PingReq while its handoff is stalled (§3.2)");
 
     let run = tokio::spawn(connection.run());
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = run.await.expect("join run");
 
     assert!(
@@ -614,7 +614,7 @@ async fn keep_alive_survives_handoff_stall_without_spurious_reconnect() {
         "handoff must remain full for the duration of the stall window"
     );
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
@@ -666,7 +666,7 @@ async fn missing_pingresp_disconnects_after_keep_alive() {
         "client must have sent at least one PINGREQ before timing out"
     );
 
-    let _ = client.shutdown().await;
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
@@ -733,7 +733,7 @@ async fn inbound_publish_clears_keepalive_watchdog_without_pingresp() {
         "must still be Connected gen={gen_before}"
     );
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
     drain.abort();
 }
@@ -823,7 +823,7 @@ async fn server_keep_alive_from_connack_drives_pingreq_interval() {
         "must still be Connected gen={gen_before}"
     );
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
@@ -952,7 +952,7 @@ async fn inbound_qos1_does_not_puback_before_handoff_accept() {
         "exactly one PUBACK after handoff accept"
     );
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = run.await;
 }
 
@@ -1069,7 +1069,7 @@ async fn inbound_qos1_same_packet_id_after_puback_is_new_message() {
     assert_eq!(ids[0], NonZeroU16::new(7).expect("nz"));
     assert_eq!(ids[1], NonZeroU16::new(7).expect("nz"));
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = run.await;
 }
 
@@ -1188,7 +1188,7 @@ async fn full_handoff_defers_pubacks_within_client_receive_maximum() {
         "PUBACKs must remain ≤ accepted messages after drain"
     );
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = run.await;
 }
 
@@ -1261,7 +1261,7 @@ async fn inbound_pubacks_sent_in_publish_receipt_order() {
         "PUBACK packet identifiers must follow inbound QoS1 PUBLISH receipt order"
     );
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = run.await;
     drain.abort();
 }
@@ -1302,7 +1302,7 @@ async fn command_sender_remains_usable_during_reconnect_backoff() {
         "expected Ok (or Backpressure), not a dead channel; got {send_result:?}"
     );
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
@@ -1454,7 +1454,7 @@ async fn resubscribe_aborts_on_cancel() {
     .await
     .expect("broker must observe resubscribe SUBSCRIBE");
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let finished = timeout(Duration::from_secs(1), run).await;
     assert!(
         finished.is_ok(),
@@ -1546,7 +1546,7 @@ async fn resubscribe_does_not_silently_drop_inbound_publish() {
         .expect("handoff closed");
     assert_eq!(&*msg.payload, b"keep-me");
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
@@ -1716,7 +1716,7 @@ async fn refused_resubscribe_keeps_the_session_and_is_retried() {
     );
     assert!(subscribes.iter().all(|(_, filters)| filters == &["restore/acl"]));
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
@@ -1748,7 +1748,7 @@ async fn unanswered_restore_retry_reconnects() {
         .expect("watch open");
     assert!(log.lock().unwrap().iter().any(|(session, _)| *session == 3));
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
@@ -1846,7 +1846,7 @@ async fn resubscribe_repeats_each_subscribe_and_pipelines_them() {
     }
     assert_eq!(restored, per_session(1), "the same SUBSCRIBEs, in the same order");
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
@@ -1937,7 +1937,7 @@ async fn a_bad_packet_before_the_session_runs_gets_its_disconnect_reason(
         .expect("broker running");
     assert_eq!(seen, reason, "DISCONNECT reason");
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
@@ -1964,7 +1964,7 @@ async fn session_start_sets_watch_connected_and_allows_qos0() {
         "QoS 0 publish confirms write task is running; got {published:?}"
     );
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
@@ -2010,7 +2010,7 @@ async fn lifecycle_hook_records_connected_then_disconnected() {
 
     let run = tokio::spawn(connection.run());
     await_connected(&mut phase).await;
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 
     let events = hook.events.lock().expect("recording hook lock").clone();
@@ -2127,7 +2127,7 @@ async fn handoff_survives_shutdown() {
     .await
     .expect("message must land in handoff before shutdown");
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 
     let got = timeout(Duration::from_secs(2), handoff_rx.recv_async())
@@ -2244,7 +2244,7 @@ async fn inbound_pubacks_keep_publish_order_while_publishing() {
     for publisher in publishers {
         let _ = publisher.await;
     }
-    client.shutdown().await.ok();
+    client.shutdown().await;
     let _ = run.await;
     drain.abort();
     assert_eq!(
@@ -2407,7 +2407,7 @@ async fn no_restore_retry_while_the_filter_is_being_unsubscribed() {
         log.iter().all(|(_, behind_unsubscribe)| !behind_unsubscribe),
         "a SUBSCRIBE went out behind the UNSUBSCRIBE: {log:?}"
     );
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
@@ -2528,7 +2528,7 @@ async fn a_retry_answer_behind_a_slow_consumer_keeps_the_connection() {
         *phase.borrow()
     );
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
@@ -2641,7 +2641,7 @@ async fn publishes_flow_while_subscriptions_are_restored(#[case] fail_fast: bool
     await_connected(&mut phase).await;
     assert!(suback_sent.load(Ordering::SeqCst), "Connected only after the SUBACK");
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
@@ -2709,6 +2709,6 @@ async fn a_connection_lost_during_the_restore_is_a_failed_connect() {
         (2, 1, 1)
     );
 
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }

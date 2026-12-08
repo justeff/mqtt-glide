@@ -274,7 +274,7 @@ async fn emqx_scram_connect_reauthentication_and_refusal() {
     assert_eq!(authenticator.verified.load(Ordering::SeqCst), 2);
     round_trip(&client, &mut rx, "after").await;
     assert_eq!(authenticator.invalidations.load(Ordering::SeqCst), 0);
-    client.shutdown().await.expect("shutdown");
+    client.shutdown().await;
 
     let impostor = ScramSha256::new("not-the-password");
     let error = connect_scram(port, &impostor).await.expect_err("wrong password");
