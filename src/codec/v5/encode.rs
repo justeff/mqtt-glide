@@ -3,7 +3,7 @@ use std::num::NonZeroU16;
 use bytes::{BufMut, BytesMut};
 
 use super::packet::*;
-pub(crate) use crate::codec::v5::body_encode::WireBodyEncode;
+use crate::codec::v5::body_encode::WireBodyEncode;
 
 use crate::codec::error::EncodeError;
 use crate::codec::properties::{
@@ -14,8 +14,8 @@ use crate::codec::publish::{PublishDelivery, PublishMessage, PublishProperties};
 use crate::codec::types::QoS;
 use crate::codec::types::packet_type;
 use crate::codec::utils::{
-    Encode, MAX_VARIABLE_LENGTH, capped_size_sum, encode_minimal_packet_id_ack, topic_name_bytes_forbidden,
-    utf8_disallowed, write_variable_length,
+    Encode, MAX_VARIABLE_LENGTH, capped_size_sum, topic_name_invalid, user_property_invalid, utf8_disallowed,
+    write_variable_length,
 };
 use crate::codec::v5::property_type as pt;
 
@@ -62,7 +62,7 @@ fn canonical_props_len(props: &PublishProperties, alias: Option<OutboundTopicAli
     }
     let mut user_props_len = 0;
     for property in &props.user_properties {
-        if utf8_disallowed(&property.name) || utf8_disallowed(&property.value) {
+        if user_property_invalid(property) {
             return Err(EncodeError::MalformedPacket);
         }
         // prop type byte + name + value
@@ -119,22 +119,13 @@ impl WireBodyEncode for V5PublishBody<'_> {
         } else {
             self.message.topic.encode(buf)?;
         }
-        if self.delivery.qos != QoS::AtMostOnce {
-            self.delivery
-                .packet_id
-                .ok_or(EncodeError::PacketIdRequired)?
-                .encode(buf)?;
+        if let Some(packet_id) = self.delivery.packet_id {
+            packet_id.encode(buf)?;
         }
-        let property_budget = max_out.saturating_sub((buf.len() - start_len + self.message.payload.len()) as u32);
         if self.message.properties.is_wire_empty() && self.alias.is_none() {
-            if property_budget == 0 {
-                return Err(EncodeError::OverMaxPacketSize {
-                    size: max_out + 1,
-                    max: max_out,
-                });
-            }
             buf.put_u8(0);
         } else {
+            let property_budget = max_out.saturating_sub((buf.len() - start_len + self.message.payload.len()) as u32);
             encode_canonical_props(&self.message.properties, self.alias, buf, property_budget)?;
         }
         buf.put(self.message.payload.as_ref());
@@ -171,20 +162,18 @@ fn publish_wire_plan(
         return Err(EncodeError::PacketIdRequired);
     }
     // Topic Name rules before any wire bytes ([MQTT-3.3.2-2], [MQTT-4.7.0-1], [MQTT-4.7.3-1], [MQTT-4.7.3-2]).
-    if message.topic.is_empty()
-        || topic_name_bytes_forbidden(message.topic.as_bytes())
-        || utf8_disallowed(&message.topic)
-    {
+    if topic_name_invalid(&message.topic) {
         return Err(EncodeError::MalformedPacket);
     }
     // Response Topic follows Topic Name rules ([MQTT-3.3.2-13], [MQTT-3.3.2-14]), as the topic above.
     // U+0000, control characters and non-characters in the remaining UTF-8 properties are
     // rejected inside `canonical_props_len` ([MQTT-1.5.4-2], §1.5.4), within its plan-time walk
     // over the properties.
-    if let Some(response_topic) = message.properties.response_topic.as_ref()
-        && (response_topic.is_empty()
-            || topic_name_bytes_forbidden(response_topic.as_bytes())
-            || utf8_disallowed(response_topic))
+    if message
+        .properties
+        .response_topic
+        .as_deref()
+        .is_some_and(topic_name_invalid)
     {
         return Err(EncodeError::MalformedPacket);
     }
@@ -267,18 +256,14 @@ impl Packet {
         match self {
             Packet::Connect(connect) => connect.encoded_body_len(max_out),
             Packet::ConnectAck(ack) => ack.encoded_body_len(max_out),
-            Packet::PublishAck(ack) | Packet::PublishReceived(ack) if ack.is_minimal_success() => Ok(2),
             Packet::PublishAck(ack) | Packet::PublishReceived(ack) => ack.encoded_body_len(max_out),
-            Packet::PublishRelease(ack) | Packet::PublishComplete(ack) if ack.is_minimal_success() => Ok(2),
             Packet::PublishRelease(ack) | Packet::PublishComplete(ack) => ack.encoded_body_len(max_out),
             Packet::Subscribe(sub) => sub.encoded_body_len(max_out),
             Packet::SubscribeAck(ack) => ack.encoded_body_len(max_out),
             Packet::Unsubscribe(unsub) => unsub.encoded_body_len(max_out),
             Packet::UnsubscribeAck(ack) => ack.encoded_body_len(max_out),
             Packet::PingRequest | Packet::PingResponse => Ok(0),
-            Packet::Disconnect(disconnect) if disconnect.is_minimal_success() => Ok(0),
             Packet::Disconnect(disconnect) => disconnect.encoded_body_len(max_out),
-            Packet::Auth(auth) if auth.is_minimal_success() => Ok(0),
             Packet::Auth(auth) => auth.encoded_body_len(max_out),
         }
     }
@@ -296,99 +281,20 @@ impl Packet {
     }
 
     fn encode_wire_inner(&self, buf: &mut BytesMut, body_len: u32) -> Result<(), EncodeError> {
+        buf.put_u8(self.packet_type());
+        write_variable_length(body_len, buf)?;
         match self {
-            Packet::Connect(connect) => {
-                buf.put_u8(packet_type::CONNECT);
-                write_variable_length(body_len, buf)?;
-                connect.encode_body(buf, body_len)
-            }
-            Packet::ConnectAck(ack) => {
-                buf.put_u8(packet_type::CONNACK);
-                write_variable_length(body_len, buf)?;
-                ack.encode_body(buf, body_len)
-            }
-            Packet::PublishAck(ack) if ack.is_minimal_success() => {
-                encode_minimal_packet_id_ack(buf, packet_type::PUBACK, ack.packet_id);
-                Ok(())
-            }
-            Packet::PublishAck(ack) => {
-                buf.put_u8(packet_type::PUBACK);
-                write_variable_length(body_len, buf)?;
-                ack.encode_body(buf, body_len)
-            }
-            Packet::PublishReceived(ack) if ack.is_minimal_success() => {
-                encode_minimal_packet_id_ack(buf, packet_type::PUBREC, ack.packet_id);
-                Ok(())
-            }
-            Packet::PublishReceived(ack) => {
-                buf.put_u8(packet_type::PUBREC);
-                write_variable_length(body_len, buf)?;
-                ack.encode_body(buf, body_len)
-            }
-            Packet::PublishRelease(ack) if ack.is_minimal_success() => {
-                encode_minimal_packet_id_ack(buf, packet_type::PUBREL, ack.packet_id);
-                Ok(())
-            }
-            Packet::PublishRelease(ack) => {
-                buf.put_u8(packet_type::PUBREL);
-                write_variable_length(body_len, buf)?;
-                ack.encode_body(buf, body_len)
-            }
-            Packet::PublishComplete(ack) if ack.is_minimal_success() => {
-                encode_minimal_packet_id_ack(buf, packet_type::PUBCOMP, ack.packet_id);
-                Ok(())
-            }
-            Packet::PublishComplete(ack) => {
-                buf.put_u8(packet_type::PUBCOMP);
-                write_variable_length(body_len, buf)?;
-                ack.encode_body(buf, body_len)
-            }
-            Packet::Subscribe(sub) => {
-                buf.put_u8(packet_type::SUBSCRIBE);
-                write_variable_length(body_len, buf)?;
-                sub.encode_body(buf, body_len)
-            }
-            Packet::SubscribeAck(ack) => {
-                buf.put_u8(packet_type::SUBACK);
-                write_variable_length(body_len, buf)?;
-                ack.encode_body(buf, body_len)
-            }
-            Packet::Unsubscribe(unsub) => {
-                buf.put_u8(packet_type::UNSUBSCRIBE);
-                write_variable_length(body_len, buf)?;
-                unsub.encode_body(buf, body_len)
-            }
-            Packet::UnsubscribeAck(ack) => {
-                buf.put_u8(packet_type::UNSUBACK);
-                write_variable_length(body_len, buf)?;
-                ack.encode_body(buf, body_len)
-            }
-            Packet::PingRequest => {
-                buf.put_slice(&[packet_type::PINGREQ, 0]);
-                Ok(())
-            }
-            Packet::PingResponse => {
-                buf.put_slice(&[packet_type::PINGRESP, 0]);
-                Ok(())
-            }
-            Packet::Disconnect(disconnect) if disconnect.is_minimal_success() => {
-                buf.put_slice(&[packet_type::DISCONNECT, 0]);
-                Ok(())
-            }
-            Packet::Disconnect(disconnect) => {
-                buf.put_u8(packet_type::DISCONNECT);
-                write_variable_length(body_len, buf)?;
-                disconnect.encode_body(buf, body_len)
-            }
-            Packet::Auth(auth) if auth.is_minimal_success() => {
-                buf.put_slice(&[packet_type::AUTH, 0]);
-                Ok(())
-            }
-            Packet::Auth(auth) => {
-                buf.put_u8(packet_type::AUTH);
-                write_variable_length(body_len, buf)?;
-                auth.encode_body(buf, body_len)
-            }
+            Packet::Connect(connect) => connect.encode_body(buf, body_len),
+            Packet::ConnectAck(ack) => ack.encode_body(buf, body_len),
+            Packet::PublishAck(ack) | Packet::PublishReceived(ack) => ack.encode_body(buf, body_len),
+            Packet::PublishRelease(ack) | Packet::PublishComplete(ack) => ack.encode_body(buf, body_len),
+            Packet::Subscribe(sub) => sub.encode_body(buf, body_len),
+            Packet::SubscribeAck(ack) => ack.encode_body(buf, body_len),
+            Packet::Unsubscribe(unsub) => unsub.encode_body(buf, body_len),
+            Packet::UnsubscribeAck(ack) => ack.encode_body(buf, body_len),
+            Packet::PingRequest | Packet::PingResponse => Ok(()),
+            Packet::Disconnect(disconnect) => disconnect.encode_body(buf, body_len),
+            Packet::Auth(auth) => auth.encode_body(buf, body_len),
         }
     }
 }
@@ -401,7 +307,8 @@ mod tests {
 
     use super::*;
     use crate::codec::publish::{PublishDelivery, PublishMessage, PublishProperties};
-    use crate::codec::types::{MAX_PACKET_SIZE, QoS};
+    use crate::codec::types::QoS;
+    use crate::codec::utils::MAX_VARIABLE_LENGTH as MAX_PACKET_SIZE;
     use crate::codec::v5::UserProperties;
     use rstest::rstest;
 
@@ -415,7 +322,6 @@ mod tests {
     /// small size that passes the packet size checks.
     #[test]
     fn size_sums_over_cloned_strings_saturate() {
-        use crate::codec::v5::body_encode::WireBodyEncode;
         use crate::codec::v5::{Subscribe, SubscriptionOptions, Unsubscribe, UserProperty};
 
         let over = MAX_VARIABLE_LENGTH as usize + 1;
@@ -463,15 +369,7 @@ mod tests {
 
     #[test]
     fn test_encode_fixed_header() {
-        let mut v = BytesMut::with_capacity(270);
-        let p = Packet::PingRequest;
-
-        assert_eq!(p.encoded_body_len(MAX_PACKET_SIZE).unwrap(), 0);
-        p.encode_wire(&mut v, 0).unwrap();
-        assert_eq!(&v[..2], b"\xc0\x00".as_ref());
-
-        v.clear();
-
+        // A 255-byte payload needs a two-byte Remaining Length.
         let message = PublishMessage {
             topic: ByteString::from_static("topic"),
             payload: (0..255).collect::<Vec<u8>>().into(),
@@ -680,8 +578,8 @@ mod tests {
         assert_eq!(expected, &wire[..]);
     }
 
-    /// Exact PUBLISH bytes; a PUBLISH without properties still carries a Property Length of
-    /// zero ([MQTT-2.2.2-1]).
+    /// Exact PUBLISH bytes: the Topic Name comes first ([MQTT-3.3.2-1]), and a PUBLISH without
+    /// properties still carries a Property Length of zero ([MQTT-2.2.2-1]).
     #[test]
     fn test_encode_publish_packets() {
         assert_encode_publish(

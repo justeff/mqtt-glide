@@ -1,8 +1,5 @@
-//! MQTT v5 property-block helpers (§2.2.2).
-//!
-//! Shared length budgeting and wire write logic for v5 property blocks.
-//! Per-packet validation (duplicate rejection, lean-disabled props) stays in
-//! each packet module — this module only handles common property wire ops.
+//! MQTT v5 property-block helpers (§2.2.2): length budgeting and wire writes shared by the
+//! packets; each packet module validates its own properties.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use bytestring::ByteString;
@@ -45,7 +42,7 @@ pub(crate) fn encode_opt_props(
     mut size: u32,
 ) -> Result<(), EncodeError> {
     for up in user_props.iter() {
-        let prop_len = 1 + up.name.encoded_size() + up.value.encoded_size(); // type + name + value
+        let prop_len = 1 + up.encoded_size(); // prop type byte + key.len() + val.len()
         if prop_len > size as usize {
             return Ok(());
         }
@@ -163,8 +160,8 @@ pub(crate) mod ack_props {
 
     pub(crate) fn encoded_size(properties: &[UserProperty], reason_string: &Option<ByteString>, limit: u32) -> usize {
         if limit < 4 {
-            // Property block needs at least 4 bytes (varint length + one property byte).
-            return 1; // 1 byte to encode property length = 0
+            // Room for the longest Property Length (4 bytes) or only the empty block (one 0x00).
+            return 1;
         }
 
         let len = encoded_size_opt_props(properties, reason_string, limit - 4);

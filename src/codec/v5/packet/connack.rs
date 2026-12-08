@@ -17,7 +17,7 @@ use crate::codec::properties::{
     encoded_size_opt_props, reduce_limit, var_int_len, var_int_len_from_size,
 };
 use crate::codec::types::{ConnectAckFlags, QoS};
-use crate::codec::utils::{self, Decode, Encode, Property};
+use crate::codec::utils::{self, Decode, Property};
 use crate::codec::v5::RECEIVE_MAX_DEFAULT;
 use crate::codec::v5::body_encode::WireBodyEncode;
 use crate::codec::v5::{UserProperties, UserProperty, property_type as pt};
@@ -283,26 +283,17 @@ impl ConnectAck {
         while prop_src.has_remaining() {
             match prop_src.get_u8() {
                 pt::SESS_EXPIRY_INT => session_expiry_interval.read_value(prop_src)?,
-                pt::RECEIVE_MAX => {
-                    let mut value: Option<u16> = None;
-                    value.read_value(prop_src)?;
-                    ensure!(
-                        receive_max.is_none(),
-                        DecodeError::ProtocolViolation("property included more than once")
-                    );
-                    // §3.2.2.3.3: a Receive Maximum of 0 is a Protocol Error.
-                    receive_max = Some(
-                        NonZeroU16::new(value.unwrap_or(0))
-                            .ok_or(DecodeError::ProtocolViolation("Receive Maximum 0 is not allowed"))?,
-                    );
-                }
+                // §3.2.2.3.3: a Receive Maximum of 0 is a Protocol Error.
+                pt::RECEIVE_MAX => utils::read_nonzero_value(
+                    &mut receive_max,
+                    prop_src,
+                    NonZeroU16::new,
+                    "Receive Maximum 0 is not allowed",
+                )?,
                 pt::MAX_QOS => {
                     // Duplicate property identifier (§2.2.2.2); only 0 and 1 may be sent
                     // (§3.2.2.3.4): an absent property means QoS 2.
-                    ensure!(
-                        max_qos.is_none(),
-                        DecodeError::ProtocolViolation("property included more than once")
-                    );
+                    utils::ensure_unset(&max_qos)?;
                     ensure!(prop_src.has_remaining(), DecodeError::InvalidLength);
                     // Any value but 0 or 1 is a Protocol Error, 3 to 255 as much as 2.
                     let qos = QoS::try_from(prop_src.get_u8())
@@ -378,11 +369,8 @@ impl WireBodyEncode for ConnectAck {
             + encoded_property_size(&self.response_info)
             + encoded_property_size(&self.server_reference)
             + encoded_property_size(&self.auth_method)
-            + encoded_property_size(&self.auth_data);
-        if self.topic_alias_max > 0 {
-            // Property identifier + Two Byte Integer value (§2.2.2).
-            prop_len += 1 + self.topic_alias_max.encoded_size();
-        }
+            + encoded_property_size(&self.auth_data)
+            + encoded_property_size_default(&self.topic_alias_max, 0);
 
         // Reason String / User Properties trimmed to fit; reserve ≤4 bytes for Property Length varint.
         let diag_len = encoded_size_opt_props(

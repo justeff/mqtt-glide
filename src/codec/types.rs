@@ -9,9 +9,6 @@ pub const MQTT_LEVEL_5: u8 = 5;
 /// Bit shift for Will QoS in the Connect Flags byte (§3.1.2.6).
 pub(crate) const WILL_QOS_SHIFT: u8 = 3;
 
-/// Maximum Remaining Length value (268,435,455; §1.5.5 / §2.1.4).
-pub(crate) const MAX_PACKET_SIZE: u32 = 0xF_FF_FF_FF;
-
 /// Quality of Service (§4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]

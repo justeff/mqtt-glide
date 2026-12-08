@@ -8,13 +8,13 @@
 use std::convert::TryFrom;
 use std::num::NonZeroU16;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use bytestring::ByteString;
 
 use crate::codec::error::{DecodeError, EncodeError, UnknownCode};
 use crate::codec::properties::{ack_props, reduce_limit};
 use crate::codec::types::packet_type;
-use crate::codec::utils::{Decode, Encode, MINIMAL_PACKET_ID_ACK_WIRE_LEN, WireReader, encode_minimal_packet_id_ack};
+use crate::codec::utils::{Decode, Encode, MINIMAL_PACKET_ID_ACK_WIRE_LEN, encode_minimal_packet_id_ack};
 use crate::codec::v5::UserProperties;
 use crate::codec::v5::body_encode::WireBodyEncode;
 
@@ -148,7 +148,7 @@ impl From<PubRelCompReason> for u8 {
 
 impl PublishAck {
     #[inline]
-    pub(crate) fn is_minimal_success(&self) -> bool {
+    fn is_minimal_success(&self) -> bool {
         self.reason_code == PublishAckReason::Success && self.properties.is_empty() && self.reason_string.is_none()
     }
 
@@ -158,19 +158,16 @@ impl PublishAck {
     }
 
     pub(crate) fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
-        let reader = WireReader::new(src);
-        let packet_id = NonZeroU16::decode(reader.into_inner())?; // §2.2.1 — Packet Identifier must be non-zero
-
-        let mut reader = WireReader::new(src);
-        if reader.remaining() == 0 {
+        let packet_id = NonZeroU16::decode(src)?; // §2.2.1 — Packet Identifier must be non-zero
+        if !src.has_remaining() {
             return Ok(Self {
                 packet_id,
                 ..Default::default()
             });
         }
 
-        let reason_code = super::lenient_failure_code(reader.read_u8()?, PublishAckReason::UnspecifiedError)?;
-        if reader.remaining() == 0 {
+        let reason_code = super::lenient_failure_code(src.get_u8(), PublishAckReason::UnspecifiedError)?;
+        if !src.has_remaining() {
             return Ok(Self {
                 packet_id,
                 reason_code,
@@ -178,7 +175,7 @@ impl PublishAck {
             });
         }
 
-        let (properties, reason_string) = ack_props::decode(reader.into_inner())?;
+        let (properties, reason_string) = ack_props::decode(src)?;
         // No payload after properties (§2.1.4).
         ensure!(src.is_empty(), DecodeError::InvalidLength);
         Ok(Self {
@@ -203,7 +200,7 @@ impl Default for PublishAck {
 
 impl PubRelComp {
     #[inline]
-    pub(crate) fn is_minimal_success(&self) -> bool {
+    fn is_minimal_success(&self) -> bool {
         self.reason_code == PubRelCompReason::Success && self.properties.is_empty() && self.reason_string.is_none()
     }
 
@@ -213,19 +210,16 @@ impl PubRelComp {
     }
 
     pub(crate) fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
-        let reader = WireReader::new(src);
-        let packet_id = NonZeroU16::decode(reader.into_inner())?; // §2.2.1 — Packet Identifier must be non-zero
-
-        let mut reader = WireReader::new(src);
-        if reader.remaining() == 0 {
+        let packet_id = NonZeroU16::decode(src)?; // §2.2.1 — Packet Identifier must be non-zero
+        if !src.has_remaining() {
             return Ok(Self {
                 packet_id,
                 ..Default::default()
             });
         }
 
-        let reason_code = reader.read_u8()?.try_into()?;
-        if reader.remaining() == 0 {
+        let reason_code = src.get_u8().try_into()?;
+        if !src.has_remaining() {
             return Ok(Self {
                 packet_id,
                 reason_code,
@@ -233,7 +227,7 @@ impl PubRelComp {
             });
         }
 
-        let (properties, reason_string) = ack_props::decode(reader.into_inner())?;
+        let (properties, reason_string) = ack_props::decode(src)?;
         // No payload after properties (§2.1.4).
         ensure!(src.is_empty(), DecodeError::InvalidLength);
         Ok(Self {
@@ -296,7 +290,6 @@ impl WireBodyEncode for PublishAck {
 impl WireBodyEncode for PubRelComp {
     fn encoded_body_len(&self, max_out: u32) -> Result<usize, EncodeError> {
         // Packet Identifier + Reason Code.
-        const HEADER_LEN: u32 = 2 + 1;
         if self.is_minimal_success() {
             return Ok(2);
         }

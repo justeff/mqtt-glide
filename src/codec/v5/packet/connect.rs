@@ -19,7 +19,7 @@ use crate::codec::properties::{
 use crate::codec::types::{ConnectFlags, MQTT, MQTT_LEVEL_5, QoS, WILL_QOS_SHIFT};
 use crate::codec::utils::{self, Decode, Encode, Property, decode_topic_name};
 use crate::codec::v5::body_encode::WireBodyEncode;
-use crate::codec::v5::{RECEIVE_MAX_DEFAULT, UserProperties, UserProperty, property_type as pt};
+use crate::codec::v5::{UserProperties, UserProperty, property_type as pt};
 
 /// CONNECT packet body (§3.1).
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -39,7 +39,7 @@ pub struct Connect {
     pub request_problem_info: bool,
     /// Request Response Information (§3.1.2.11.6); default `false` when omitted.
     pub request_response_info: bool,
-    /// Receive Maximum (§3.1.2.11.3); absent means [`RECEIVE_MAX_DEFAULT`].
+    /// Receive Maximum (§3.1.2.11.3); absent means [`RECEIVE_MAX_DEFAULT`](crate::codec::v5::RECEIVE_MAX_DEFAULT).
     pub receive_max: Option<NonZeroU16>,
     /// Topic Alias Maximum (§3.1.2.11.5).
     pub topic_alias_max: u16,
@@ -191,38 +191,6 @@ impl WillMessage {
 }
 
 impl Connect {
-    /// Sets Client Identifier (§3.1.3.1).
-    #[cfg_attr(not(feature = "__internals"), allow(dead_code, reason = "used by tests and benches"))]
-    pub fn client_id(mut self, client_id: impl Into<ByteString>) -> Self {
-        self.client_id = client_id.into();
-        self
-    }
-
-    /// Sets User Name (§3.1.3.5).
-    #[cfg_attr(not(feature = "__internals"), allow(dead_code, reason = "used by tests and benches"))]
-    pub fn username(mut self, username: impl Into<ByteString>) -> Self {
-        self.username = Some(username.into());
-        self
-    }
-
-    /// Sets Password (§3.1.3.6).
-    #[cfg_attr(not(feature = "__internals"), allow(dead_code, reason = "used by tests and benches"))]
-    pub fn password(mut self, password: impl Into<Bytes>) -> Self {
-        self.password = Some(password.into());
-        self
-    }
-
-    /// Sets Receive Maximum (§3.1.2.11.3); `0` clears the property (wire default applies).
-    #[cfg_attr(not(feature = "__internals"), allow(dead_code, reason = "used by tests and benches"))]
-    pub fn receive_max(mut self, max: u16) -> Self {
-        if let Some(num) = NonZeroU16::new(max) {
-            self.receive_max = Some(num);
-        } else {
-            self.receive_max = None;
-        }
-        self
-    }
-
     fn properties_len(&self) -> usize {
         encoded_property_size(&self.auth_method)
             + encoded_property_size(&self.auth_data)
@@ -260,7 +228,6 @@ impl Connect {
         }
         let keep_alive = src.get_u16();
 
-        // reading properties
         let mut session_expiry_interval = None;
         let mut auth_method = None;
         let mut auth_data = None;
@@ -342,16 +309,6 @@ impl Connect {
             username,
             password,
         })
-    }
-}
-
-impl Connect {
-    /// Effective Receive Maximum for server→client flow control when the property was omitted on the wire.
-    ///
-    /// MQTT v5 defaults absent CONNECT Receive Maximum to 65535 ([`RECEIVE_MAX_DEFAULT`]).
-    #[cfg_attr(not(feature = "__internals"), allow(dead_code, reason = "used by tests and benches"))]
-    pub fn receive_max_or_default(&self) -> NonZeroU16 {
-        self.receive_max.unwrap_or(RECEIVE_MAX_DEFAULT)
     }
 }
 
@@ -442,24 +399,13 @@ impl WireBodyEncode for Connect {
         if utils::utf8_disallowed(&self.client_id)
             || self.username.as_deref().is_some_and(utils::utf8_disallowed)
             || self.auth_method.as_deref().is_some_and(utils::utf8_disallowed)
-            || self
-                .user_properties
-                .iter()
-                .any(|property| utils::utf8_disallowed(&property.name) || utils::utf8_disallowed(&property.value))
+            || self.user_properties.iter().any(utils::user_property_invalid)
         {
             return Err(EncodeError::MalformedPacket);
         }
         if let Some(will) = self.will_message.as_ref() {
-            if will.topic.is_empty()
-                || utils::topic_name_bytes_forbidden(will.topic.as_bytes())
-                || utils::utf8_disallowed(&will.topic)
-            {
-                return Err(EncodeError::MalformedPacket);
-            }
-            if let Some(response_topic) = will.response_topic.as_ref()
-                && (response_topic.is_empty()
-                    || utils::topic_name_bytes_forbidden(response_topic.as_bytes())
-                    || utils::utf8_disallowed(response_topic))
+            if utils::topic_name_invalid(&will.topic)
+                || will.response_topic.as_deref().is_some_and(utils::topic_name_invalid)
             {
                 return Err(EncodeError::MalformedPacket);
             }
@@ -468,16 +414,12 @@ impl WireBodyEncode for Connect {
             {
                 return Err(EncodeError::MalformedPacket);
             }
-            if will
-                .user_properties
-                .iter()
-                .any(|property| utils::utf8_disallowed(&property.name) || utils::utf8_disallowed(&property.value))
-            {
+            if will.user_properties.iter().any(utils::user_property_invalid) {
                 return Err(EncodeError::MalformedPacket);
             }
         }
 
-        b"MQTT".as_ref().encode(buf)?;
+        MQTT.encode(buf)?;
 
         let mut flags = ConnectFlags::empty();
 
@@ -724,34 +666,6 @@ mod tests {
     })]
     fn connect_encode_rejects_nul_in_utf8_fields(#[case] connect: Connect) {
         assert_connect_rejected_via_codec(connect, "nul field");
-    }
-
-    #[test]
-    fn connect_receive_max_or_default_falls_back_to_the_spec_default() {
-        let connect = Connect::default();
-        assert_eq!(connect.receive_max, None);
-        assert_eq!(connect.receive_max_or_default(), RECEIVE_MAX_DEFAULT);
-
-        let explicit = NonZeroU16::new(2).unwrap();
-        let connect = Connect {
-            receive_max: Some(explicit),
-            ..Default::default()
-        };
-        assert_eq!(connect.receive_max_or_default(), explicit);
-    }
-
-    #[test]
-    fn builder_setters_fill_the_login_fields() {
-        let connect = Connect::default().client_id("id").username("user").password("pass");
-        assert_eq!(connect.client_id, "id");
-        assert_eq!(connect.username.as_deref(), Some("user"));
-        assert_eq!(connect.password.as_deref(), Some(&b"pass"[..]));
-    }
-
-    #[test]
-    fn receive_max_zero_leaves_the_property_out() {
-        assert_eq!(Connect::default().receive_max(5).receive_max, NonZeroU16::new(5));
-        assert_eq!(Connect::default().receive_max(5).receive_max(0).receive_max, None);
     }
 
     /// `0` leaves the Will's Delay and Expiry Interval out of the CONNECT (0.5 sent a Will Delay

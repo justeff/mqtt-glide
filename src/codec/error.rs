@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn malformed_packet_decode_error_maps_to_malformed_packet_reason() {
-        // Ill-formed UTF-8 and U+0000 are reported as MalformedPacket.
+        // A malformed packet is answered with DISCONNECT 0x81.
         assert_eq!(
             DecodeError::MalformedPacket("utf-8").to_reason_code(),
             DisconnectReason::MalformedPacket

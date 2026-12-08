@@ -1,15 +1,10 @@
-//! MQTT fixed header and Remaining Length framing (OASIS MQTT §2.1; Remaining Length §2.1.4; VBI §1.5.5).
-//!
-//! Owns variable-length integer encode/decode and fixed-header validation helpers used
-//! when splitting or assembling control packets. Does **not** own packet bodies, property
-//! bags, or UTF-8 string primitives — those live in `primitives` and version codecs.
+//! MQTT fixed header and Remaining Length framing (§2.1, §2.1.4; Variable Byte Integer §1.5.5).
 
 use std::io::Cursor;
 use std::num::NonZeroU16;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use super::reader::WireReader;
 use crate::codec::error::{DecodeError, EncodeError};
 
 /// Wire length of a packet-id-only control frame: type + Remaining Length `2` + Packet Identifier.
@@ -27,15 +22,7 @@ pub(crate) fn encode_minimal_packet_id_ack(buf: &mut BytesMut, header: u8, packe
 /// Reject packets whose Remaining Length payload is non-empty (PINGREQ/PINGRESP).
 #[inline]
 pub(crate) fn ensure_empty_body(src: &mut Bytes) -> Result<(), DecodeError> {
-    WireReader::new(src).ensure_empty()
-}
-
-/// Fixed header must match exact byte (type nibble + reserved flags). [MQTT-3.8.1-1] etc.
-#[inline]
-pub(crate) fn ensure_exact_fixed_header(actual: u8, expected: u8) -> Result<(), DecodeError> {
-    if (actual & 0xF0) == (expected & 0xF0) && actual != expected {
-        return Err(DecodeError::MalformedPacket("invalid fixed header flags"));
-    }
+    ensure!(src.is_empty(), DecodeError::MalformedPacket("invalid encoding"));
     Ok(())
 }
 
@@ -67,7 +54,7 @@ pub(crate) fn decode_variable_length(src: &[u8]) -> Result<Option<(u32, usize)>,
 ///
 /// # MQTT Spec
 /// Variable length integers use up to 4 bytes with continuation bits
-/// Max value: 268,435,455 (0xFFFFFF7F)
+/// Max value: 268,435,455 (wire bytes 0xFF 0xFF 0xFF 0x7F)
 ///
 /// Minimality ([MQTT-1.5.5-1]): an encoding is non-minimal iff its final byte
 /// contributes no bits — i.e. a multi-byte encoding whose last byte is `0x00`.
@@ -209,16 +196,6 @@ mod tests {
         let mut non_empty = Bytes::from_static(b"\x00");
         assert!(matches!(
             ensure_empty_body(&mut non_empty),
-            Err(DecodeError::MalformedPacket(_))
-        ));
-    }
-
-    #[test]
-    fn ensure_exact_fixed_header_rejects_wrong_reserved_flags() {
-        assert!(ensure_exact_fixed_header(0x82, 0x82).is_ok());
-        assert!(ensure_exact_fixed_header(0x10, 0x20).is_ok()); // different type nibble
-        assert!(matches!(
-            ensure_exact_fixed_header(0x83, 0x82),
             Err(DecodeError::MalformedPacket(_))
         ));
     }

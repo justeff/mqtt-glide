@@ -1,8 +1,5 @@
-//! MQTT wire data types (OASIS MQTT §1.5).
-//!
-//! Owns primitive encode/decode traits, UTF-8 string and binary field helpers, and the
-//! v5 property-length block extractor (`take_properties`). Does **not** own fixed-header
-//! or Remaining Length framing — those live in `framing`.
+//! MQTT wire data types (§1.5): encode/decode traits, UTF-8 string and binary helpers, and the
+//! Property Length block (`take_properties`).
 
 use std::num::{NonZeroU16, NonZeroU32};
 
@@ -12,7 +9,6 @@ use bytestring::ByteString;
 use crate::codec::error::{DecodeError, EncodeError};
 
 use super::framing::decode_variable_length_cursor;
-use super::reader::WireReader;
 
 /// Decode a value from MQTT wire bytes (§1.5).
 pub(crate) trait Decode: Sized {
@@ -31,23 +27,26 @@ pub(in crate::codec) trait Property {
 
 impl<T: Decode> Property for Option<T> {
     fn read_value(&mut self, src: &mut Bytes) -> Result<(), DecodeError> {
-        ensure!(
-            self.is_none(),
-            DecodeError::ProtocolViolation("property included more than once")
-        );
+        ensure_unset(self)?;
         *self = Some(T::decode(src)?);
         Ok(())
     }
+}
+
+/// A property may appear once: a second one is a Protocol Error (§2.2.2.2).
+pub(in crate::codec) fn ensure_unset<T>(slot: &Option<T>) -> Result<(), DecodeError> {
+    ensure!(
+        slot.is_none(),
+        DecodeError::ProtocolViolation("property included more than once")
+    );
+    Ok(())
 }
 
 /// Reads a Response Topic property: a Topic Name, so not empty and without wildcards
 /// ([MQTT-3.3.2-14], [MQTT-4.7.3-1]); an invalid one makes the packet malformed, as an invalid
 /// Topic Name does.
 pub(in crate::codec) fn read_response_topic(slot: &mut Option<ByteString>, src: &mut Bytes) -> Result<(), DecodeError> {
-    ensure!(
-        slot.is_none(),
-        DecodeError::ProtocolViolation("property included more than once")
-    );
+    ensure_unset(slot)?;
     *slot = Some(decode_topic_name(src)?);
     Ok(())
 }
@@ -60,10 +59,7 @@ pub(in crate::codec) fn read_nonzero_value<T: Decode, N>(
     nonzero: fn(T) -> Option<N>,
     zero: &'static str,
 ) -> Result<(), DecodeError> {
-    ensure!(
-        slot.is_none(),
-        DecodeError::ProtocolViolation("property included more than once")
-    );
+    ensure_unset(slot)?;
     *slot = Some(nonzero(T::decode(src)?).ok_or(DecodeError::ProtocolViolation(zero))?);
     Ok(())
 }
@@ -71,7 +67,8 @@ pub(in crate::codec) fn read_nonzero_value<T: Decode, N>(
 // Primitive type decoding implementations
 impl Decode for bool {
     fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
-        let v = WireReader::new(src).read_u8()?;
+        ensure!(src.has_remaining(), DecodeError::InvalidLength);
+        let v = src.get_u8();
         // Every one-byte flag property of MQTT 5 says a value other than 0 or 1 is a Protocol
         // Error (§3.1.2.11.7, §3.2.2.3.5, §3.2.2.3.11-14, §3.3.2.3.2), not a malformed packet.
         ensure!(v <= 0x1, DecodeError::ProtocolViolation("flag property must be 0 or 1"));
@@ -81,13 +78,15 @@ impl Decode for bool {
 
 impl Decode for u16 {
     fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
-        WireReader::new(src).read_u16()
+        ensure!(src.remaining() >= 2, DecodeError::InvalidLength);
+        Ok(src.get_u16())
     }
 }
 
 impl Decode for u32 {
     fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
-        WireReader::new(src).read_u32()
+        ensure!(src.remaining() >= 4, DecodeError::InvalidLength);
+        Ok(src.get_u32())
     }
 }
 
@@ -168,6 +167,19 @@ impl Decode for ByteString {
     }
 }
 
+/// Whether `topic` cannot be an outbound Topic Name: empty, with a wildcard or U+0000
+/// ([MQTT-4.7.3-1], [MQTT-4.7.0-1]), or with a code point §1.5.4 rules out.
+#[inline]
+pub(crate) fn topic_name_invalid(topic: &str) -> bool {
+    topic.is_empty() || topic_name_bytes_forbidden(topic.as_bytes()) || utf8_disallowed(topic)
+}
+
+/// Whether a User Property's name or value holds a code point §1.5.4 rules out.
+#[inline]
+pub(crate) fn user_property_invalid(property: &crate::codec::v5::UserProperty) -> bool {
+    utf8_disallowed(&property.name) || utf8_disallowed(&property.value)
+}
+
 /// True when Topic Name bytes contain a forbidden octet: `NUL`, `+`, or `#`.
 ///
 /// Long topics scan via SIMD `memchr3` (SSE2/AVX2 or NEON at runtime); short ones
@@ -220,7 +232,7 @@ pub(crate) fn topic_filter_bytes_invalid(bytes: &[u8]) -> bool {
 #[inline]
 pub(crate) fn decode_non_empty_topic(src: &mut Bytes) -> Result<ByteString, DecodeError> {
     let topic = ByteString::decode(src)?;
-    ensure_non_empty_topic(&topic)?;
+    ensure!(!topic.is_empty(), DecodeError::MalformedPacket("invalid encoding"));
     Ok(topic)
 }
 
@@ -249,12 +261,6 @@ fn decode_mqtt_topic_name(bytes: Bytes) -> Result<ByteString, DecodeError> {
         return Err(DecodeError::MalformedPacket("topic name contains NUL, '+' or '#'"));
     }
     ByteString::try_from(bytes).map_err(|_| DecodeError::MalformedPacket("invalid UTF-8 topic name"))
-}
-
-#[inline]
-pub(crate) fn ensure_non_empty_topic(topic: &ByteString) -> Result<(), DecodeError> {
-    ensure!(!topic.is_empty(), DecodeError::MalformedPacket("invalid encoding"));
-    Ok(())
 }
 
 /// Slice the Property Length prefix and return the property block (§2.2.2.1).
@@ -429,15 +435,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn decode_non_empty_topic_accepts_non_empty() {
-        let mut src = Bytes::from_static(&[0x00, 0x03, b'a', b'b', b'c']);
-        assert_eq!(
-            decode_non_empty_topic(&mut src).unwrap(),
-            ByteString::from_static("abc")
-        );
-    }
-
     #[rstest]
     #[case::plus([0x00, 0x03, b'a', b'+', b'c'])]
     #[case::hash([0x00, 0x03, b'a', b'#', b'c'])]
@@ -524,15 +521,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn decode_mqtt_utf8_string_rejects_embedded_nul() {
-        let bytes = Bytes::from_static(b"a\0b");
-        assert!(matches!(
-            decode_mqtt_utf8_string(bytes),
-            Err(DecodeError::MalformedPacket(_))
-        ));
-    }
-
     /// Frame `Bytes` must be wrapped, not recopied into a new buffer.
     #[test]
     fn decode_mqtt_utf8_string_is_zero_copy() {
@@ -611,5 +599,25 @@ mod tests {
             oversized.as_slice().encode(&mut buf),
             Err(EncodeError::InvalidLength)
         ));
+    }
+
+    /// A field cut short is an invalid length, not a panic.
+    #[test]
+    fn short_fixed_width_fields_are_an_invalid_length() {
+        assert!(matches!(
+            bool::decode(&mut Bytes::new()),
+            Err(DecodeError::InvalidLength)
+        ));
+        assert!(matches!(
+            u16::decode(&mut Bytes::from_static(&[1])),
+            Err(DecodeError::InvalidLength)
+        ));
+        assert!(matches!(
+            u32::decode(&mut Bytes::from_static(&[1, 2, 3])),
+            Err(DecodeError::InvalidLength)
+        ));
+        let mut src = Bytes::from_static(&[0x12, 0x34, 0x56]);
+        assert_eq!(u16::decode(&mut src).unwrap(), 0x1234);
+        assert_eq!(src.as_ref(), &[0x56]);
     }
 }

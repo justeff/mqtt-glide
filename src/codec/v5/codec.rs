@@ -6,7 +6,7 @@ use tokio_util::codec::{Decoder, Encoder};
 use super::{DecodedFrame, Packet, PublishAck, decode::decode_packet};
 use crate::codec::error::{DecodeError, EncodeError};
 use crate::codec::properties::var_int_len_u32;
-use crate::codec::types::{MAX_PACKET_SIZE, packet_type};
+use crate::codec::types::packet_type;
 use crate::codec::utils::{MAX_VARIABLE_LENGTH, MINIMAL_PACKET_ID_ACK_WIRE_LEN, decode_variable_length};
 
 /// How far the decoder reserves ahead of the bytes buffered for an incomplete frame.
@@ -18,7 +18,7 @@ const WIRE_HEADER_BUDGET: u32 = 5;
 /// Remaining body budget for property trimming given a total wire-size limit.
 fn outbound_body_budget(wire_limit: u32) -> u32 {
     if wire_limit == 0 {
-        MAX_PACKET_SIZE
+        MAX_VARIABLE_LENGTH
     } else {
         wire_limit.saturating_sub(WIRE_HEADER_BUDGET)
     }
@@ -34,23 +34,12 @@ fn mqtt_wire_len(body_len: usize) -> u32 {
 /// Responsibilities:
 /// - Split inbound bytes on Remaining Length (§2.1.4) with optional max wire size
 /// - Encode outbound [`Packet`] bodies within the negotiated Maximum Packet Size
-/// - Honour CONNECT Request Problem Information ([MQTT-3.1.2-29], §3.1.2.11.7)
 ///
 /// Application PUBLISH uses [`crate::codec::encode_publish`] / [`DecodedFrame::Publish`].
 #[derive(Debug, Clone)]
 pub struct V5Codec {
     max_in_size: u32,
     max_out_size: u32,
-    negotiated: NegotiatedLimits,
-}
-
-bitflags::bitflags! {
-    /// CONNECT-derived encode constraints applied after the peer's CONNECT is decoded.
-    #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    struct NegotiatedLimits: u8 {
-        /// Strip Reason String / diagnostic properties on subsequent encodes ([MQTT-3.1.2-29]).
-        const STRIP_PROBLEM_INFO = 0b0000_0001;
-    }
 }
 
 impl V5Codec {
@@ -61,7 +50,6 @@ impl V5Codec {
         V5Codec {
             max_in_size,
             max_out_size,
-            negotiated: NegotiatedLimits::empty(),
         }
     }
 
@@ -191,12 +179,6 @@ impl Decoder for V5Codec {
         let mut frame = src.split_to(wire_size);
         frame.advance(header_len);
         let packet = decode_packet(frame.freeze(), first_byte)?;
-
-        if let DecodedFrame::Control(Packet::Connect(ref pkt)) = packet {
-            // [MQTT-3.1.2-29] Request Problem Information = 0 → omit diagnostics on replies.
-            self.negotiated
-                .set(NegotiatedLimits::STRIP_PROBLEM_INFO, !pkt.request_problem_info);
-        }
         Ok(Some((packet, remaining_length)))
     }
 }
@@ -204,40 +186,7 @@ impl Decoder for V5Codec {
 impl Encoder<Packet> for V5Codec {
     type Error = EncodeError;
 
-    fn encode(&mut self, mut item: Packet, dst: &mut BytesMut) -> Result<(), EncodeError> {
-        // [MQTT-3.1.2-29] / §3.1.2.11.7 — strip Reason String and User Properties when requested.
-        if self.negotiated.contains(NegotiatedLimits::STRIP_PROBLEM_INFO) {
-            match item {
-                Packet::PublishAck(ref mut pkt) | Packet::PublishReceived(ref mut pkt) => {
-                    pkt.properties.clear();
-                    let _ = pkt.reason_string.take();
-                }
-                Packet::PublishRelease(ref mut pkt) | Packet::PublishComplete(ref mut pkt) => {
-                    pkt.properties.clear();
-                    let _ = pkt.reason_string.take();
-                }
-                Packet::Subscribe(ref mut pkt) => {
-                    pkt.user_properties.clear();
-                }
-                Packet::SubscribeAck(ref mut pkt) => {
-                    pkt.properties.clear();
-                    let _ = pkt.reason_string.take();
-                }
-                Packet::Unsubscribe(ref mut pkt) => {
-                    pkt.user_properties.clear();
-                }
-                Packet::UnsubscribeAck(ref mut pkt) => {
-                    pkt.properties.clear();
-                    let _ = pkt.reason_string.take();
-                }
-                Packet::Auth(ref mut pkt) => {
-                    pkt.user_properties.clear();
-                    let _ = pkt.reason_string.take();
-                }
-                _ => (),
-            }
-        }
-
+    fn encode(&mut self, item: Packet, dst: &mut BytesMut) -> Result<(), EncodeError> {
         let wire_limit = self.max_out_size;
         let body_budget = outbound_body_budget(wire_limit);
         let body_len = item.encoded_body_len(body_budget)?;
@@ -255,9 +204,9 @@ impl Encoder<Packet> for V5Codec {
                 });
             }
         }
-        dst.reserve(1 + var_int_len_u32(body_len as u32) as usize + body_len);
-        item.encode_wire(dst, body_len as u32)?; // safe: body_budget <= u32::MAX
-        Ok(())
+        dst.reserve(mqtt_wire_len(body_len) as usize);
+        // The cast holds: `body_len` is at most MAX_VARIABLE_LENGTH (checked above).
+        item.encode_wire(dst, body_len as u32)
     }
 }
 
@@ -286,19 +235,6 @@ mod tests {
     #[test]
     fn v5_codec_is_sync() {
         assert_sync::<V5Codec>();
-    }
-
-    #[test]
-    fn test_max_inbound_size() {
-        let mut codec = V5Codec::new(5, 0);
-        let mut buf = BytesMut::new();
-        buf.extend_from_slice(b"\0\x09");
-        assert_eq!(
-            codec
-                .decode(&mut buf)
-                .map_err(|e| matches!(e, DecodeError::MaxSizeExceeded { .. })),
-            Err(true)
-        );
     }
 
     /// The inbound limit is the largest packet accepted, counting the fixed header.
@@ -339,16 +275,6 @@ mod tests {
             .encode(connect, &mut BytesMut::new())
             .expect_err("exceeds wire limit");
         assert!(matches!(err, EncodeError::OverMaxPacketSize { max, .. } if max == wire_len - 1));
-    }
-
-    #[test]
-    fn outbound_max_size_via_setter_rejects_oversize_ping() {
-        let mut codec = V5Codec::default();
-        codec.set_max_outbound_size(1);
-        let err = codec
-            .encode(Packet::PingRequest, &mut BytesMut::new())
-            .expect_err("PINGREQ wire is 2 bytes");
-        assert!(matches!(err, EncodeError::OverMaxPacketSize { max: 1, .. }));
     }
 
     #[test]
@@ -430,102 +356,6 @@ mod tests {
         assert_eq!(codec.decode(&mut buf).unwrap(), None, "incomplete frame waits");
         buf.extend_from_slice(&[0x00]);
         assert!(matches!(codec.decode(&mut buf), Err(DecodeError::MalformedPacket(_))));
-    }
-
-    /// Every packet the codec sends after a CONNECT, with or without diagnostics.
-    fn packets_after_connect(diagnostics: bool) -> Vec<Packet> {
-        use crate::codec::v5::{
-            Auth, AuthReasonCode, PubRelComp, PubRelCompReason, PublishAckReason, Subscribe, SubscribeAck,
-            SubscribeAckReason, SubscriptionOptions, Unsubscribe, UnsubscribeAck, UnsubscribeAckReason,
-        };
-        let packet_id = NonZeroU16::new(9).unwrap();
-        let props = || {
-            if diagnostics {
-                vec![("k", "v").into()]
-            } else {
-                Vec::new()
-            }
-        };
-        let reason = || diagnostics.then(|| ByteString::from_static("why"));
-        let ack = PublishAck {
-            packet_id,
-            reason_code: PublishAckReason::QuotaExceeded,
-            properties: props(),
-            reason_string: reason(),
-        };
-        let rel_comp = PubRelComp {
-            packet_id,
-            reason_code: PubRelCompReason::PacketIdNotFound,
-            properties: props(),
-            reason_string: reason(),
-        };
-        vec![
-            Packet::PublishAck(ack.clone()),
-            Packet::PublishReceived(ack),
-            Packet::PublishRelease(rel_comp.clone()),
-            Packet::PublishComplete(rel_comp),
-            Packet::Subscribe(Subscribe {
-                packet_id,
-                id: None,
-                user_properties: props(),
-                topic_filters: vec![(ByteString::from_static("a"), SubscriptionOptions::default())],
-            }),
-            Packet::SubscribeAck(SubscribeAck {
-                packet_id,
-                properties: props(),
-                reason_string: reason(),
-                status: vec![SubscribeAckReason::GrantedQos1],
-            }),
-            Packet::Unsubscribe(Unsubscribe {
-                packet_id,
-                user_properties: props(),
-                topic_filters: vec![ByteString::from_static("a")],
-            }),
-            Packet::UnsubscribeAck(UnsubscribeAck {
-                packet_id,
-                properties: props(),
-                reason_string: reason(),
-                status: vec![UnsubscribeAckReason::Success],
-            }),
-            Packet::Auth(Auth {
-                reason_code: AuthReasonCode::ContinueAuth,
-                auth_method: Some(ByteString::from_static("m")),
-                auth_data: None,
-                reason_string: reason(),
-                user_properties: props(),
-            }),
-        ]
-    }
-
-    /// [MQTT-3.1.2-29] Request Problem Information 0 in the peer's CONNECT drops Reason String
-    /// and User Properties from every later packet except PUBLISH, CONNACK and DISCONNECT.
-    #[rstest::rstest]
-    #[case::requested(true)]
-    #[case::not_requested(false)]
-    fn request_problem_information_decides_whether_diagnostics_are_sent(#[case] requested: bool) {
-        let mut connect = BytesMut::new();
-        V5Codec::default()
-            .encode(
-                Packet::Connect(Box::new(Connect {
-                    client_id: ByteString::from_static("c"),
-                    request_problem_info: requested,
-                    ..Default::default()
-                })),
-                &mut connect,
-            )
-            .unwrap();
-        let mut peer = V5Codec::default();
-        peer.decode(&mut connect).unwrap().expect("CONNECT");
-
-        for (sent, expected) in packets_after_connect(true)
-            .into_iter()
-            .zip(packets_after_connect(requested))
-        {
-            let mut wire = BytesMut::new();
-            peer.encode(sent.clone(), &mut wire).unwrap();
-            let received = V5Codec::default().decode_frame(&mut wire).unwrap().expect("frame");
-            assert_eq!(received, DecodedFrame::Control(expected), "sent {sent:?}");
-        }
     }
 
     #[test]

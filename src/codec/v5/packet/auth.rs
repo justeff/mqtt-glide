@@ -60,7 +60,7 @@ impl From<AuthReasonCode> for u8 {
 
 impl Auth {
     #[inline]
-    pub(crate) fn is_minimal_success(&self) -> bool {
+    fn is_minimal_success(&self) -> bool {
         self.reason_code == AuthReasonCode::Success
             && self.auth_method.is_none()
             && self.auth_data.is_none()

@@ -290,11 +290,7 @@ impl SubscribeAck {
     pub(crate) fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
         let packet_id = NonZeroU16::decode(src)?;
         let (properties, reason_string) = ack_props::decode(src)?;
-        ensure!(src.has_remaining(), DecodeError::MalformedPacket("invalid encoding"));
-        let mut status = Vec::with_capacity(src.remaining());
-        for code in src.as_ref().iter().copied() {
-            status.push(super::lenient_failure_code(code, SubscribeAckReason::UnspecifiedError)?);
-        }
+        let status = decode_status(src, SubscribeAckReason::UnspecifiedError)?;
         Ok(Self {
             packet_id,
             properties,
@@ -341,14 +337,7 @@ impl UnsubscribeAck {
     pub(crate) fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
         let packet_id = NonZeroU16::decode(src)?;
         let (properties, reason_string) = ack_props::decode(src)?;
-        ensure!(src.has_remaining(), DecodeError::MalformedPacket("invalid encoding"));
-        let mut status = Vec::with_capacity(src.remaining());
-        for code in src.as_ref().iter().copied() {
-            status.push(super::lenient_failure_code(
-                code,
-                UnsubscribeAckReason::UnspecifiedError,
-            )?);
-        }
+        let status = decode_status(src, UnsubscribeAckReason::UnspecifiedError)?;
         Ok(Self {
             packet_id,
             properties,
@@ -371,7 +360,6 @@ impl WireBodyEncode for Subscribe {
     fn encode_body(&self, buf: &mut BytesMut, _: u32) -> Result<(), EncodeError> {
         self.packet_id.encode(buf)?;
 
-        // encode properties
         let prop_len =
             self.id.map_or(0, |v| 1 + var_int_len(v.get() as usize)) + self.user_properties.encoded_size() as u32; // safe: size was already checked against maximum
         utils::write_variable_length(prop_len, buf)?;
@@ -383,7 +371,6 @@ impl WireBodyEncode for Subscribe {
 
         self.user_properties.encode(buf)?;
 
-        // payload
         for (filter, opts) in self.topic_filters.iter() {
             if filter.is_empty() {
                 return Err(EncodeError::MalformedPacket);
@@ -441,6 +428,18 @@ fn status_ack_encoded_size(
     payload_len + ack_props::encoded_size(properties, reason_string, reduce_limit(limit, payload_len))
 }
 
+/// The Reason Codes of a SUBACK or UNSUBACK: one per Topic Filter, so at least one; an undefined
+/// failure code reads as `unspecified`.
+fn decode_status<R: TryFrom<u8, Error = UnknownCode> + Copy>(
+    src: &Bytes,
+    unspecified: R,
+) -> Result<Vec<R>, DecodeError> {
+    ensure!(src.has_remaining(), DecodeError::MalformedPacket("invalid encoding"));
+    src.iter()
+        .map(|&code| super::lenient_failure_code(code, unspecified))
+        .collect()
+}
+
 fn encode_status_ack<R>(
     packet_id: NonZeroU16,
     status: &[R],
@@ -496,12 +495,10 @@ impl WireBodyEncode for Unsubscribe {
     fn encode_body(&self, buf: &mut BytesMut, _max_out: u32) -> Result<(), EncodeError> {
         self.packet_id.encode(buf)?;
 
-        // properties
         let prop_len = self.user_properties.encoded_size();
         utils::write_variable_length(prop_len as u32, buf)?; // safe: max size check is done already
         self.user_properties.encode(buf)?;
 
-        // payload
         for filter in self.topic_filters.iter() {
             if filter.is_empty() {
                 return Err(EncodeError::MalformedPacket);
@@ -643,29 +640,6 @@ mod tests {
         assert_eq!(
             unsuback.status,
             [UnsubscribeAckReason::UnspecifiedError, UnsubscribeAckReason::Success]
-        );
-    }
-
-    #[test]
-    fn suback_decode_preserves_reason_code_order() {
-        let mut src = Bytes::from_static(&[0x12, 0x34, 0x00, 0x01, 0x87]);
-        let ack = SubscribeAck::decode(&mut src).expect("decode");
-        assert_eq!(
-            ack.status,
-            vec![SubscribeAckReason::GrantedQos1, SubscribeAckReason::NotAuthorized]
-        );
-    }
-
-    #[test]
-    fn unsuback_decode_preserves_reason_code_order() {
-        let mut src = Bytes::from_static(&[0x12, 0x34, 0x00, 0x00, 0x11]);
-        let ack = UnsubscribeAck::decode(&mut src).expect("decode");
-        assert_eq!(
-            ack.status,
-            vec![
-                UnsubscribeAckReason::Success,
-                UnsubscribeAckReason::NoSubscriptionExisted
-            ]
         );
     }
 

@@ -171,7 +171,7 @@ impl From<DisconnectReason> for u8 {
 
 impl Disconnect {
     #[inline]
-    pub(crate) fn is_minimal_success(&self) -> bool {
+    fn is_minimal_success(&self) -> bool {
         self.reason_code == DisconnectReason::NormalDisconnection
             && self.session_expiry_interval.is_none()
             && self.server_reference.is_none()
@@ -191,56 +191,32 @@ impl Disconnect {
     }
 
     pub(crate) fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
-        let disconnect = if src.has_remaining() {
-            let reason_code = lenient_reason_code(src.get_u8())?;
-
-            if src.has_remaining() {
-                let mut session_exp_secs = None;
-                let mut server_reference = None;
-                let mut reason_string = None;
-                let mut user_properties = Vec::new();
-
-                let prop_src = &mut utils::take_properties(src)?;
-                while prop_src.has_remaining() {
-                    match prop_src.get_u8() {
-                        pt::SESS_EXPIRY_INT => session_exp_secs.read_value(prop_src)?,
-                        pt::REASON_STRING => reason_string.read_value(prop_src)?,
-                        pt::USER => user_properties.push(UserProperty::decode(prop_src)?),
-                        pt::SERVER_REF => server_reference.read_value(prop_src)?,
-                        _ => return Err(DecodeError::MalformedPacket("unknown property or reason code")),
-                    }
-                }
-                ensure!(!src.has_remaining(), DecodeError::InvalidLength);
-
-                Self {
-                    reason_code,
-                    session_expiry_interval: session_exp_secs,
-                    server_reference,
-                    reason_string,
-                    user_properties,
-                }
-            } else {
-                Self {
-                    reason_code,
-                    ..Default::default()
-                }
+        // Remaining Length 0 means 0x00 Normal disconnection, 1 a reason without properties.
+        if !src.has_remaining() {
+            return Ok(Self::default());
+        }
+        let mut disconnect = Self::new(lenient_reason_code(src.get_u8())?);
+        if !src.has_remaining() {
+            return Ok(disconnect);
+        }
+        let prop_src = &mut utils::take_properties(src)?;
+        while prop_src.has_remaining() {
+            match prop_src.get_u8() {
+                pt::SESS_EXPIRY_INT => disconnect.session_expiry_interval.read_value(prop_src)?,
+                pt::REASON_STRING => disconnect.reason_string.read_value(prop_src)?,
+                pt::USER => disconnect.user_properties.push(UserProperty::decode(prop_src)?),
+                pt::SERVER_REF => disconnect.server_reference.read_value(prop_src)?,
+                _ => return Err(DecodeError::MalformedPacket("unknown property or reason code")),
             }
-        } else {
-            Self::default()
-        };
+        }
+        ensure!(!src.has_remaining(), DecodeError::InvalidLength);
         Ok(disconnect)
     }
 }
 
 impl Default for Disconnect {
     fn default() -> Self {
-        Self {
-            reason_code: DisconnectReason::NormalDisconnection,
-            session_expiry_interval: None,
-            server_reference: None,
-            reason_string: None,
-            user_properties: Vec::new(),
-        }
+        Self::new(DisconnectReason::NormalDisconnection)
     }
 }
 

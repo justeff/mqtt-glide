@@ -48,7 +48,7 @@ impl PublishPacket {
             reject_qos0_packet_identifier(&src)?;
             None
         } else {
-            Some(NonZeroU16::decode(&mut src)?) // packet id = 0 encountered
+            Some(NonZeroU16::decode(&mut src)?)
         };
 
         let properties = parse_publish_properties(&mut src)?;
@@ -94,7 +94,7 @@ impl PublishPacket {
 
 /// [MQTT-2.2.1-2] QoS 0 PUBLISH must not include a Packet Identifier before Property Length.
 fn reject_qos0_packet_identifier(src: &Bytes) -> Result<(), DecodeError> {
-    // Lean / common case: empty remainder or Property Length = 0.
+    // Common case: no properties (Property Length 0).
     if src.is_empty() || src[0] == 0 || properties_fit(src) {
         return Ok(());
     }
@@ -184,9 +184,8 @@ mod tests {
     use crate::codec::v5::{DisconnectReason, ToReasonCode};
     use bytes::{BufMut, BytesMut};
 
-    use crate::codec::publish::{PublishDelivery, PublishMessage, PublishProperties};
+    use crate::codec::publish::{PublishMessage, PublishProperties};
     use crate::codec::utils::Encode;
-    use crate::codec::v5::encode::encode_publish;
 
     const QOS0_FLAGS: u8 = 0;
     const QOS0_DUP_FLAGS: u8 = 0b1000;
@@ -382,36 +381,6 @@ mod tests {
 
         let result = PublishPacket::decode(body.freeze(), QOS0_FLAGS);
         assert!(matches!(result, Err(DecodeError::MalformedPacket(_))));
-    }
-
-    #[test]
-    fn publish_encode_topic_name_is_first_variable_header_field() {
-        // [MQTT-3.3.2-1] Topic Name length + bytes precede Packet Identifier and Property Length.
-        let message = PublishMessage {
-            topic: ByteString::from_static("ab"),
-            payload: Bytes::from_static(b"x"),
-            properties: Default::default(),
-        };
-        let delivery = PublishDelivery {
-            dup: false,
-            retain: false,
-            qos: QoS::AtLeastOnce,
-            packet_id: Some(NonZeroU16::new(9).unwrap()),
-        };
-        let mut buf = BytesMut::new();
-        encode_publish(&message, delivery, 1024, &mut buf).unwrap();
-        // Skip fixed header (type + remaining length)
-        let body_start = buf.iter().position(|&b| b == b'a').expect("topic bytes");
-        assert_eq!(
-            &buf[body_start - 2..body_start + 2],
-            &[0x00, 0x02, b'a', b'b'],
-            "Topic Name UTF-8 length + bytes must be the first variable-header fields"
-        );
-        assert_eq!(
-            &buf[body_start + 2..body_start + 4],
-            &[0x00, 0x09],
-            "Packet Identifier follows Topic Name for QoS > 0"
-        );
     }
 
     #[test]

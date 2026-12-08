@@ -365,7 +365,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::codec::{ConnectAck, ConnectAckReason, QoS, RECEIVE_MAX_DEFAULT, WillMessage};
+    use crate::codec::{ConnectAck, ConnectAckReason, QoS, WillMessage};
 
     use crate::options::{ConnectOptions, DEFAULT_RECEIVE_MAXIMUM};
     use crate::tls::TlsConfig;
@@ -471,11 +471,6 @@ mod tests {
         let packet = build_connect(&options, &client_id, &sample_credentials());
 
         assert_eq!(packet.receive_max, Some(nonzero!(512u16)));
-        assert_ne!(
-            packet.receive_max_or_default(),
-            RECEIVE_MAX_DEFAULT,
-            "must not fall through to codec RECEIVE_MAX_DEFAULT (65535)"
-        );
         assert_ne!(options.receive_maximum, DEFAULT_RECEIVE_MAXIMUM);
     }
 

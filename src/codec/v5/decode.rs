@@ -5,97 +5,40 @@ use super::{UserProperty, packet::*};
 use crate::codec::error::DecodeError;
 use crate::codec::publish::PublishPacket;
 use crate::codec::types::packet_type;
-use crate::codec::utils::{Decode, ensure_empty_body, ensure_exact_fixed_header};
+use crate::codec::utils::{Decode, ensure_empty_body};
 
-/// Dispatches MQTT v5 packet decoding based on the first byte's packet type
+/// Dispatches MQTT v5 packet decoding on the first byte: packet type and its fixed flags
+/// ([MQTT-2.1.3-1], [MQTT-3.6.1-1], [MQTT-3.8.1-1], [MQTT-3.10.1-1], [MQTT-3.14.1-1],
+/// [MQTT-3.15.1-1]); PUBLISH carries its flags in the low nibble.
 pub(super) fn decode_packet(mut src: Bytes, first_byte: u8) -> Result<DecodedFrame, DecodeError> {
-    match first_byte >> 4 {
-        0x1 => {
-            ensure_exact_fixed_header(first_byte, packet_type::CONNECT)?; // [MQTT-2.1.3-1]
-            Ok(DecodedFrame::Control(Packet::Connect(Box::new(Connect::decode(
-                &mut src,
-            )?))))
+    let packet = match first_byte {
+        packet_type::PUBLISH_START..=packet_type::PUBLISH_END => {
+            return Ok(DecodedFrame::Publish(PublishPacket::decode(src, first_byte & 0x0F)?));
         }
-        0x2 => {
-            ensure_exact_fixed_header(first_byte, packet_type::CONNACK)?; // [MQTT-2.1.3-1]
-            Ok(DecodedFrame::Control(Packet::ConnectAck(Box::new(ConnectAck::decode(
-                &mut src,
-            )?))))
-        }
-        0x3 => {
-            ensure!(
-                (packet_type::PUBLISH_START..=packet_type::PUBLISH_END).contains(&first_byte),
-                DecodeError::MalformedPacket("invalid encoding")
-            );
-            Ok(DecodedFrame::Publish(PublishPacket::decode(
-                src,
-                first_byte & 0b0000_1111,
-            )?))
-        }
-        0x4 => {
-            ensure_exact_fixed_header(first_byte, packet_type::PUBACK)?; // [MQTT-2.1.3-1]
-            Ok(DecodedFrame::Control(Packet::PublishAck(PublishAck::decode(&mut src)?)))
-        }
-        0x5 => {
-            ensure_exact_fixed_header(first_byte, packet_type::PUBREC)?; // [MQTT-2.1.3-1]
-            Ok(DecodedFrame::Control(Packet::PublishReceived(PublishAck::decode(
-                &mut src,
-            )?)))
-        }
-        0x6 => {
-            ensure_exact_fixed_header(first_byte, packet_type::PUBREL)?; // [MQTT-3.6.1-1]
-            Ok(DecodedFrame::Control(Packet::PublishRelease(PubRelComp::decode(
-                &mut src,
-            )?)))
-        }
-        0x7 => {
-            ensure_exact_fixed_header(first_byte, packet_type::PUBCOMP)?; // [MQTT-2.1.3-1]
-            Ok(DecodedFrame::Control(Packet::PublishComplete(PubRelComp::decode(
-                &mut src,
-            )?)))
-        }
-        0x8 => {
-            ensure_exact_fixed_header(first_byte, packet_type::SUBSCRIBE)?; // [MQTT-3.8.1-1]
-            Ok(DecodedFrame::Control(Packet::Subscribe(Subscribe::decode(&mut src)?)))
-        }
-        0x9 => {
-            ensure_exact_fixed_header(first_byte, packet_type::SUBACK)?; // [MQTT-2.1.3-1]
-            Ok(DecodedFrame::Control(Packet::SubscribeAck(SubscribeAck::decode(
-                &mut src,
-            )?)))
-        }
-        0xA => {
-            ensure_exact_fixed_header(first_byte, packet_type::UNSUBSCRIBE)?; // [MQTT-3.10.1-1]
-            Ok(DecodedFrame::Control(Packet::Unsubscribe(Unsubscribe::decode(
-                &mut src,
-            )?)))
-        }
-        0xB => {
-            ensure_exact_fixed_header(first_byte, packet_type::UNSUBACK)?; // [MQTT-2.1.3-1]
-            Ok(DecodedFrame::Control(Packet::UnsubscribeAck(UnsubscribeAck::decode(
-                &mut src,
-            )?)))
-        }
-        0xC => {
-            ensure_exact_fixed_header(first_byte, packet_type::PINGREQ)?;
+        packet_type::CONNECT => Packet::Connect(Box::new(Connect::decode(&mut src)?)),
+        packet_type::CONNACK => Packet::ConnectAck(Box::new(ConnectAck::decode(&mut src)?)),
+        packet_type::PUBACK => Packet::PublishAck(PublishAck::decode(&mut src)?),
+        packet_type::PUBREC => Packet::PublishReceived(PublishAck::decode(&mut src)?),
+        packet_type::PUBREL => Packet::PublishRelease(PubRelComp::decode(&mut src)?),
+        packet_type::PUBCOMP => Packet::PublishComplete(PubRelComp::decode(&mut src)?),
+        packet_type::SUBSCRIBE => Packet::Subscribe(Subscribe::decode(&mut src)?),
+        packet_type::SUBACK => Packet::SubscribeAck(SubscribeAck::decode(&mut src)?),
+        packet_type::UNSUBSCRIBE => Packet::Unsubscribe(Unsubscribe::decode(&mut src)?),
+        packet_type::UNSUBACK => Packet::UnsubscribeAck(UnsubscribeAck::decode(&mut src)?),
+        packet_type::PINGREQ => {
             ensure_empty_body(&mut src)?;
-            Ok(DecodedFrame::Control(Packet::PingRequest))
+            Packet::PingRequest
         }
-        0xD => {
-            ensure_exact_fixed_header(first_byte, packet_type::PINGRESP)?;
+        packet_type::PINGRESP => {
             ensure_empty_body(&mut src)?;
-            Ok(DecodedFrame::Control(Packet::PingResponse))
+            Packet::PingResponse
         }
-        0xE => {
-            ensure_exact_fixed_header(first_byte, packet_type::DISCONNECT)?; // [MQTT-3.14.1-1]
-            Ok(DecodedFrame::Control(Packet::Disconnect(Disconnect::decode(&mut src)?)))
-        }
-        0xF => {
-            ensure_exact_fixed_header(first_byte, packet_type::AUTH)?; // [MQTT-3.15.1-1]
-            Ok(DecodedFrame::Control(Packet::Auth(Auth::decode(&mut src)?)))
-        }
-        _ => Err(DecodeError::UnsupportedPacketType),
-    }
+        packet_type::DISCONNECT => Packet::Disconnect(Disconnect::decode(&mut src)?),
+        packet_type::AUTH => Packet::Auth(Auth::decode(&mut src)?),
+        _ if first_byte >> 4 == 0 => return Err(DecodeError::UnsupportedPacketType),
+        _ => return Err(DecodeError::MalformedPacket("invalid fixed header flags")),
+    };
+    Ok(DecodedFrame::Control(packet))
 }
 
 impl Decode for UserProperty {
@@ -466,6 +409,12 @@ mod tests {
     #[case::suback_reserved_flag_set(&[0x91, 0x02, 0x12, 0x34, 0x00])]
     #[case::unsuback_reserved_flag_set(&[0xB1, 0x02, 0x12, 0x34])]
     #[case::auth_reserved_flag_set(&[0xF1, 0x00])]
+    #[case::pubrec_reserved_flag_set(&[0x51, 0x02, 0x43, 0x21])]
+    // [MQTT-3.6.1-1] PUBREL reserved flags must be 0,0,1,0 (0x62).
+    #[case::pubrel_flags_all_clear(&[0x60, 0x02, 0x43, 0x21])]
+    #[case::pubcomp_reserved_flag_set(&[0x71, 0x02, 0x43, 0x21])]
+    #[case::pingreq_reserved_flag_set(&[0xC1, 0x00])]
+    #[case::pingresp_reserved_flag_set(&[0xD1, 0x00])]
     // [MQTT-3.10.1-1] UNSUBSCRIBE reserved flags must be 0,0,1,0 (0xA2).
     #[case::unsubscribe_flags_all_clear(&[0xA0, 0x06, 0x12, 0x34, 0x00, 0x00, 0x01, b't'])]
     #[case::unsubscribe_flags_extra_bit(&[0xA3, 0x06, 0x12, 0x34, 0x00, 0x00, 0x01, b't'])]
