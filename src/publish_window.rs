@@ -55,7 +55,9 @@ impl<'a> PublishWindow<'a> {
         let capacity = capacity.get();
         Self {
             client,
-            in_flight: VecDeque::with_capacity(capacity),
+            // Grows as completions open: a limit far above what is ever in flight (no more
+            // than 65,535 QoS 1 publishes can be) must not allocate up front.
+            in_flight: VecDeque::with_capacity(capacity.min(1024)),
             capacity,
         }
     }

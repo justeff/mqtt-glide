@@ -88,6 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A wait on a full inbound handoff that ended just before a keep-alive tick no longer ends the connection as a missing PINGRESP; a busy read task now also gives the broker another interval, as it already did for acknowledgements
 - The first PINGREQ of a connection is due one Keep Alive after the CONNECT (or the last AUTH answer), not after the CONNACK, so a slow CONNACK no longer stretches the first interval past what the broker allows
 - A `LifecycleHook` that panics no longer aborts the process: the hook is not called a second time while the driver unwinds
+- A `command_channel_capacity` larger than Tokio's channel can hold fails `connect` with `ConnectError::InvalidOptions` instead of panicking, and `publish_window` with a huge limit no longer tries to allocate it up front
 
 ## [0.5.3] - 2026-11-30
 

@@ -1336,6 +1336,13 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
         authenticator.validate().map_err(ConnectError::InvalidOptions)?;
     }
     // Every attempt would fail the socket setup or the name lookup.
+    // Tokio's channel holds at most this many; it panics above.
+    if options.command_channel_capacity.get() > tokio::sync::Semaphore::MAX_PERMITS {
+        return Err(ConnectError::InvalidOptions(detail!(
+            "command_channel_capacity must be at most {}",
+            tokio::sync::Semaphore::MAX_PERMITS
+        )));
+    }
     if let Some(reason) = options
         .tcp_keepalive
         .as_ref()
@@ -1551,6 +1558,30 @@ mod tests {
         let err = connect(options, AnonymousCredentials, NoReconnect, tx, NoopLifecycle)
             .expect_err("wildcard will topic must fail before dial");
         assert!(matches!(err, ConnectError::InvalidOptions(_)));
+    }
+
+    /// Limits far beyond what can ever be used fail or are taken as they are, never a panic:
+    /// a command channel larger than Tokio's channel can hold, a publish window of any size.
+    #[tokio::test]
+    async fn absurd_limits_do_not_panic() {
+        let url = BrokerUrl::parse("mqtt://127.0.0.1:9").expect("url");
+        let options = ConnectOptions::new(url.clone()).command_channel_capacity(NonZeroUsize::MAX);
+        let (tx, _rx) = flume::bounded(1);
+        let err = connect(options, AnonymousCredentials, NoReconnect, tx, NoopLifecycle)
+            .expect_err("a channel Tokio cannot make");
+        assert!(matches!(err, ConnectError::InvalidOptions(_)), "{err:?}");
+
+        let (tx, _rx) = flume::bounded(1);
+        let (client, _connection, _phase) = connect(
+            ConnectOptions::new(url),
+            AnonymousCredentials,
+            NoReconnect,
+            tx,
+            NoopLifecycle,
+        )
+        .expect("connect");
+        let window = client.publish_window(NonZeroUsize::MAX);
+        assert_eq!(window.capacity(), usize::MAX);
     }
 
     /// TCP keepalive timing the operating system refuses fails at `connect`, not on every
