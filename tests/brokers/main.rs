@@ -227,10 +227,14 @@ async fn mosquitto_publish_properties_roundtrip() {
     let enqueued = next(&mut c.inbound, "the echo").await;
     assert_eq!(&*enqueued.topic, topic);
     assert_eq!(&*enqueued.payload, b"props-body");
-    assert_eq!(
-        enqueued.properties.message_expiry_interval,
-        Some(expiry),
-        "Message Expiry Interval must round-trip through the broker"
+    // The broker sends what is left of it: a second may have passed ([MQTT-3.3.2-6]).
+    assert!(
+        enqueued
+            .properties
+            .message_expiry_interval
+            .is_some_and(|left| (expiry - 2..=expiry).contains(&left)),
+        "Message Expiry Interval must round-trip through the broker: {:?}",
+        enqueued.properties.message_expiry_interval
     );
     assert_eq!(
         enqueued.properties.user_properties.len(),

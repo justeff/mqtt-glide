@@ -791,7 +791,7 @@ async fn slow_but_progressing_inbound_publish_keeps_the_connection() {
 
 /// A broker DISCONNECT while the client restores its subscriptions ends the connection as it
 /// would a running session: its reason reaches the reconnect policy (a session taken over is
-/// no client protocol error) and the client sends no DISCONNECT back ([MQTT-3.14.4-1]).
+/// no client protocol error) and the client closes without sending anything back.
 #[tokio::test]
 async fn broker_disconnect_during_resubscribe_keeps_its_reason() {
     let (sent_back_tx, sent_back_rx) = tokio::sync::oneshot::channel();
@@ -804,7 +804,10 @@ async fn broker_disconnect_during_resubscribe_keeps_its_reason() {
         let _subscribe = session.read.next().await;
         session.send_disconnect(DisconnectReason::SessionTakenOver).await;
         let next = timeout(Duration::from_secs(2), session.read.next()).await;
-        let _ = sent_back_tx.send(format!("{next:?}"));
+        let _ = sent_back_tx.send(match next {
+            Ok(None | Some(Err(_))) => None,
+            other => Some(format!("{other:?}")),
+        });
         broker.accept_session().await.hold().await;
     })
     .await;
@@ -846,10 +849,7 @@ async fn broker_disconnect_during_resubscribe_keeps_its_reason() {
         .await
         .expect("in time")
         .expect("peer alive");
-    assert!(
-        sent_back.contains("None"),
-        "the client answered the DISCONNECT: {sent_back}"
-    );
+    assert_eq!(sent_back, None, "the client closed without an answer");
 
     started.shutdown().await;
     peer.abort();

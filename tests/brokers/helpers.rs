@@ -368,24 +368,32 @@ pub async fn start_emqx_scram(user: &str, password: &str) -> Option<(ContainerAs
     let port = container.get_host_port_ipv4(1883).await.expect("mapped emqx port");
     let api_port = container.get_host_port_ipv4(18083).await.expect("mapped emqx api port");
     let body = format!(r#"{{"user_id":"{user}","password":"{password}"}}"#);
-    // The dashboard listener may still reset connections right after the broker reports it runs.
+    // Right after the broker reports it runs, the dashboard listener may still reset
+    // connections, hang, or answer 503.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let status = emqx_post(
-            api_port,
-            "/api/v5/authentication/scram%3Abuilt_in_database/users",
-            &body,
+        let status = timeout(
+            Duration::from_secs(5),
+            emqx_post(
+                api_port,
+                "/api/v5/authentication/scram%3Abuilt_in_database/users",
+                &body,
+            ),
         )
-        .await;
-        match status {
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("no answer within 5 s")));
+        let retry = match status {
             Ok(201) => break,
+            Ok(503) => "HTTP 503".to_owned(),
             Ok(status) => panic!("adding the EMQX SCRAM user answered HTTP {status}"),
-            Err(error) if tokio::time::Instant::now() < deadline => {
-                eprintln!("EMQX API not ready yet: {error}");
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            Err(error) => panic!("EMQX API unreachable: {error}"),
-        }
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "EMQX API not ready within 30 s: {retry}"
+        );
+        eprintln!("EMQX API not ready yet: {retry}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
     Some((container, port))
 }

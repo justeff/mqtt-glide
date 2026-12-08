@@ -125,12 +125,20 @@ async fn injects_messages_and_balances_shared_subscriptions() {
         broker.publish(Publish::new("jobs", format!("job-{job}")).qos(QoS::AtLeastOnce));
     }
     let mut got = [0, 0];
+    let mut jobs = Vec::new();
     for _ in 0..4 {
-        tokio::select! {
-            Some(_) = a_rx.recv() => got[0] += 1,
-            Some(_) = b_rx.recv() => got[1] += 1,
-        }
+        let job = tokio::time::timeout(WAIT, async {
+            tokio::select! {
+                Some(job) = a_rx.recv() => { got[0] += 1; job }
+                Some(job) = b_rx.recv() => { got[1] += 1; job }
+            }
+        })
+        .await
+        .expect("job in time");
+        jobs.push(String::from_utf8_lossy(&job.payload).into_owned());
     }
+    jobs.sort();
+    assert_eq!(jobs, ["job-0", "job-1", "job-2", "job-3"], "every job once");
     assert_eq!(got, [2, 2], "each job goes to exactly one worker, in turn");
 }
 
@@ -1809,6 +1817,31 @@ async fn subscription_identifiers_are_not_offered() {
         .await
         .expect_err("not offered");
     assert!(matches!(refused, ClientError::Invalid(_)), "{refused:?}");
+}
+
+/// `disconnect_all` ends every connection with a broker DISCONNECT: its reason reaches the
+/// client, which reconnects.
+#[tokio::test]
+async fn disconnect_all_reaches_the_clients_with_its_reason() {
+    let broker = TestBroker::start().await.expect("broker");
+    let (app, _rx) = client(&broker.url(), "app").await;
+    let mut phase = app.session_phase();
+    broker.disconnect_all(mqtt_glide::DisconnectReason::ServerShuttingDown);
+    let reason = tokio::time::timeout(WAIT, async {
+        loop {
+            phase.changed().await.expect("driver alive");
+            if let mqtt_glide::SessionPhase::Disconnected(mqtt_glide::ConnectionOutcome::Transport(
+                TransportError::BrokerDisconnect { reason, .. },
+            )) = &*phase.borrow_and_update()
+            {
+                return *reason;
+            }
+        }
+    })
+    .await
+    .expect("disconnected in time");
+    assert_eq!(reason, mqtt_glide::DisconnectReason::ServerShuttingDown);
+    assert!(broker.wait_for_connects(2, WAIT).await, "the client reconnected");
 }
 
 /// Only DISCONNECT 0x00 discards the Will ([MQTT-3.14.4-3]): a client that leaves with an

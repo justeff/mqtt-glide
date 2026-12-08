@@ -2618,6 +2618,39 @@ async fn a_puback_queued_by_the_exited_read_task_completes_its_publish() {
     assert_eq!(reason, DisconnectReason::NormalDisconnection);
 }
 
+/// A SUBACK with the wrong number of reason codes ends the session, but the PUBACKs queued
+/// behind it still complete their publishes: the broker took those messages.
+#[tokio::test(start_paused = true)]
+async fn a_bad_suback_does_not_hold_back_the_pubacks_behind_it() {
+    let (control_tx, control_rx) = mpsc::channel(8);
+    let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
+    let (subscribe_id, _) = parts.subscribe(false);
+    let publish_id = parts.inflight.alloc_publish().expect("alloc publish");
+    let (reply, ticket) = publish_reply(true);
+    parts.publish_waiters.insert(publish_id, reply);
+    let ControlMessage::SubscribeAck { mut ack, generation } = subscribe_ack(subscribe_id) else {
+        unreachable!()
+    };
+    ack.status.push(crate::codec::SubscribeAckReason::GrantedQos1);
+    control_tx
+        .try_send(ControlMessage::SubscribeAck { ack, generation })
+        .expect("suback");
+    control_tx.try_send(publish_ack(publish_id)).expect("puback");
+
+    let queued = apply_queued_acks(
+        &mut parts.control_rx,
+        &mut parts.waiters,
+        &mut parts.publish_waiters,
+        &mut parts.inflight,
+        &parts.registry,
+        Generation(1),
+    );
+    assert!(queued.is_err(), "{queued:?}");
+    let mut reply = ticket.rx;
+    assert!(matches!(reply.try_recv(), Ok(Ok(_))), "the PUBACK was dropped");
+    assert!(!parts.inflight.publish_contains(publish_id));
+}
+
 /// PUBACKs the read task handed over together each complete their publish.
 #[tokio::test(start_paused = true)]
 async fn pubacks_handed_over_together_complete_each_publish() {

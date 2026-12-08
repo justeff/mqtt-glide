@@ -1129,14 +1129,14 @@ async fn fragmented_packets_are_decoded(#[case] cut: Cut) {
             &payload,
         );
         p.send_cut(&message, cut).await;
+        // Counted until the client closes: a duplicate PUBACK would come after the first.
         let mut pubacks = 0;
         while let Some(r) = p.next_skip_ping().await {
             if r.kind() == 4 && r.body.starts_with(&PID.to_be_bytes()) {
                 pubacks += 1;
-                break;
             }
         }
-        (pubacks, p)
+        pubacks
     })
     .await;
     let mut h = Harness::plain(port);
@@ -1150,10 +1150,10 @@ async fn fragmented_packets_are_decoded(#[case] cut: Cut) {
     assert_eq!(message.qos, QoS::AtLeastOnce);
     assert_eq!(message.properties.content_type.as_deref(), Some("text/plain"));
     assert_eq!(message.properties.user_properties.len(), 1);
-    let (pubacks, _peer) = within(15, broker).await.expect("broker task");
-    assert_eq!(pubacks, 1);
     assert!(h.client.is_connected(), "the session was ended by fragmented input");
     h.close().await;
+    let pubacks = within(15, broker).await.expect("broker task");
+    assert_eq!(pubacks, 1);
 }
 
 /// Topic Alias bindings belong to one Network Connection ([MQTT-3.3.2-7]). The broker binds an
@@ -1423,14 +1423,23 @@ fn soak_secs() -> u64 {
         .unwrap_or(300)
 }
 
-/// VmRSS of this process in kB.
+/// Resident set size of this process in kB: `/proc` on Linux, `ps` elsewhere (macOS). Panics
+/// when neither answers, so a soak run cannot pass without measuring.
 fn rss_kb() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))
-        .and_then(|v| v.split_whitespace().next()?.parse().ok())
-        .unwrap_or(0)
+    let proc = std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.split_whitespace().next()?.parse().ok())
+    });
+    proc.or_else(|| {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()?;
+        String::from_utf8(out.stdout).ok()?.trim().parse().ok()
+    })
+    .expect("resident set size from /proc or ps")
 }
 
 /// Random resets, refused connects, byte slicing and stalls on `proxy` until `stop` is set

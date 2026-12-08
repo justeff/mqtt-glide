@@ -58,6 +58,16 @@ struct TlsProxy {
 impl TlsProxy {
     /// `require_client_cert`: only clients with a certificate from `ca.pem` get through.
     async fn start(broker: &TestBroker, require_client_cert: bool, alpn: &[&str]) -> Self {
+        Self::start_with(broker, require_client_cert, alpn, false).await
+    }
+
+    /// Serves MQTT over WebSocket inside the TLS (`wss://`).
+    #[cfg(feature = "websocket")]
+    async fn start_websocket(broker: &TestBroker) -> Self {
+        Self::start_with(broker, false, &[], true).await
+    }
+
+    async fn start_with(broker: &TestBroker, require_client_cert: bool, alpn: &[&str], websocket: bool) -> Self {
         let chain = vec![certificate("server.pem")];
         let key = PrivateKeyDer::from_pem_file(cert_path("server.key")).expect("server key");
         let builder = rustls::ServerConfig::builder_with_provider(provider())
@@ -103,6 +113,11 @@ impl TlsProxy {
                     let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", broker_port)).await else {
                         return;
                     };
+                    if websocket {
+                        #[cfg(feature = "websocket")]
+                        websocket_to_tcp(tls, upstream).await;
+                        return;
+                    }
                     let _ = tokio::io::copy_bidirectional(&mut tls, &mut upstream).await;
                 });
             }
@@ -120,6 +135,48 @@ impl TlsProxy {
             .expect("lock")
             .clone()
             .expect("a completed TLS handshake")
+    }
+}
+
+/// Unwraps the binary WebSocket frames from `tls` to `upstream` and wraps its bytes back.
+#[cfg(feature = "websocket")]
+async fn websocket_to_tcp(tls: tokio_rustls::server::TlsStream<TcpStream>, mut upstream: TcpStream) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+    let select_mqtt = |_: &Request, mut response: Response| {
+        response
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("mqtt"));
+        Ok(response)
+    };
+    let Ok(ws) = tokio_tungstenite::accept_hdr_async(tls, select_mqtt).await else {
+        return;
+    };
+    let (mut to_client, mut from_client) = ws.split();
+    let (mut from_broker, mut to_broker) = upstream.split();
+    let up = async {
+        while let Some(Ok(Message::Binary(bytes))) = from_client.next().await {
+            if to_broker.write_all(&bytes).await.is_err() {
+                return;
+            }
+        }
+    };
+    let down = async {
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(n @ 1..) = from_broker.read(&mut buf).await {
+            let frame = Message::Binary(bytes::Bytes::copy_from_slice(&buf[..n]));
+            if to_client.send(frame).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = up => {}
+        () = down => {}
     }
 }
 
@@ -515,4 +572,69 @@ async fn slow_but_progressing_publish_over_tls_keeps_the_connection() {
     client.shutdown().await;
     let _ = tokio::time::timeout(TIMEOUT, run).await;
     broker.abort();
+}
+
+/// `wss://`: the WebSocket handshake and frames run inside the TLS session.
+#[cfg(feature = "websocket")]
+#[tokio::test]
+async fn websocket_over_tls_carries_the_session() {
+    let broker = TestBroker::start().await.expect("broker");
+    let proxy = TlsProxy::start_websocket(&broker).await;
+    let url = format!("wss://localhost:{}/mqtt", proxy.port);
+    let client = connect(&url, TlsConfig::ca_pem(read("ca.pem")).expect("ca"))
+        .await
+        .expect("connect");
+    assert_publishes(&client, &broker).await;
+    assert_eq!(proxy.last().sni.as_deref(), Some("localhost"));
+    client.shutdown().await;
+}
+
+/// `mqtts://` through an HTTP proxy: the TLS session runs end to end inside the CONNECT tunnel,
+/// verified against the broker's host name, not the proxy's.
+#[tokio::test]
+async fn tls_runs_inside_an_http_proxy_tunnel() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let broker = TestBroker::start().await.expect("broker");
+    let tls = TlsProxy::start(&broker, false, &[]).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let http_proxy = mqtt_glide::HttpProxy::new("127.0.0.1", listener.local_addr().expect("addr").port());
+    let tls_port = tls.port;
+    let tunnel = tokio::spawn(async move {
+        let (client, _) = listener.accept().await.expect("accept");
+        let mut client = BufReader::new(client);
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            client.read_until(b'\n', &mut head).await.expect("request");
+        }
+        let request = String::from_utf8(head).expect("utf8");
+        let mut upstream = TcpStream::connect(("127.0.0.1", tls_port)).await.expect("upstream");
+        let mut client = client.into_inner();
+        client
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await
+            .expect("respond");
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        request
+    });
+    let client = ClientBuilder::new(tls.url("localhost"))
+        .expect("url")
+        .options(|o| {
+            o.tls(TlsConfig::ca_pem(read("ca.pem")).expect("ca"))
+                .http_proxy(http_proxy)
+                .connect_timeout(TIMEOUT)
+        })
+        .reconnect(NoReconnect)
+        .discard_inbound()
+        .connect()
+        .await
+        .expect("connect");
+    assert_publishes(&client, &broker).await;
+    assert_eq!(tls.last().sni.as_deref(), Some("localhost"));
+    client.shutdown().await;
+    let request = tunnel.await.expect("tunnel");
+    assert!(
+        request.starts_with(&format!("CONNECT localhost:{tls_port} ")),
+        "{request}"
+    );
 }

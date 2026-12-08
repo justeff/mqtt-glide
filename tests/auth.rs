@@ -24,10 +24,13 @@ struct NonceToken {
     invalidations: AtomicUsize,
     fail_start: AtomicBool,
     finished_with: Arc<Mutex<Vec<Option<Bytes>>>>,
+    /// Given to the next exchange: it answers the challenge only once this is notified.
+    hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 struct NonceExchange {
     finished_with: Arc<Mutex<Vec<Option<Bytes>>>>,
+    hold: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Authenticator for NonceToken {
@@ -44,6 +47,7 @@ impl Authenticator for NonceToken {
         }
         let exchange = NonceExchange {
             finished_with: Arc::clone(&self.finished_with),
+            hold: self.hold.lock().expect("lock").take(),
         };
         Ok((exchange, Some(Bytes::from_static(b"hello"))))
     }
@@ -56,6 +60,9 @@ impl Authenticator for NonceToken {
 impl AuthExchange for NonceExchange {
     async fn respond(&mut self, challenge: Option<Bytes>) -> Result<Option<Bytes>, AuthError> {
         let challenge = challenge.ok_or_else(|| AuthError::Provider("challenge without nonce".into()))?;
+        if let Some(hold) = &self.hold {
+            hold.notified().await;
+        }
         Ok(Some([&b"signed:"[..], &challenge].concat().into()))
     }
 
@@ -232,8 +239,24 @@ async fn reauthentication_keeps_the_connection() {
         .await
         .expect("subscribe");
 
-    let (reauthenticated, ()) = tokio::join!(client.reauthenticate(), round_trip(&client, &mut rx, "during"));
-    reauthenticated.expect("re-authenticated");
+    // The client holds its answer to the broker's challenge until a message went both ways.
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *authenticator.hold.lock().expect("lock") = Some(Arc::clone(&hold));
+    let reauthentication = tokio::spawn({
+        let client = client.clone();
+        async move { client.reauthenticate().await }
+    });
+    tokio::time::timeout(WAIT, async {
+        while !requests(&log).iter().any(|(_, reauth)| *reauth) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("re-authentication started");
+    round_trip(&client, &mut rx, "during").await;
+    assert!(!reauthentication.is_finished(), "still waiting for its answer");
+    hold.notify_one();
+    reauthentication.await.expect("task").expect("re-authenticated");
     client.reauthenticate().await.expect("again");
     round_trip(&client, &mut rx, "after").await;
 
