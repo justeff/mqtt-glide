@@ -46,16 +46,12 @@ pub const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default [`ConnectOptions::ack_stall_timeout`].
 pub const DEFAULT_ACK_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Default budget for TCP dial + optional TLS + CONNACK ([`ConnectOptions::connect_timeout`]).
-///
-/// Default **5 s**. One shared deadline; stage-specific timeout errors still
-/// surface (TCP / TLS / CONNACK).
+/// Default budget for TCP dial + optional TLS + CONNACK ([`ConnectOptions::connect_timeout`]):
+/// one shared deadline; a timeout names the stage (TCP / TLS / CONNACK).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Default budget for PUBACK + DISCONNECT flush during graceful shutdown.
-///
-/// Default **2 s**. Applied as the write-task read-join + flush budget via
-/// [`ConnectOptions::graceful_disconnect_timeout`].
+/// Default [`ConnectOptions::graceful_disconnect_timeout`]: the budget of the
+/// [`crate::MqttClient::shutdown`] drain.
 pub const DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// TCP keepalive probe timing for [`ConnectOptions::tcp_keepalive`].
@@ -167,15 +163,7 @@ pub struct ConnectOptions {
     pub(crate) keep_alive: u16,
     /// Client **Receive Maximum** (inbound QoS-1 pipelining window).
     pub(crate) receive_maximum: NonZeroU16,
-    /// MQTT v5 **Clean Start** flag.
-    ///
-    /// `false` asks the broker to resume a stored session. Within the process, unacknowledged
-    /// QoS 1 publishes are then resent with DUP after a reconnect ([MQTT-4.4.0-1]; in memory,
-    /// not across restarts), and subscriptions are re-issued whenever the broker answers
-    /// `session_present = false`. Resume also needs a non-zero [`Self::session_expiry`] —
-    /// with the default 0 the broker ends the session on disconnect.
-    /// Cross-process resume requires a stable [`ClientId`] (via [`ClientId::try_new`]).
-    /// [`ClientId::from_prefix`] always mints a fresh UUID.
+    /// Clean Start; see [`Self::clean_start`](Self::clean_start()).
     pub(crate) clean_start: bool,
     /// **Session Expiry Interval** in seconds; 0: the session ends with the connection.
     pub(crate) session_expiry: u32,
@@ -192,18 +180,13 @@ pub struct ConnectOptions {
     pub(crate) tls: Option<TlsConfig>,
     /// Deadline for awaiting PUBACK / SUBACK / UNSUBACK ([`DEFAULT_ACK_TIMEOUT`] when unset).
     pub(crate) ack_timeout: Duration,
-    /// How long the broker may leave the oldest QoS 1 publish in flight, or a SUBSCRIBE or
-    /// UNSUBSCRIBE, unanswered before the client ends the connection and reconnects (at least
-    /// [`Self::ack_timeout`]; `None`: never). See [`Self::ack_stall_timeout`](Self::ack_stall_timeout()).
+    /// See [`Self::ack_stall_timeout`](Self::ack_stall_timeout()); `None`: never.
     pub(crate) ack_stall_timeout: Option<Duration>,
     /// Shared budget for TCP dial + optional TLS + waiting for CONNACK
     /// ([`DEFAULT_CONNECT_TIMEOUT`] when unset). Stage-specific timeout messages still apply.
     pub(crate) connect_timeout: Duration,
-    /// Budget for the [`crate::MqttClient::shutdown`] drain.
-    ///
-    /// Default: [`DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT`] (2 s). Caps sending queued commands,
-    /// waiting for outbound `PUBACK`s while inbound is still delivered, the final inbound
-    /// `PUBACK` flush and `DISCONNECT`, so shutdown cannot hang on a stalled broker or socket.
+    /// Budget for the [`crate::MqttClient::shutdown`] drain; see
+    /// [`Self::graceful_disconnect_timeout`](Self::graceful_disconnect_timeout()).
     pub(crate) graceful_disconnect_timeout: Duration,
     /// Capacity of the application → write-task command channel.
     pub(crate) command_channel_capacity: NonZeroUsize,
@@ -403,7 +386,9 @@ impl ConnectOptions {
     ///
     /// `false` together with a non-zero [`Self::session_expiry`] makes the session outlive the
     /// connection: unacknowledged QoS 1 publishes are resent after a reconnect into it
-    /// ([MQTT-4.4.0-1]). The session lives as long as its [`Self::client_id`]: a set one across
+    /// ([MQTT-4.4.0-1]; held in memory, not across restarts) and subscriptions are re-issued
+    /// when the broker answers `session_present = false`. The session lives as long as its
+    /// [`Self::client_id`]: a set one across
     /// process restarts, one the broker assigned for the life of the driver. Some brokers
     /// (EMQX) refuse a CONNECT with neither (0x85).
     pub fn clean_start(mut self, clean_start: bool) -> Self {
@@ -538,9 +523,7 @@ mod tests {
     use super::*;
     use crate::QoS;
 
-    /// [`ConnectOptions::new`] must apply every documented default, and each named
-    /// constant must match the values asserted below (including the 2 s graceful
-    /// disconnect budget; keep-alive / receive-maximum / timeouts elsewhere).
+    /// [`ConnectOptions::new`] applies every documented default.
     #[test]
     fn connect_options_defaults_match_spec_constants() {
         let url = BrokerUrl::parse("ssl://broker.example").expect("valid url");
@@ -574,8 +557,7 @@ mod tests {
         assert_eq!(options.max_packet_size, DEFAULT_MAX_PACKET_SIZE);
     }
 
-    /// Each setter overrides its own field, and only that one: every value differs from its
-    /// default.
+    /// Each setter overrides its own field: every value differs from its default.
     #[test]
     fn builder_overrides_limits_and_timeouts() {
         let url = BrokerUrl::parse("mqtt://broker.example").expect("valid url");

@@ -144,7 +144,6 @@ mod tests {
             "expected 'demo-' prefix, got: {}",
             a.as_str()
         );
-        assert_eq!(a.as_str().len(), 4 + 1 + 32, "prefix + hyphen + 32 hex chars");
         let suffix = a.as_str().strip_prefix("demo-").expect("prefix already asserted");
         assert!(
             suffix.len() == 32 && suffix.chars().all(|c| c.is_ascii_hexdigit()),

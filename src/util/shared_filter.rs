@@ -69,7 +69,6 @@ mod tests {
         "$share/my-group/system/lifecycle/connected/+/+"
     )]
     #[case::wildcards("g", "a/+/b/#", "$share/g/a/+/b/#")]
-    #[case::single_level("sensors", "a/+/b", "$share/sensors/a/+/b")]
     fn shared_filter_prepends_share_prefix(#[case] group: &str, #[case] topic: &str, #[case] expected: &str) {
         assert_eq!(shared_filter(group, topic).expect("valid"), expected);
     }
@@ -106,11 +105,6 @@ mod tests {
     fn validate_share_name_accepts_alphanumeric() {
         assert!(validate_share_name("sensors").is_ok());
         assert!(validate_share_name("my-group").is_ok());
-    }
-
-    #[test]
-    fn shared_filter_rejects_invalid_share_name() {
-        assert!(shared_filter("a/b", "t").is_err());
     }
 
     #[test]

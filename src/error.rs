@@ -153,8 +153,6 @@ pub enum ProtocolError {
 ///
 /// Each method's `# Errors` section lists the variants it can return. Why a connection ended is
 /// a [`ConnectionOutcome`] instead.
-///
-/// `#[non_exhaustive]`: new failure kinds can be added without a breaking release.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ClientError {
@@ -487,8 +485,10 @@ mod tests {
         }
         let outcome = ConnectionOutcome::Shutdown(ShutdownError::Cancelled);
         assert_eq!(boxed(outcome.clone()).to_string(), outcome.to_string());
-        let error = ConnectError::from(outcome);
-        assert_eq!(error.clone(), error);
+        assert_eq!(
+            ConnectError::from(outcome),
+            ConnectError::from(ConnectionOutcome::Shutdown(ShutdownError::Cancelled))
+        );
     }
 
     #[test]

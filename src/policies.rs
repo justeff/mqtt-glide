@@ -155,7 +155,7 @@ impl ReconnectPolicy for StandardReconnectPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::{AuthError, ProtocolError, ShutdownError};
+    use crate::error::{FatalError, ProtocolError, ShutdownError};
     use rstest::rstest;
 
     const FIRST: Duration = Duration::from_secs(1);
@@ -225,11 +225,11 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_and_app_stop_reconnect() {
+    fn shutdown_and_fatal_errors_stop_reconnect() {
         let ctx = ReconnectContext::new(1, None);
         for outcome in [
             ConnectionOutcome::Shutdown(ShutdownError::Requested),
-            ConnectionOutcome::Fatal(crate::FatalError::InboundSinkClosed),
+            ConnectionOutcome::Fatal(FatalError::InboundSinkClosed),
         ] {
             assert_eq!(policy().delay_after(&outcome, &ctx), None, "{outcome:?}");
         }

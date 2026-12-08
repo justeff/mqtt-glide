@@ -145,10 +145,9 @@ impl BrokerUrl {
     pub(crate) fn redirected(&self, reference: &str) -> Option<Self> {
         let first = reference.split_whitespace().next()?;
         let without_scheme = first.split_once("://").map_or(first, |(_, rest)| rest);
-        let host_port = match without_scheme.find('/') {
-            Some(index) => &without_scheme[..index],
-            None => without_scheme,
-        };
+        let host_port = without_scheme
+            .split_once('/')
+            .map_or(without_scheme, |(host_port, _)| host_port);
         // §4.11 allows an IPv6 address without brackets; it then cannot carry a port.
         let (host, port) = if host_port.parse::<std::net::Ipv6Addr>().is_ok() {
             (host_port.to_owned(), self.port)
