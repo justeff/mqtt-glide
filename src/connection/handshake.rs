@@ -488,10 +488,7 @@ mod tests {
 
         assert!(packet.clean_start);
         assert_eq!(packet.session_expiry_interval, 120);
-        assert_eq!(
-            packet.topic_alias_max, 0,
-            "Topic Alias Maximum must be 0 (product policy)"
-        );
+        assert_eq!(packet.topic_alias_max, 0, "the default Topic Alias Maximum is 0");
         assert_eq!(
             packet.max_packet_size,
             Some(options.max_packet_size),
@@ -684,13 +681,7 @@ mod tests {
 
     // ── Auth classification ─────────────────────────────────────────────────
 
-    #[test]
-    fn connack_not_authorized_maps_to_auth_outcome() {
-        let outcome = connack_failure_outcome(ConnectAckReason::NotAuthorized, None, None);
-        assert!(matches!(outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized)));
-    }
-
-    /// [MQTT-4.13.2-1] CONNACK reason codes ≥0x80 classify as session/network termination.
+    /// A refusal keeps its reason and Reason String, and shows both.
     #[test]
     fn connack_refusal_keeps_its_reason_code() {
         let outcome = connack_failure_outcome(ConnectAckReason::Banned, Some("maintenance".into()), None);

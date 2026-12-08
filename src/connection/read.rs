@@ -55,7 +55,7 @@ pub(crate) struct ReadSession {
     pub handoff_stalled: Arc<HandoffStall>,
     /// Set on any inbound bytes and on every decoded frame (clears the ping watchdog).
     pub inbound_activity: Arc<AtomicBool>,
-    /// Inbound Topic Alias bindings of this connection (continued from the resubscribe wait).
+    /// Inbound Topic Alias bindings of this connection.
     pub topic_aliases: crate::connection::topic_alias::InboundTopicAliases,
     /// Request/response routing (responses bypass the inbound sink).
     pub response_router: Arc<crate::request::ResponseRouter>,
@@ -67,30 +67,6 @@ pub(crate) struct ReadSession {
     pub inbound_publish_ack_counter: Option<Arc<AtomicUsize>>,
     /// The Receive Maximum the client announced in CONNECT.
     pub receive_maximum: NonZeroU16,
-}
-
-/// Drop-guard: signals the write task that the read task has fully exited.
-///
-/// Used so graceful disconnect can drain inbound PUBACKs deterministically after read
-/// cut-off — no idle timer. Fired from [`Drop`] so every exit path is covered.
-#[derive(Debug)]
-pub(crate) struct ReadDoneSignal {
-    tx: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-impl ReadDoneSignal {
-    /// Creates a signal that completes `rx` when this guard is dropped.
-    pub(crate) fn new(tx: tokio::sync::oneshot::Sender<()>) -> Self {
-        Self { tx: Some(tx) }
-    }
-}
-
-impl Drop for ReadDoneSignal {
-    fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(());
-        }
-    }
 }
 
 /// Runs the read task until cancelled, peer close, or signalled to exit.
@@ -105,8 +81,8 @@ impl Drop for ReadDoneSignal {
 /// On graceful shutdown, [`ReadSession::stop`] cuts off further `framed.next()`;
 /// packets not yet accepted into the handoff are discarded and never PUBACKed.
 ///
-/// `read_done` is dropped when this task returns so the write task can finish PUBACK drain
-/// before sending DISCONNECT.
+/// `read_done` is dropped when this task returns (or is dropped), so the write task can
+/// finish its PUBACK drain before sending DISCONNECT.
 #[allow(clippy::too_many_arguments, reason = "the read task's links, passed once at spawn")]
 pub(crate) async fn run<H: InboundSink, R, W>(
     session: ReadSession,
@@ -115,7 +91,7 @@ pub(crate) async fn run<H: InboundSink, R, W>(
     handoff: H,
     control_tx: mpsc::Sender<ControlMessage>,
     writer: SharedWriter<W>,
-    read_done: ReadDoneSignal,
+    read_done: tokio::sync::oneshot::Sender<()>,
 ) -> ReadOutcome
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -601,7 +577,7 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
 /// Result of pushing one publish into the injectable handoff under shutdown cut-off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PublishAccept {
-    /// Message is in the handoff — caller **MUST** still PUBACK for QoS 1 (§7.2 step 3).
+    /// Message is in the handoff: the caller still owes its PUBACK (QoS 1).
     Accepted,
     /// Cut off before accept completed (message never entered the handoff).
     CutOff,
@@ -692,14 +668,9 @@ impl HandoffStall {
 /// also ready in the same poll, we still report [`PublishAccept::Accepted`] so the caller can
 /// enqueue PUBACK. Cut-off still wins while `send` is pending on a full handoff.
 ///
-/// When the handoff is full, marks `handoff_stalled` so the write-task keepalive watchdog
-/// does not treat unread broker replies as a dead peer.
-/// Uses `Ordering::Release` so the write task's `Acquire` load observes the stall promptly
-/// (do not weaken to `Relaxed` — delayed visibility can false-trigger PINGRESP timeout).
-///
-/// After a stalled push finally accepts, sets `inbound_activity` once as catch-up grace:
-/// broker replies may already sit in the TCP/codec buffer while `handoff_stalled` drops —
-/// without grace the next ping tick could spuriously time out before read catches up.
+/// While the handoff is full, `handoff_stalled` is held so the write task's watchdogs do not
+/// blame the broker; after a stalled accept `inbound_activity` is set once, as catch-up grace
+/// for replies still buffered.
 #[allow(clippy::too_many_arguments, reason = "hot path: borrows instead of a context struct")]
 async fn accept_publish_preferring_completed_push<H: InboundSink, W: AsyncWrite + Unpin + Send + 'static>(
     handoff: &H,

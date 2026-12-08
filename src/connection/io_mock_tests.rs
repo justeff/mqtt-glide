@@ -26,7 +26,7 @@ use crate::codec::{
     encode_publish,
 };
 use crate::connection::packet_id::InflightPots;
-use crate::connection::read::{ReadDoneSignal, ReadOutcome, ReadSession};
+use crate::connection::read::{ReadOutcome, ReadSession};
 use crate::connection::subscriptions::SubscriptionRegistry;
 use crate::connection::write::{WriteOutcome, WriteSession};
 use crate::connection::{ClientCommand, ControlMessage, Generation, StopSignal};
@@ -113,7 +113,7 @@ where
         handoff_tx,
         control_tx,
         writer.clone(),
-        ReadDoneSignal::new(read_done_tx),
+        read_done_tx,
     ));
 
     ReadTaskHandle {
@@ -968,7 +968,7 @@ async fn read_task_writes_puback_itself_when_the_writer_is_free() {
         handoff_tx,
         control_tx,
         writer,
-        ReadDoneSignal::new(read_done_tx),
+        read_done_tx,
     ));
 
     broker_writes.write_all(&wire).await.expect("publish");

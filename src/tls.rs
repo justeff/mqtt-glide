@@ -352,7 +352,7 @@ impl fmt::Debug for TlsConfig {
 ///
 /// rustls deprecated ring's provider for lacking post-quantum key exchange; whoever enables
 /// `tls-rustls-ring` chose ring anyway, so the client keeps offering it.
-pub(crate) fn selected_crypto_provider() -> rustls::crypto::CryptoProvider {
+fn selected_crypto_provider() -> rustls::crypto::CryptoProvider {
     #[cfg(feature = "tls-rustls-ring")]
     #[allow(deprecated, reason = "ring lacks post-quantum key exchange; chosen on purpose")]
     {

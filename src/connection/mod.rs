@@ -444,9 +444,6 @@ impl<H: InboundSink> Connection<H> {
                 return Ok(());
             }
 
-            // First session uses channels from `connect()`; reconnect sessions already
-            // replenished command/control in [`Self::backoff_then_retry`] so the shared
-            // sender stays live across the reconnect/backoff gap.
             match self.run_one_session().await {
                 SessionDisposition::Retry => continue,
                 SessionDisposition::Stop(result) => {
@@ -804,7 +801,7 @@ impl<H: InboundSink> Connection<H> {
             handoff,
             control_tx,
             framed_write.clone(),
-            read::ReadDoneSignal::new(read_done_tx),
+            read_done_tx,
         ));
 
         #[allow(
@@ -1048,11 +1045,8 @@ impl<H: InboundSink> Connection<H> {
                 }
                 Some(delay) => {
                     let disposition = self.backoff_then_retry(delay).await;
-                    // Invalidate after the channels are replenished (in backoff_then_retry):
-                    // app commands must not see a closed command channel while the
-                    // credentials provider is refreshing. Runs on every disposition —
-                    // including a backoff cancelled by shutdown — so a rejected credential
-                    // is never kept cached.
+                    // Runs on every disposition, including a backoff cancelled by shutdown,
+                    // so a rejected credential is never kept cached.
                     if invalidate_credentials {
                         self.invalidate_auth().await;
                     }
@@ -1092,13 +1086,12 @@ impl<H: InboundSink> Connection<H> {
     }
 
     async fn backoff_then_retry(&mut self, delay: Duration) -> SessionDisposition {
-        // Replenish before sleeping so `MqttClient`'s shared `command_tx` stays open while
-        // the previous write task (and its command receiver) is already gone.
+        // A fresh control channel for the next session; the command channel only if a
+        // panicked write task lost its receiver.
         self.channels.replenish_session_channels(
             self.options.command_channel_capacity.get(),
             control_channel_capacity(self.options.receive_maximum),
         );
-        self.inflight = packet_id::InflightPots::new(self.options.receive_maximum);
 
         if self.cancel.is_cancelled() {
             return SessionDisposition::Stop(Ok(()));

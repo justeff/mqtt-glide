@@ -1,4 +1,4 @@
-//! Session policy: topic-alias Maximum 0, inbound PUBLISH gates, outbound broker limits (§3.5).
+//! Session policy: inbound PUBLISH gates, outbound broker limits (§3.5).
 
 use std::num::NonZeroU16;
 
@@ -27,25 +27,9 @@ pub(crate) fn validate_publish_against_broker_limits(
     Ok(())
 }
 
-/// Inbound PUBLISH Topic Alias policy: Maximum = 0 → any alias is a protocol error.
-pub(crate) fn reject_inbound_topic_alias(packet: &PublishPacket) -> Result<(), ProtocolError> {
-    if packet.wire_topic_alias.is_some() {
-        Err(ProtocolError::TopicAliasNotSupported)
-    } else {
-        Ok(())
-    }
-}
-
-/// Shared inbound PUBLISH policy for the read task and resubscribe wait path.
-///
-/// Rejects topic alias and QoS 2. On success returns the packet id that **MUST** be
-/// PUBACKed only after the inbound sink accepts it (enqueue-before-ack), or `None` for QoS 0.
-///
-/// Callers differ only in handoff cut-off and PUBACK emission: the live read path
-/// uses the control channel (write task owns the socket); resubscribe writes PUBACK
-/// inline because read/write tasks are not running yet.
+/// Inbound PUBLISH policy of the read task: rejects QoS 2; returns the packet id to PUBACK
+/// once the sink accepted the message (`None` for QoS 0). Topic Aliases are resolved before.
 pub(crate) fn inbound_publish_policy(packet: &PublishPacket) -> Result<Option<NonZeroU16>, ProtocolError> {
-    reject_inbound_topic_alias(packet)?;
     match packet.meta.qos {
         QoS::ExactlyOnce => Err(ProtocolError::Violation("QoS 2 PUBLISH is not supported".into())),
         QoS::AtLeastOnce => {

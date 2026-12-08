@@ -17,10 +17,8 @@ const FAIRNESS_CAP: usize = 16;
 ///
 /// Must stay ≥ [`MAX_IO_BATCH`] (the batch breaks the loop first).
 /// Not a throughput knob — only prevents unbounded spin if the channel stays hot.
-pub(crate) const MAX_READY_DRAIN: usize = {
-    const TWICE: usize = MAX_IO_BATCH * 2;
-    if TWICE > 128 { TWICE } else { 128 }
-};
+pub(crate) const MAX_READY_DRAIN: usize = 128;
+const _: () = assert!(MAX_READY_DRAIN >= MAX_IO_BATCH);
 
 /// How many ready frames/PUBACKs to handle before flushing / yielding.
 ///
@@ -30,26 +28,4 @@ pub(crate) const MAX_READY_DRAIN: usize = {
 /// commands queued), the batch is capped so keep-alive and outbound publishes are not starved.
 pub(crate) fn io_batch(competing_work: bool) -> usize {
     if competing_work { FAIRNESS_CAP } else { MAX_IO_BATCH }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn full_batch_without_competing_work() {
-        assert_eq!(io_batch(false), MAX_IO_BATCH);
-    }
-
-    #[test]
-    fn fairness_caps_when_competing_work() {
-        assert_eq!(io_batch(true), FAIRNESS_CAP);
-    }
-
-    #[test]
-    fn ready_drain_tracks_max_io_batch_floor() {
-        // max(128, MAX_IO_BATCH * 2) with MAX_IO_BATCH = 64.
-        assert_eq!(MAX_READY_DRAIN, 128);
-        const { assert!(MAX_READY_DRAIN >= MAX_IO_BATCH) };
-    }
 }

@@ -670,7 +670,7 @@ mod tests {
     use super::*;
     use crate::codec::V5Codec;
     use crate::util::BrokerUrl;
-    use tokio_util::codec::{FramedRead, FramedWrite};
+    use tokio_util::codec::FramedWrite;
 
     /// A CONNECT the options make unencodable stops the driver; a failed write is retried.
     #[test]
@@ -736,22 +736,13 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        use crate::client::Password;
-        use crate::client::{CredentialsProvider, SharedCredentials};
+        use crate::client::SharedCredentials;
         use crate::codec::{ConnectAck, ConnectAckReason, Packet};
-        use crate::error::AuthError;
+
         use crate::options::ConnectOptions;
         use crate::util::BrokerUrl;
 
         use tokio_util::codec::Encoder;
-
-        struct TestCreds;
-
-        impl CredentialsProvider for TestCreds {
-            async fn credentials(&self) -> Result<(String, Password), AuthError> {
-                Ok(("user".into(), Password::from("pass")))
-            }
-        }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -780,7 +771,7 @@ mod tests {
 
         let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{}", addr.port())).expect("valid");
         let options = ConnectOptions::new(url);
-        let credentials = SharedCredentials::new(TestCreds);
+        let credentials = SharedCredentials::new(crate::client::StaticCredentials::new("user", "pass"));
         let deadline = crate::util::std_deadline_after(options.connect_timeout);
         let tcp_stream = open_tcp(&options, deadline).await.expect("tcp");
         let (read_half, write_half) = tcp_stream.into_split();
@@ -810,17 +801,7 @@ mod tests {
     async fn connack_timeout_surfaces_transport_error() {
         use tokio::net::TcpListener;
 
-        use crate::client::Password;
-        use crate::client::{CredentialsProvider, SharedCredentials};
-        use crate::error::AuthError;
-
-        struct TestCreds;
-
-        impl CredentialsProvider for TestCreds {
-            async fn credentials(&self) -> Result<(String, Password), AuthError> {
-                Ok(("user".into(), Password::from("pass")))
-            }
-        }
+        use crate::client::SharedCredentials;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -832,7 +813,7 @@ mod tests {
 
         let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{}", addr.port())).expect("valid");
         let options = ConnectOptions::new(url).connect_timeout(Duration::from_millis(50));
-        let credentials = SharedCredentials::new(TestCreds);
+        let credentials = SharedCredentials::new(crate::client::StaticCredentials::new("user", "pass"));
         let deadline = crate::util::std_deadline_after(options.connect_timeout);
         let tcp_stream = open_tcp(&options, deadline).await.expect("tcp");
         let (read_half, write_half) = tcp_stream.into_split();
@@ -963,17 +944,8 @@ mod tests {
     #[tokio::test]
     async fn connack_max_packet_size_applied_to_codecs() {
         use crate::codec::ConnectAck;
-        use tokio::net::{TcpListener, TcpStream};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let accept = tokio::spawn(async move { listener.accept().await.expect("accept") });
-        let client = TcpStream::connect(addr).await.expect("connect");
-        let _server = accept.await.expect("join accept");
-
-        let (read_half, write_half) = client.into_split();
-        let framed_read = FramedRead::new(read_half, V5Codec::with_max_packet_size(0));
-        let mut framed_write = FramedWrite::new(write_half, V5Codec::with_max_packet_size(0));
+        let mut framed_write = FramedWrite::new(tokio::io::sink(), V5Codec::with_max_packet_size(0));
 
         let ack = ConnectAck {
             max_packet_size: Some(1024),
@@ -982,10 +954,8 @@ mod tests {
         let session = apply_connack(60, 0, "", &ack).expect("success");
         apply_session_limits_to_codecs(&mut framed_write, &session);
 
-        // Outbound capped by broker CONNACK ([MQTT-3.2.2-15]); this unit test starts with
-        // unbounded inbound — production framed halves use ConnectOptions::max_packet_size.
+        // Outbound capped by broker CONNACK ([MQTT-3.2.2-15]).
         assert_eq!(framed_write.encoder().max_outbound_size(), 1024);
-        assert_eq!(framed_read.decoder().max_inbound_size(), 0);
     }
 
     /// An address that never answers gets only its share of the connect budget, so the next

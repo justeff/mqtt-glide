@@ -406,7 +406,7 @@ covered by the statement that binds the client.
 | Statement | Status | Evidence |
 |---|---|---|
 | **[MQTT-4.13.1-1]** When a Server detects a Malformed Packet or Protocol Error, and a Reason Code is given in the specification, it MUST close the Network Connection. | — server obligation |  |
-| **[MQTT-4.13.2-1]** The CONNACK and DISCONNECT packets allow a Reason Code of 0x80 or greater to indicate that the Network Connection will be closed. If a Reason Code of 0x80 or greater is specified, then the Network Connection MUST be closed whether or not the CONNACK or DISCONNECT is sent. | ✅ tested | `connack_refusal_keeps_its_reason_code` (src/connection/handshake.rs)<br>`map_broker_disconnect_classifies_error_reason_codes` (src/connection/tests.rs)<br>`a_refused_connect_closes_its_socket_before_the_backoff` (tests/connection.rs)<br>+1 more |
+| **[MQTT-4.13.2-1]** The CONNACK and DISCONNECT packets allow a Reason Code of 0x80 or greater to indicate that the Network Connection will be closed. If a Reason Code of 0x80 or greater is specified, then the Network Connection MUST be closed whether or not the CONNACK or DISCONNECT is sent. | ✅ tested | `map_broker_disconnect_classifies_error_reason_codes` (src/connection/tests.rs)<br>`a_refused_connect_closes_its_socket_before_the_backoff` (tests/connection.rs)<br>`broker_disconnect_during_resubscribe_keeps_its_reason` (tests/connection.rs) |
 
 ## 6.0
 
