@@ -23,20 +23,20 @@ MQTT 5 only, QoS 0 and 1, over TCP, TLS or (opt-in) WebSocket. No MQTT 3.1.1, no
 
 ```toml
 [dependencies]
-mqtt-glide = "0.5"
+mqtt-glide = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 ```
 
 TLS goes through rustls with one of two crypto providers: `tls-rustls-aws-lc` (default) or `tls-rustls-ring`. With both enabled (another crate in your build left the default on, or `--all-features`), ring is used, since it is only ever enabled on purpose. The client builds its `ClientConfig` with `builder_with_provider` and does not rely on a process-global rustls default. To build without aws-lc-rs:
 
 ```toml
-mqtt-glide = { version = "0.5", default-features = false, features = ["tls-rustls-ring"] }
+mqtt-glide = { version = "0.6", default-features = false, features = ["tls-rustls-ring"] }
 ```
 
 MQTT over WebSocket (for networks that only let HTTP(S) out, or brokers behind an HTTP ingress) is behind the optional `websocket` feature; it adds `tokio-tungstenite` for the handshake and framing only:
 
 ```toml
-mqtt-glide = { version = "0.5", features = ["websocket"] }
+mqtt-glide = { version = "0.6", features = ["websocket"] }
 ```
 
 Then connect with `ws://broker:8080/mqtt` or `wss://broker/mqtt`.
@@ -46,7 +46,7 @@ Minimum supported Rust version: **1.88**. It is raised only in a minor release (
 Inbound messages go into any `InboundSink`; `tokio::sync::mpsc::Sender` works out of the box. For several consumer tasks draining one queue, enable `async-channel` or `flume` and hand the client that crate's `Sender`. Each feature ties your build to that crate's version, so an upgrade in mqtt-glide is a breaking change for you:
 
 ```toml
-mqtt-glide = { version = "0.5", features = ["async-channel"] }
+mqtt-glide = { version = "0.6", features = ["async-channel"] }
 async-channel = "2"
 ```
 
@@ -178,7 +178,19 @@ When a full application queue blocks the same loop that sends `PINGREQ`, a slow 
 
 ### What it costs
 
-No MQTT 3.1.1 and no QoS 2: both are out of scope, not pending. If you need either, rumqttc remains the better fit. Unacknowledged QoS 1 publishes are kept in memory only: they are resent after a reconnect into a resumed session (see [No session](#no-session)), but not after a process restart. Cross-process session resume needs a stable client ID (`.client_id("…")?` or `ClientId::try_new`) plus `clean_start(false)` and a non-zero `session_expiry`. rumqttc is also the far more widely deployed crate; this one is 0.5.x, and the API can still move.
+No MQTT 3.1.1 and no QoS 2: both are out of scope, not pending. If you need either, rumqttc remains the better fit. Unacknowledged QoS 1 publishes are kept in memory only: they are resent after a reconnect into a resumed session (see [No session](#no-session)), but not after a process restart. Cross-process session resume needs a stable client ID (`.client_id("…")?` or `ClientId::try_new`) plus `clean_start(false)` and a non-zero `session_expiry`. rumqttc is also the far more widely deployed crate.
+
+## Upgrading from 0.5
+
+The compiler points at each of these:
+
+- **Errors:** `AppError` is `ClientError`. Its four acknowledgement timeouts are one `Timeout(_)`, `InvalidRequest` is `Invalid`, `CommandChannelClosed` is `Stopped` and `SendFailed` is `ConnectionLost`. `ConnectionOutcome::Application(_)` is `Fatal(FatalError::…)`. `ConnectError::Transport(e)` (likewise `Auth`, `Protocol`, `Shutdown`) is `ConnectError::Failed(ConnectionOutcome::Transport(e))`, and options that cannot work are `ConnectError::InvalidOptions`. Error texts are an `ErrorDetail` instead of a `String`: `.message()` reads one, `"text".into()` builds one.
+- **Shutdown:** `shutdown().await` returns nothing, so drop the `?`. It returns once the driver has finished: DISCONNECT sent, connection closed. Dropping the last handle now ends the connection too, and the broker publishes the Will.
+- **Options:** `ConnectOptions` fields are private: `o.tcp_nodelay = false` becomes `o.tcp_nodelay(false)`. `keep_alive(30)` and `session_expiry(3600)` take whole seconds (`session_expiry(0)`: no session). The Will is one `WillMessage`: `.will(WillMessage::new(topic, payload).qos(q).retain(r))`.
+- **Reconnect:** `StandardReconnectPolicy::new(delay, max_auth_backoff)` waited `delay` after every failure. `backoff(first, max)` instead doubles the wait from `first` up to `max`, each wait drawn between half and all of its step; `backoff(delay, delay)` comes closest to the old fixed delay. `mark_live`, `with_auth_failure_threshold` and the other auth-failure counters are gone: the driver sees itself how long a session lasted. A custom `ReconnectPolicy::delay_after` also takes a `&ReconnectContext`.
+- **Renames:** `DisconnectReasonCode` is `DisconnectReason`, `SubscribeAckReason::is_granted` is `is_success`, `COMMAND_CHANNEL_CAPACITY` is `DEFAULT_COMMAND_CHANNEL_CAPACITY`, and `mqtt_glide::shared_filter::…` items are at the crate root. `InboundMessage` and `WillMessage` are built with `new` instead of a struct literal.
+
+Some behaviour changes without a compile error. The default reconnect backs off: up to 1, 2, 4, 8 and 16 s, then 15 to 30 s. A broker that leaves an acknowledgement unanswered for `ack_stall_timeout` (30 s) is reconnected to. The client enforces its Receive Maximum and refuses control characters in the strings it sends. The [CHANGELOG](CHANGELOG.md) lists them all.
 
 ## Upgrading from 0.4
 
@@ -510,7 +522,7 @@ The `testing` feature (meant for `[dev-dependencies]`, no extra dependencies) le
 
 ```toml
 [dev-dependencies]
-mqtt-glide = { version = "0.5", features = ["testing"] }
+mqtt-glide = { version = "0.6", features = ["testing"] }
 ```
 
 A test for a service that switches lights on command and reports their state:
@@ -544,7 +556,7 @@ assert!(broker.wait_for_subscription("lights", "cmd/+", WAIT).await);
 
 The two helpers:
 
-- `testing::TestBroker`: an in-process MQTT 5 broker on a free local port. It routes between its clients (wildcards, retained messages, Wills, `$share` groups, No Local), records what clients publish (`received`, `wait_for_publishes`), shows who is connected and subscribed (`connected_clients`, `subscriptions`, `wait_for_connects`, `wait_for_subscription`), injects messages (`publish`), and simulates trouble: `drop_client` / `drop_connections` (network cut), `disconnect_all(reason)`, `refuse_connections(reason)`, `reject_publishes(reason)`, `ack_publishes(|publish| PubAck::new(..).reason_string(..))` (a chosen PUBACK per message: 0x10 No Matching Subscribers, a Reason String, User Properties), `refuse_subscription(filter, reason)`, `refuse_unsubscribe(filter, reason)`, `withhold_pubacks(true)` (PUBACKs lost on the way, so the client resends with DUP), `session_expiry(Some(..))` (the broker's own Session Expiry Interval in CONNACK). It keeps to the client's Receive Maximum and honours Retain Handling and Retain As Published. Sessions work like on a real broker: a client with a Session Expiry Interval resumes its subscriptions, gets unacknowledged deliveries again with DUP and the QoS 1 messages that arrived while it was away (`has_session(client_id)`; `ReceivedPublish::dup` shows resends). A client that asks for Response Information gets `responses/<client id>`; `enhanced_auth(method, |request| AuthStep::…)` scripts enhanced authentication, re-authentication included. It is a test double, not a broker to run: sessions live in memory only, username and password are not checked, and there is no QoS 2.
+- `testing::TestBroker`: an in-process MQTT 5 broker on a free local port. It routes between its clients (wildcards, retained messages, Wills with their Will Delay, `$share` groups, No Local), records what clients publish (`received`, `wait_for_publishes`), shows who is connected and subscribed (`connected_clients`, `subscriptions`, `wait_for_connects`, `wait_for_subscription`), injects messages (`publish`), and simulates trouble: `drop_client` / `drop_connections` (network cut), `disconnect_all(reason)`, `refuse_connections(reason)`, `reject_publishes(reason)`, `ack_publishes(|publish| PubAck::new(..).reason_string(..))` (a chosen PUBACK per message: 0x10 No Matching Subscribers, a Reason String, User Properties), `refuse_subscription(filter, reason)`, `refuse_unsubscribe(filter, reason)`, `withhold_pubacks(true)` (PUBACKs lost on the way, so the client resends with DUP), `session_expiry(Some(..))` (the broker's own Session Expiry Interval in CONNACK). It keeps to the client's Receive Maximum and honours Retain Handling and Retain As Published. Sessions work like on a real broker: a client with a Session Expiry Interval resumes its subscriptions, gets unacknowledged deliveries again with DUP and the QoS 1 messages that arrived while it was away (`has_session(client_id)`; `ReceivedPublish::dup` shows resends). A client that asks for Response Information gets `responses/<client id>`; `enhanced_auth(method, |request| AuthStep::…)` scripts enhanced authentication, re-authentication included. It is a test double, not a broker to run: sessions live in memory only, username and password are not checked, and there is no QoS 2 and no Subscription Identifiers.
 - `testing::FaultProxy`: a TCP proxy in front of any broker (the `TestBroker` or a real one) that adds latency, stalls silently, splits packets at arbitrary bytes, resets connections or refuses new ones, switched at runtime.
 
 The `TestBroker` checks your service, not mqtt-glide: it shares the crate's codec, so it cannot catch the crate's own misreadings of the spec. That is what the tests against real brokers and [`CONFORMANCE.md`](CONFORMANCE.md) are for.
@@ -561,7 +573,7 @@ With the `stats` feature, `client.stats()` returns what the connection has done 
 The crate does not choose a metrics system for you. Read the snapshot on each scrape (a few dozen atomic loads) and hand the numbers to Prometheus, OpenTelemetry or a log line. Without the feature the counting is compiled out. With it on, each counted event is a relaxed load and store on a counter that only the task owning it writes: no lock, no read-modify-write, and no cache line shared with other connections. An interleaved on/off comparison found no difference beyond the run-to-run spread.
 
 ```toml
-mqtt-glide = { version = "0.5", features = ["stats"] }
+mqtt-glide = { version = "0.6", features = ["stats"] }
 ```
 
 ```rust,no_run
