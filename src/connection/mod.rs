@@ -1342,7 +1342,11 @@ impl Drop for DisconnectedOnDrop {
         if self.connected.swap(false, std::sync::atomic::Ordering::AcqRel) {
             let phase = SessionPhase::Disconnected(ConnectionOutcome::Shutdown(ShutdownError::Cancelled));
             self.phase_tx.send_replace(phase.clone());
-            self.lifecycle.on_lifecycle(&phase);
+            // Not while unwinding: the panic may have come from the hook, and a second one
+            // here would abort the process.
+            if !std::thread::panicking() {
+                self.lifecycle.on_lifecycle(&phase);
+            }
         }
     }
 }

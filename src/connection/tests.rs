@@ -2712,3 +2712,39 @@ async fn a_connection_lost_during_the_restore_is_a_failed_connect() {
     client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
 }
+
+/// A lifecycle hook that panics unwinds the driver: the session still reads as
+/// `Disconnected`, and the hook is not called again while unwinding, where a second panic
+/// would abort the process.
+#[tokio::test]
+async fn a_panicking_lifecycle_hook_is_not_called_again_while_unwinding() {
+    struct PanickingHook;
+
+    impl LifecycleHook for PanickingHook {
+        fn on_lifecycle(&self, _phase: &SessionPhase) {
+            panic!("the hook fails");
+        }
+    }
+
+    let port = spawn_mock_broker().await;
+    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
+    let (tx, _rx) = flume::bounded::<InboundMessage>(4);
+    let (_client, connection, phase) = connect(
+        ConnectOptions::new(url),
+        static_test_credentials(),
+        NoReconnect,
+        tx,
+        PanickingHook,
+    )
+    .expect("connect wiring");
+
+    let joined = timeout(Duration::from_secs(5), tokio::spawn(connection.run()))
+        .await
+        .expect("the driver ends");
+    assert!(joined.is_err_and(|error| error.is_panic()), "the hook's panic");
+    assert!(
+        matches!(&*phase.borrow(), SessionPhase::Disconnected(_)),
+        "{:?}",
+        *phase.borrow()
+    );
+}

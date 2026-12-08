@@ -87,6 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With one runtime worker, publishes awaited by many tasks at once share a write instead of taking one (and one system call) each; on the mock broker that is up to four times the throughput and a p99 of 0.4 ms instead of 50 ms
 - A wait on a full inbound handoff that ended just before a keep-alive tick no longer ends the connection as a missing PINGRESP; a busy read task now also gives the broker another interval, as it already did for acknowledgements
 - The first PINGREQ of a connection is due one Keep Alive after the CONNECT (or the last AUTH answer), not after the CONNACK, so a slow CONNACK no longer stretches the first interval past what the broker allows
+- A `LifecycleHook` that panics no longer aborts the process: the hook is not called a second time while the driver unwinds
 
 ## [0.5.3] - 2026-11-30
 
