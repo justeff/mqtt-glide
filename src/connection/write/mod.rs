@@ -478,7 +478,8 @@ impl ExpiryClock {
     }
 
     /// Seconds left, at least 1: a resend is owed to the session ([MQTT-4.4.0-1]) even when
-    /// the lifetime has run out, and then expires at the broker at once.
+    /// the lifetime has run out (0 would mean "deliver only at once"), so it lives a second
+    /// more at the broker.
     pub(crate) fn remaining(self) -> u32 {
         let elapsed = u32::try_from(self.first_sent.elapsed().as_secs()).unwrap_or(u32::MAX);
         self.interval.saturating_sub(elapsed).max(1)

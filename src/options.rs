@@ -522,8 +522,10 @@ impl ConnectOptions {
         self
     }
 
-    /// Sets the Will Message the broker publishes when the connection ends without a
-    /// DISCONNECT (§3.1.2.5), e.g. `WillMessage::new(topic, payload).qos(QoS::AtLeastOnce)`.
+    /// Sets the Will Message the broker publishes when the connection ends other than with
+    /// DISCONNECT 0x00 (§3.1.2.5): it is lost, or the last client handle is dropped (DISCONNECT
+    /// 0x04); [`MqttClient::shutdown`](crate::MqttClient::shutdown) discards it. For example
+    /// `WillMessage::new(topic, payload).qos(QoS::AtLeastOnce)`.
     /// Topic Name and QoS rules are checked at [`crate::connect`] / [`crate::ClientBuilder::connect`].
     pub fn will(mut self, will: WillMessage) -> Self {
         self.will_message = Some(will);
