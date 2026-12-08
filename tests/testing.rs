@@ -856,6 +856,169 @@ async fn closing_clones_of_a_requester_leaves_another_requester_working() {
     assert_eq!(&response.payload[..], b"pong");
 }
 
+/// Closing a clone of a requester another clone closed does nothing, also after `shutdown()`.
+#[tokio::test]
+async fn closing_a_closed_requesters_clone_after_shutdown_succeeds() {
+    let broker = TestBroker::start().await.expect("broker");
+    let (asking, _rx) = client(&broker.url(), "asking").await;
+    let requester = asking.requester("replies/closed").await.expect("requester");
+    let clone = requester.clone();
+    requester.close().await.expect("close");
+    asking.shutdown().await;
+    clone.close().await.expect("already closed: nothing to do");
+}
+
+/// A requester dropped without `close()` gives its response topic back once its last clone
+/// is gone: the client unsubscribes, and messages on the topic reach the inbound sink again
+/// instead of being swallowed. Another requester for the same topic keeps it.
+#[tokio::test]
+async fn dropping_the_last_clone_of_a_requester_unsubscribes() {
+    let broker = TestBroker::start().await.expect("broker");
+    let (asking, mut asking_rx) = client(&broker.url(), "asking").await;
+    let first = asking.requester("replies/dropped").await.expect("first");
+    let second = asking.requester("replies/dropped").await.expect("second");
+    drop((first.clone(), first));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        broker.subscriptions("asking"),
+        ["replies/dropped"],
+        "the second one uses it"
+    );
+
+    drop(second);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !broker.subscriptions("asking").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("unsubscribed");
+    asking
+        .subscribe([("replies/dropped", QoS::AtMostOnce)])
+        .await
+        .expect("subscribe");
+    broker.publish(Publish::new("replies/dropped", "free").correlation_data("c-1"));
+    assert_eq!(&next(&mut asking_rx).await.payload[..], b"free", "no longer swallowed");
+}
+
+/// A requester whose last clone is dropped in a runtime that then goes away unrun still
+/// stops swallowing its topic: messages on it reach the inbound sink.
+#[tokio::test]
+async fn a_requester_dropped_in_a_runtime_that_ends_gives_its_topic_back() {
+    let broker = TestBroker::start().await.expect("broker");
+    let (asking, mut asking_rx) = client(&broker.url(), "asking").await;
+    let requester = asking.requester("replies/orphan").await.expect("requester");
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        runtime.block_on(async move { drop(requester) });
+    })
+    .join()
+    .expect("thread");
+
+    broker.publish(Publish::new("replies/orphan", "free").correlation_data("c-1"));
+    assert_eq!(&next(&mut asking_rx).await.payload[..], b"free", "not swallowed");
+}
+
+/// With `fail_fast_when_disconnected`, a requester asked for while the link is down fails at
+/// once, also while a dropped requester's UNSUBSCRIBE waits for the link.
+#[tokio::test]
+async fn a_requester_asked_for_while_disconnected_fails_fast() {
+    let broker = TestBroker::start().await.expect("broker");
+    let proxy = FaultProxy::start(format!("127.0.0.1:{}", broker.port()).parse().expect("addr"))
+        .await
+        .expect("proxy");
+    let (tx, _rx) = mpsc::channel(64);
+    let asking = ClientBuilder::new(proxy.url())
+        .expect("url")
+        .client_id("asking")
+        .expect("client id")
+        .inbound_sink(tx)
+        .options(|options| options.fail_fast_when_disconnected(true))
+        .connect()
+        .await
+        .expect("connect");
+    let dropped = asking.requester("replies/dropped").await.expect("requester");
+
+    proxy.set_refusing(true);
+    proxy.reset_all();
+    tokio::time::timeout(WAIT, async {
+        while asking.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("disconnected");
+    drop(dropped);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let asked = tokio::time::timeout(Duration::from_secs(1), asking.requester("replies/other")).await;
+    assert!(matches!(asked, Ok(Err(ClientError::NotConnected))), "{asked:?}");
+}
+
+/// A `close()` given up while it waits for another requester's SUBSCRIBE leaves the topic to
+/// the drop, which still gives it back.
+#[tokio::test]
+async fn a_close_given_up_while_waiting_still_gives_the_topic_back() {
+    let broker = TestBroker::start().await.expect("broker");
+    let proxy = FaultProxy::start(format!("127.0.0.1:{}", broker.port()).parse().expect("addr"))
+        .await
+        .expect("proxy");
+    let (asking, _rx) = client(&proxy.url(), "asking").await;
+    let first = asking.requester("replies/first").await.expect("first");
+
+    proxy.set_stalled(true);
+    let second = tokio::spawn({
+        let asking = asking.clone();
+        async move { asking.requester("replies/second").await }
+    });
+    // It takes the lock at once, then waits for the SUBACK the stalled proxy holds back.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let given_up = tokio::time::timeout(Duration::from_millis(100), first.close()).await;
+    assert!(given_up.is_err(), "waited behind the second SUBSCRIBE");
+    proxy.set_stalled(false);
+    let _second = second.await.expect("task").expect("second");
+
+    tokio::time::timeout(WAIT, async {
+        while broker.subscriptions("asking") != ["replies/second"] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the first topic given back: {:?}", broker.subscriptions("asking")));
+}
+
+/// A requester dropped while another one for the same topic is being made, which is then
+/// given up: the last use of the topic goes with the given-up one, and the drop still
+/// unsubscribes.
+#[tokio::test]
+async fn a_requester_dropped_while_another_is_given_up_still_unsubscribes() {
+    let broker = TestBroker::start().await.expect("broker");
+    let proxy = FaultProxy::start(format!("127.0.0.1:{}", broker.port()).parse().expect("addr"))
+        .await
+        .expect("proxy");
+    let (asking, _rx) = client(&proxy.url(), "asking").await;
+    let first = asking.requester("replies/shared").await.expect("first");
+
+    proxy.set_stalled(true);
+    let second = tokio::spawn({
+        let asking = asking.clone();
+        async move { tokio::time::timeout(Duration::from_millis(200), asking.requester("replies/shared")).await }
+    });
+    // It takes the topic and the lock at once, then waits for the SUBACK the proxy holds back.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(first);
+    assert!(second.await.expect("task").is_err(), "given up");
+    proxy.set_stalled(false);
+
+    tokio::time::timeout(WAIT, async {
+        while !broker.subscriptions("asking").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the topic given back: {:?}", broker.subscriptions("asking")));
+}
+
 /// A client whose broker gets `ack_stall_timeout` 1 s (and `ack_timeout` below it).
 async fn watched_client(url: &str, id: &str, resumable: bool) -> MqttClient {
     let (tx, _rx) = mpsc::channel(64);

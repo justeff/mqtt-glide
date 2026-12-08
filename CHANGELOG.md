@@ -98,6 +98,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `reauthenticate()` counts the broker's `ack_timeout` from when its AUTH was written, not from when it was queued: an AUTH that waited behind a large publish or a slow socket no longer fails with `ClientError::Timeout` and closes the connection
 - A connection the broker refused (or whose handshake failed) is closed at once instead of being held open through the reconnect delay
 - An HTTP proxy that sends interim 1xx responses before its `200` no longer fails the connection (RFC 9110 §15.2)
+- A `Requester` whose last clone is dropped without `close()` unsubscribes from its response topic in the background, so messages on it are no longer swallowed and the subscription is not restored on every reconnect. A `close()` and a new requester for the same topic no longer race to leave the new one unsubscribed, and a response counts only on the topic its request named
 
 ## [0.5.3] - 2026-11-30
 

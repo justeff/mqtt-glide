@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 
 use crate::client::MqttClient;
 use crate::codec::{InboundMessage, QoS};
+use crate::connection::ClientCommand;
 use crate::error::ClientError;
 use crate::publish::Publish;
 
@@ -28,13 +29,22 @@ pub(crate) struct ResponseRouter {
     /// Fast path: no requester exists, nothing to route.
     active: AtomicBool,
     state: std::sync::Mutex<RouterState>,
+    /// Held while a requester takes or gives back a topic, through its SUBSCRIBE or
+    /// UNSUBSCRIBE: an UNSUBSCRIBE of one requester must not overtake the SUBSCRIBE of the
+    /// next on the same topic, which would leave that one routed but not subscribed.
+    changes: tokio::sync::Mutex<()>,
 }
+
+// `changes` guards no data, and `state` is a std `Mutex`, which poisons: a panic cannot leave a
+// half-changed router behind for `MqttClient` and `Requester` to see.
+impl std::panic::RefUnwindSafe for ResponseRouter {}
 
 #[derive(Debug, Default)]
 struct RouterState {
     /// Response topics, with how many requesters use each.
     topics: HashMap<ByteString, usize>,
-    pending: HashMap<Bytes, oneshot::Sender<InboundMessage>>,
+    /// Each request's Correlation Data, with the Response Topic it was sent with.
+    pending: HashMap<Bytes, (ByteString, oneshot::Sender<InboundMessage>)>,
 }
 
 impl ResponseRouter {
@@ -45,6 +55,11 @@ impl ResponseRouter {
     fn add_topic(&self, topic: ByteString) {
         *self.lock().topics.entry(topic).or_default() += 1;
         self.active.store(true, Ordering::Release);
+    }
+
+    /// Whether a requester uses `topic`.
+    fn has_topic(&self, topic: &ByteString) -> bool {
+        self.lock().topics.contains_key(topic)
     }
 
     /// Drops one requester's use of `topic`; returns whether it was the last one.
@@ -65,8 +80,8 @@ impl ResponseRouter {
         last
     }
 
-    fn register(&self, correlation: Bytes, reply: oneshot::Sender<InboundMessage>) {
-        self.lock().pending.insert(correlation, reply);
+    fn register(&self, correlation: Bytes, topic: ByteString, reply: oneshot::Sender<InboundMessage>) {
+        self.lock().pending.insert(correlation, (topic, reply));
     }
 
     fn forget(&self, correlation: &Bytes) {
@@ -93,8 +108,13 @@ impl ResponseRouter {
         if !state.topics.contains_key(&message.topic) {
             return Some(message);
         }
-        match state.pending.remove(correlation) {
-            Some(reply) => {
+        // Only on the topic its request named: another requester's topic is not its answer.
+        let answers = state
+            .pending
+            .get(correlation)
+            .is_some_and(|(topic, _)| *topic == message.topic);
+        match answers.then(|| state.pending.remove(correlation)).flatten() {
+            Some((_, reply)) => {
                 drop(state);
                 let _ = reply.send(message);
             }
@@ -122,6 +142,11 @@ impl Drop for PendingGuard {
 /// A requester subscribes once to its own response topic. Every request carries that topic as
 /// Response Topic plus fresh Correlation Data; the driver hands a matching response straight
 /// to the waiting request instead of the application's inbound sink.
+///
+/// [`Self::close`] gives the topic back and reports the broker's answer. Dropping the last
+/// clone without it does the same in the background on the current Tokio runtime, best
+/// effort: the UNSUBSCRIBE is not sent when the command channel is full or the client has
+/// stopped, and outside a runtime the topic is only no longer routed.
 ///
 /// # Examples
 ///
@@ -152,10 +177,54 @@ impl Drop for PendingGuard {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Requester {
+    /// Shared by the clones: they hold one use of the topic between them, given back once.
+    inner: Arc<RequesterInner>,
+}
+
+#[derive(Debug)]
+struct RequesterInner {
     client: MqttClient,
     response_topic: ByteString,
-    /// Shared by the clones: they hold one use of the topic between them, given back once.
-    closed: Arc<AtomicBool>,
+    closed: AtomicBool,
+}
+
+/// The last clone dropped without [`Requester::close`]: gives the topic back and unsubscribes
+/// from it if no other requester uses it, best effort, so its responses do not stay
+/// swallowed and the subscription is not restored on every reconnect.
+impl Drop for RequesterInner {
+    fn drop(&mut self) {
+        if *self.closed.get_mut() {
+            return;
+        }
+        let router = self.client.response_router();
+        let topic = self.response_topic.clone();
+        // At once, not in the task below: a runtime that ends may never run it. Another user
+        // left is no reason to stop here: one being made may still be given up, and the task
+        // decides under the lock.
+        router.remove_topic(&topic);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // The command channel only: a client handle would keep the driver running.
+        let commands = self.client.command_channel();
+        let ack_timeout = self.client.ack_timeout;
+        runtime.spawn(async move {
+            let _changes = router.changes.lock().await;
+            // A requester made since took the topic again: its subscription stays.
+            if router.has_topic(&topic) {
+                return;
+            }
+            let (reply, answered) = oneshot::channel();
+            let unsubscribe = ClientCommand::Unsubscribe {
+                filters: vec![topic],
+                reply,
+            };
+            // A full channel or a stopped client: the subscription stays, as before.
+            if commands.load().try_send(unsubscribe).is_ok() {
+                let _ = tokio::time::timeout(ack_timeout, answered).await;
+            }
+        });
+    }
 }
 
 impl Requester {
@@ -172,7 +241,11 @@ impl Requester {
                 "response topic must not be a shared subscription ($share/...)".into(),
             ));
         }
+        // Before the lock, which a dropped requester's UNSUBSCRIBE may hold until the link is
+        // back: a fail-fast client says so at once.
+        client.check_accepting()?;
         let router = client.response_router();
+        let _changes = router.changes.lock().await;
         // Route before the subscription exists, so an early response is never missed. The
         // guard takes the route back unless the subscription is granted, also when the caller
         // drops this future mid-way (a timeout around it): the topic would stay routed for
@@ -200,15 +273,17 @@ impl Requester {
             })));
         }
         Ok(Self {
-            client: client.clone(),
-            response_topic,
-            closed: Arc::default(),
+            inner: Arc::new(RequesterInner {
+                client: client.clone(),
+                response_topic,
+                closed: AtomicBool::new(false),
+            }),
         })
     }
 
     /// The response topic this requester listens on.
     pub fn response_topic(&self) -> &str {
-        &self.response_topic
+        &self.inner.response_topic
     }
 
     /// Starts a request of `payload` to `topic`; `.await` it for the response.
@@ -227,7 +302,9 @@ impl Requester {
     /// Stops routing the response topic and unsubscribes from it. Requests still in flight
     /// on other clones of this requester will time out, and closing one of them does nothing.
     /// Another requester the client made for the same topic keeps working: the topic stays
-    /// routed and subscribed until the last one closes.
+    /// routed and subscribed until the last one closes. A close given up while its UNSUBSCRIBE
+    /// waits to be sent leaves the subscription in place, as a given-up
+    /// [`MqttClient::unsubscribe`] does.
     ///
     /// # Errors
     ///
@@ -235,14 +312,23 @@ impl Requester {
     /// broker refuses: the subscription remains, and later messages on the topic reach the
     /// inbound sink; [`MqttClient::unsubscribe`] can try again.
     pub async fn close(self) -> Result<(), ClientError> {
+        let inner = &self.inner;
+        // Another clone closed it: nothing to do, even once the client stopped taking commands.
+        if inner.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        inner.client.check_accepting()?;
+        let router = inner.client.response_router();
+        let _changes = router.changes.lock().await;
+        // Marked only now: a close given up while it waited leaves the topic to the drop.
         // Another clone closed it already: the topic may be another requester's now.
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if inner.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        if !self.client.response_router().remove_topic(&self.response_topic) {
+        if !router.remove_topic(&inner.response_topic) {
             return Ok(());
         }
-        let response = self.client.unsubscribe([self.response_topic]).await?;
+        let response = inner.client.unsubscribe([inner.response_topic.clone()]).await?;
         match response.iter().find(|reason| !reason.is_success()) {
             Some(&reason) => Err(ClientError::UnsubscribeRefused {
                 reason,
@@ -329,7 +415,7 @@ impl RequestBuilder<'_> {
     /// not after the timeout. A response may still arrive after a reconnect, so a lost
     /// connection alone does not end the wait.
     pub async fn send(self) -> Result<InboundMessage, ClientError> {
-        let requester = self.requester;
+        let requester = &*self.requester.inner;
         // After `close()` nobody routes the response topic: the request would only time out.
         if requester.closed.load(Ordering::Acquire) {
             return Err(ClientError::Invalid("requester is closed".into()));
@@ -338,7 +424,7 @@ impl RequestBuilder<'_> {
         let correlation = Bytes::copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         let (reply_tx, reply_rx) = oneshot::channel();
         // Registered before the request leaves, so even an instant response finds it.
-        router.register(correlation.clone(), reply_tx);
+        router.register(correlation.clone(), requester.response_topic.clone(), reply_tx);
         let _pending = PendingGuard {
             router,
             correlation: correlation.clone(),
@@ -399,7 +485,7 @@ mod tests {
         let router = ResponseRouter::default();
         router.add_topic("rr/replies".into());
         let (tx, mut rx) = oneshot::channel();
-        router.register(Bytes::from_static(b"c1"), tx);
+        router.register(Bytes::from_static(b"c1"), "rr/replies".into(), tx);
 
         assert!(
             router.route(response("other/topic", Some(b"c1"))).is_some(),
@@ -432,7 +518,7 @@ mod tests {
         router.add_topic(topic.clone());
         assert!(!router.remove_topic(&topic), "another requester still uses it");
         let (tx, mut rx) = oneshot::channel();
-        router.register(Bytes::from_static(b"c1"), tx);
+        router.register(Bytes::from_static(b"c1"), topic.clone(), tx);
         assert!(
             router.route(response("rr/replies", Some(b"c1"))).is_none(),
             "still routed"
@@ -440,6 +526,25 @@ mod tests {
         assert!(rx.try_recv().is_ok());
         assert!(router.remove_topic(&topic), "last requester");
         assert!(router.route(response("rr/replies", Some(b"c2"))).is_some());
+    }
+
+    /// A response answers its request only on the Response Topic that request named, not on
+    /// another requester's topic carrying the same Correlation Data.
+    #[test]
+    fn a_response_on_another_requesters_topic_is_not_the_answer() {
+        let router = ResponseRouter::default();
+        router.add_topic("rr/a".into());
+        router.add_topic("rr/b".into());
+        let (tx, mut rx) = oneshot::channel();
+        router.register(Bytes::from_static(b"c1"), "rr/a".into(), tx);
+
+        assert!(
+            router.route(response("rr/b", Some(b"c1"))).is_none(),
+            "a requester topic"
+        );
+        assert!(rx.try_recv().is_err(), "not delivered");
+        assert!(router.route(response("rr/a", Some(b"c1"))).is_none());
+        assert!(rx.try_recv().is_ok(), "the request still waited for it");
     }
 
     #[test]

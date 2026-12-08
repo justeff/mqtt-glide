@@ -651,6 +651,12 @@ impl MqttClient {
         Arc::clone(&self.router)
     }
 
+    /// The command channel the driver takes commands from, without a client handle: holding
+    /// it does not keep the driver running.
+    pub(crate) fn command_channel(&self) -> Arc<ArcSwap<CommandSender>> {
+        Arc::clone(&self.command_tx)
+    }
+
     /// A receiver for the session phase: the current value plus every change.
     ///
     /// The same watch [`connect`] returns, also reachable when the client came from
@@ -805,7 +811,7 @@ impl MqttClient {
 
     /// Refuses a command before it is queued: shutting down, or disconnected in fail-fast mode.
     #[inline]
-    fn check_accepting(&self) -> Result<(), ClientError> {
+    pub(crate) fn check_accepting(&self) -> Result<(), ClientError> {
         if self.handles.shutting_down.load(Ordering::Acquire) {
             return Err(ClientError::ShuttingDown);
         }
