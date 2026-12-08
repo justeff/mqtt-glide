@@ -466,7 +466,8 @@ impl ConnectOptions {
     ///
     /// Also bounds waiting for command-channel room. The deadline ends the caller's wait, not
     /// the publish: during a reconnect an unacknowledged publish of a resumed session is still
-    /// resent after it, so keep it above the reconnect delay when duplicates matter.
+    /// resent after it, so keep it above the reconnect delay when duplicates matter. A publish's
+    /// wait may end up to about 20 ms after it, never before.
     pub fn ack_timeout(mut self, ack_timeout: Duration) -> Self {
         self.ack_timeout = ack_timeout;
         self

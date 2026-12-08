@@ -442,17 +442,15 @@ async fn wait_ticket_within(
 ) -> Result<crate::ack::PublishResponse, crate::ack::PublishError> {
     use crate::ack::{Delivery, PublishError};
 
-    // The answer is often there already (the oldest publish of a window): look before starting
-    // the timeout. A pending poll has registered this task's waker, so the awaits below do not
-    // lose the wakeup.
-    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(Pin::new(&mut ticket.rx).poll(cx))).await;
-    let received = match (first, ack_timeout.zip(wait)) {
-        (std::task::Poll::Ready(received), _) => received,
-        (std::task::Poll::Pending, Some((limit, wait))) => {
-            // The driver's deadline sweeper while it runs, a runtime timer otherwise.
-            let answer = match ack_deadlines.start(wait) {
-                Some(deadline) => deadline.race(&mut ticket.rx).await.ok(),
-                None => timeout(wait, &mut ticket.rx).await.ok(),
+    let received = match ack_timeout.zip(wait) {
+        Some((limit, wait)) => {
+            // The driver's deadline sweeper while it runs, a runtime timer otherwise. Both look
+            // at the answer first: one there already (the oldest publish of a window) starts no
+            // timeout.
+            let answer = if let Some(race) = ack_deadlines.race(wait, &mut ticket.rx) {
+                race.await.ok()
+            } else {
+                timeout(wait, &mut ticket.rx).await.ok()
             };
             match answer {
                 Some(received) => received,
@@ -469,7 +467,7 @@ async fn wait_ticket_within(
                 }
             }
         }
-        (std::task::Poll::Pending, None) => (&mut ticket.rx).await,
+        None => (&mut ticket.rx).await,
     };
     match received {
         Ok(result) => completed(result, &ticket),
