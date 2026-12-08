@@ -89,6 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The first PINGREQ of a connection is due one Keep Alive after the CONNECT (or the last AUTH answer), not after the CONNACK, so a slow CONNACK no longer stretches the first interval past what the broker allows
 - A `LifecycleHook` that panics no longer aborts the process: the hook is not called a second time while the driver unwinds
 - A `command_channel_capacity` larger than Tokio's channel can hold fails `connect` with `ConnectError::InvalidOptions` instead of panicking, and `publish_window` with a huge limit no longer tries to allocate it up front
+- A Will whose Payload Format Indicator says UTF-8 but whose payload is not fails `connect` with `ConnectError::InvalidOptions`, instead of being refused by the broker (CONNACK 0x99) on every attempt
 
 ## [0.5.3] - 2026-11-30
 

@@ -196,6 +196,10 @@ pub(crate) fn validate_will_message(will: &WillMessage) -> Result<(), crate::Err
             return Err(detail!("{field} is longer than 65535 bytes"));
         }
     }
+    // A broker may refuse such a Will with CONNACK 0x99 (§3.1.3.2.3), on every attempt.
+    if will.payload_format_indicator && std::str::from_utf8(&will.payload).is_err() {
+        return Err("will payload is not UTF-8, but its Payload Format Indicator says it is".into());
+    }
     // Every field fits, but many User Properties can still make the CONNECT too long.
     let len = will.encoded_len();
     if len > MAX_WILL_LEN {
@@ -775,5 +779,15 @@ mod tests {
         .await;
         assert!(matches!(outcome, ConnectionOutcome::Auth(AuthError::Provider(_))));
         assert_eq!(invalidations.load(Ordering::SeqCst), 0);
+    }
+
+    /// A Will whose Payload Format Indicator promises UTF-8 must carry UTF-8: a broker may
+    /// refuse anything else on every connection attempt.
+    #[test]
+    fn a_will_marked_utf8_must_be_utf8() {
+        let not_utf8 = WillMessage::new("status", vec![0xff, 0xfe]);
+        assert!(validate_will_message(&not_utf8.clone().payload_format_indicator(true)).is_err());
+        assert!(validate_will_message(&not_utf8).is_ok(), "binary without the indicator");
+        assert!(validate_will_message(&WillMessage::new("status", "offline").payload_format_indicator(true)).is_ok());
     }
 }
