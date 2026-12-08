@@ -29,7 +29,7 @@ use crate::connection::packet_id::InflightPots;
 use crate::connection::read::{ReadDoneSignal, ReadOutcome, ReadSession};
 use crate::connection::subscriptions::SubscriptionRegistry;
 use crate::connection::write::{WriteOutcome, WriteSession};
-use crate::connection::{ControlMessage, Generation, StopSignal};
+use crate::connection::{ClientCommand, ControlMessage, Generation, StopSignal};
 use crate::error::{ProtocolError, TransportError};
 
 /// Encoded QoS0 PUBLISH used as a multi-byte frame for split / reset tests.
@@ -135,7 +135,7 @@ struct WriteTaskHandle {
     shutdown_notify: StopSignal,
     join: JoinHandle<WriteOutcome>,
     _stub_tx: mpsc::Sender<()>,
-    _command_tx: mpsc::Sender<crate::connection::ClientCommand>,
+    command_tx: mpsc::Sender<ClientCommand>,
 }
 
 fn spawn_write_task<W>(framed: FramedWrite<W, V5Codec>) -> WriteTaskHandle
@@ -196,7 +196,7 @@ where
         shutdown_notify,
         join,
         _stub_tx: stub_tx,
-        _command_tx: command_tx,
+        command_tx,
     }
 }
 
@@ -531,6 +531,81 @@ async fn a_burst_that_ends_on_the_batch_limit_leaves_the_reader_idle() {
     })
     .await
     .expect("all read, and the reader waits for the socket");
+    harness.cancel.cancel();
+    let _ = harness.join.await;
+}
+
+/// A SUBSCRIBE taken from the channel behind a batch of publishes whose flush fails is
+/// answered with `ConnectionLost`, not dropped: a dropped reply reads as a stopped client.
+#[tokio::test(start_paused = true)]
+async fn subscribe_behind_a_failed_publish_flush_is_answered() {
+    let framed = FramedWrite::new(FailWrite::new(FailOn::Flush(1)), V5Codec::with_max_packet_size(0));
+    let harness = spawn_write_task(framed);
+    let (reply, _ticket) = crate::connection::publish_reply(false);
+    harness
+        .command_tx
+        .try_send(ClientCommand::Publish {
+            message: PublishMessage::new("t/batch", "x"),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            reply,
+        })
+        .expect("publish");
+    let (reply_tx, reply_rx) = oneshot::channel();
+    harness
+        .command_tx
+        .try_send(ClientCommand::Subscribe {
+            id: None,
+            filters: vec![(
+                ByteString::from_static("t/sub"),
+                crate::codec::SubscriptionOptions::default(),
+            )],
+            reply: reply_tx,
+        })
+        .expect("subscribe");
+
+    let reply = timeout(Duration::from_secs(2), reply_rx).await.expect("answered");
+    assert!(
+        matches!(reply, Ok(Err(crate::ClientError::ConnectionLost))),
+        "{reply:?}"
+    );
+    let _ = harness.join.await;
+}
+
+/// A shutdown that cuts short the flush of such a batch answers the SUBSCRIBE behind it with
+/// `ShuttingDown`, as `shutdown()` promises queued subscribes: it was never sent.
+#[tokio::test(start_paused = true)]
+async fn subscribe_behind_a_flush_cut_by_shutdown_is_answered_shutting_down() {
+    // A peer that never reads: the flush waits for room until the shutdown.
+    let (task_end, _peer) = tokio::io::duplex(1);
+    let harness = spawn_write_task(FramedWrite::new(task_end, V5Codec::with_max_packet_size(0)));
+    let (reply, _ticket) = crate::connection::publish_reply(false);
+    harness
+        .command_tx
+        .try_send(ClientCommand::Publish {
+            message: PublishMessage::new("t/batch", "x"),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            reply,
+        })
+        .expect("publish");
+    let (reply_tx, reply_rx) = oneshot::channel();
+    harness
+        .command_tx
+        .try_send(ClientCommand::Subscribe {
+            id: None,
+            filters: vec![(
+                ByteString::from_static("t/sub"),
+                crate::codec::SubscriptionOptions::default(),
+            )],
+            reply: reply_tx,
+        })
+        .expect("subscribe");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    harness.shutdown_notify.cancel();
+
+    let reply = timeout(Duration::from_secs(2), reply_rx).await.expect("answered");
+    assert!(matches!(reply, Ok(Err(crate::ClientError::ShuttingDown))), "{reply:?}");
     harness.cancel.cancel();
     let _ = harness.join.await;
 }

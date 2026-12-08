@@ -90,6 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `LifecycleHook` that panics no longer aborts the process: the hook is not called a second time while the driver unwinds
 - A `command_channel_capacity` larger than Tokio's channel can hold fails `connect` with `ConnectError::InvalidOptions` instead of panicking, and `publish_window` with a huge limit no longer tries to allocate it up front
 - A Will whose Payload Format Indicator says UTF-8 but whose payload is not fails `connect` with `ConnectError::InvalidOptions`, instead of being refused by the broker (CONNACK 0x99) on every attempt
+- A `subscribe` or `unsubscribe` queued right behind publishes whose write failed fails with `ClientError::ConnectionLost` (`ShuttingDown` when a shutdown cut the write short) instead of `Stopped`, which read as a client that had shut down
 
 ## [0.5.3] - 2026-11-30
 

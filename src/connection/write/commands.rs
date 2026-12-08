@@ -144,7 +144,12 @@ where
         }
         // Coalesce further ready PUBLISHes into the same TCP write.
         let deferred = drain_ready_publishes(ctx, 1).await?;
-        flush_writes(ctx.framed, ctx.flush_abort).await?;
+        if let Err(outcome) = flush_writes(ctx.framed, ctx.flush_abort).await {
+            if let Some(cmd) = deferred {
+                fail_unsent(cmd, &outcome);
+            }
+            return Err(outcome);
+        }
         match deferred {
             Some(deferred_cmd) => deferred_cmd,
             None => return Ok(CommandDispatch::Continue),
@@ -154,6 +159,26 @@ where
     };
 
     dispatch_deferred_or_direct_command(cmd, ctx).await
+}
+
+/// Answers a command taken from the channel that the connection broke before it was sent:
+/// dropped, its caller would read the driver as gone.
+fn fail_unsent(cmd: ClientCommand, outcome: &WriteOutcome) {
+    // Never sent: a shutdown fails it like the queued commands behind it.
+    let error = match outcome {
+        WriteOutcome::Shutdown => ClientError::ShuttingDown,
+        outcome => app_error_from_write_outcome(outcome),
+    };
+    match cmd {
+        ClientCommand::Subscribe { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        ClientCommand::Unsubscribe { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        // `drain_ready_publishes` takes every publish itself; test-only commands have no caller.
+        _ => {}
+    }
 }
 
 /// Handles a command that is not mid-publish-coalesce (direct recv or deferred after drain).
