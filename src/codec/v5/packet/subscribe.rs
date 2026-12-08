@@ -246,9 +246,14 @@ impl Subscribe {
             let prop_id = prop_src.get_u8();
             match prop_id {
                 pt::SUB_ID => {
-                    ensure!(sub_id.is_none(), DecodeError::MalformedPacket("invalid encoding")); // can't appear twice
+                    // Twice, or 0, is a Protocol Error (§3.8.2.1.2).
+                    ensure!(
+                        sub_id.is_none(),
+                        DecodeError::ProtocolViolation("Subscription Identifier included more than once")
+                    );
                     let val = utils::decode_variable_length_cursor(prop_src)?;
-                    sub_id = Some(NonZeroU32::new(val).ok_or(DecodeError::MalformedPacket("invalid encoding"))?);
+                    sub_id =
+                        Some(NonZeroU32::new(val).ok_or(DecodeError::ProtocolViolation("Subscription Identifier 0"))?);
                 }
                 pt::USER => user_properties.push(UserProperty::decode(prop_src)?),
                 _ => return Err(DecodeError::MalformedPacket("unknown property or reason code")),
@@ -266,10 +271,10 @@ impl Subscribe {
             topic_filters.push((topic, opts));
         }
 
-        // [MQTT-3.8.3-2] SUBSCRIBE payload must contain at least one Topic Filter
+        // [MQTT-3.8.3-2]: a SUBSCRIBE without a Topic Filter is a Protocol Error.
         ensure!(
             !topic_filters.is_empty(),
-            DecodeError::MalformedPacket("invalid encoding")
+            DecodeError::ProtocolViolation("SUBSCRIBE without a Topic Filter")
         );
 
         Ok(Self {
@@ -318,10 +323,10 @@ impl Unsubscribe {
             topic_filters.push(decode_non_empty_topic(src)?);
         }
 
-        // [MQTT-3.10.3-2] UNSUBSCRIBE payload must contain at least one Topic Filter
+        // [MQTT-3.10.3-2]: an UNSUBSCRIBE without a Topic Filter is a Protocol Error.
         ensure!(
             !topic_filters.is_empty(),
-            DecodeError::MalformedPacket("invalid encoding")
+            DecodeError::ProtocolViolation("UNSUBSCRIBE without a Topic Filter")
         );
 
         Ok(Self {
@@ -534,6 +539,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::codec::v5::ToReasonCode;
 
     /// Only codes of 0x80 or above refuse an unsubscribe; 0x11 says the subscription is gone.
     #[test]
@@ -558,37 +564,45 @@ mod tests {
     }
 
     #[rstest]
-    // [MQTT-3.8.3-2] / [MQTT-3.10.3-2] payload must contain at least one Topic Filter
-    #[case::subscribe_empty_topic_filters(SubscribeFamily::Subscribe, vec![0x12, 0x34, 0x00])]
-    #[case::unsubscribe_empty_topic_filters(SubscribeFamily::Unsubscribe, vec![0x12, 0x34, 0x00])]
+    // [MQTT-3.8.3-2] / [MQTT-3.10.3-2]: at least one Topic Filter, else a Protocol Error
+    #[case::subscribe_empty_topic_filters(SubscribeFamily::Subscribe, vec![0x12, 0x34, 0x00], 0x82)]
+    #[case::unsubscribe_empty_topic_filters(SubscribeFamily::Unsubscribe, vec![0x12, 0x34, 0x00], 0x82)]
+    // A Subscription Identifier twice, or 0, is a Protocol Error (§3.8.2.1.2)
+    #[case::subscription_identifier_twice(
+        SubscribeFamily::Subscribe,
+        vec![0x12, 0x34, 0x04, 0x0B, 0x01, 0x0B, 0x02, 0x00, 0x01, b't', 0x00],
+        0x82
+    )]
+    #[case::subscription_identifier_zero(
+        SubscribeFamily::Subscribe,
+        vec![0x12, 0x34, 0x02, 0x0B, 0x00, 0x00, 0x01, b't', 0x00],
+        0x82
+    )]
     // [MQTT-3.8.3-1] / [MQTT-3.10.3-1] Topic Filters must be UTF-8 Encoded Strings
-    #[case::subscribe_invalid_utf8_topic_filter(SubscribeFamily::Subscribe, vec![0x12, 0x34, 0x00, 0x00, 0x02, 0xC0, 0x80, 0x00])]
-    #[case::unsubscribe_invalid_utf8_topic_filter(SubscribeFamily::Unsubscribe, vec![0x12, 0x34, 0x00, 0x00, 0x02, 0xC0, 0x80])]
+    #[case::subscribe_invalid_utf8_topic_filter(SubscribeFamily::Subscribe, vec![0x12, 0x34, 0x00, 0x00, 0x02, 0xC0, 0x80, 0x00], 0x81)]
+    #[case::unsubscribe_invalid_utf8_topic_filter(SubscribeFamily::Unsubscribe, vec![0x12, 0x34, 0x00, 0x00, 0x02, 0xC0, 0x80], 0x81)]
     // A Topic Filter is at least one character long (§4.7.3)
-    #[case::subscribe_empty_topic_filter_string(SubscribeFamily::Subscribe, vec![0x12, 0x34, 0x00, 0x00, 0x00])]
+    #[case::subscribe_empty_topic_filter_string(SubscribeFamily::Subscribe, vec![0x12, 0x34, 0x00, 0x00, 0x00], 0x81)]
     // SUBACK / UNSUBACK carry one reason code per Topic Filter, so at least one
-    #[case::suback_empty_reason_codes(SubscribeFamily::SubscribeAck, vec![0x12, 0x34, 0x00])]
-    #[case::unsuback_empty_reason_codes(SubscribeFamily::UnsubscribeAck, vec![0x12, 0x34, 0x00])]
+    #[case::suback_empty_reason_codes(SubscribeFamily::SubscribeAck, vec![0x12, 0x34, 0x00], 0x81)]
+    #[case::unsuback_empty_reason_codes(SubscribeFamily::UnsubscribeAck, vec![0x12, 0x34, 0x00], 0x81)]
     // Reason code 0x7F is not a defined SUBACK/UNSUBACK reason
-    #[case::suback_invalid_reason_code(SubscribeFamily::SubscribeAck, vec![0x12, 0x34, 0x00, 0x7F])]
-    #[case::unsuback_invalid_reason_code(SubscribeFamily::UnsubscribeAck, vec![0x12, 0x34, 0x00, 0x7F])]
-    fn subscribe_family_decode_rejects_malformed_packet(#[case] target: SubscribeFamily, #[case] wire: Vec<u8>) {
+    #[case::suback_invalid_reason_code(SubscribeFamily::SubscribeAck, vec![0x12, 0x34, 0x00, 0x7F], 0x81)]
+    #[case::unsuback_invalid_reason_code(SubscribeFamily::UnsubscribeAck, vec![0x12, 0x34, 0x00, 0x7F], 0x81)]
+    fn subscribe_family_decode_rejects_bad_packets(
+        #[case] target: SubscribeFamily,
+        #[case] wire: Vec<u8>,
+        #[case] reason: u8,
+    ) {
         let mut src = Bytes::from(wire);
-        let rejected_as_malformed = match target {
-            SubscribeFamily::Subscribe => {
-                matches!(Subscribe::decode(&mut src), Err(DecodeError::MalformedPacket(_)))
-            }
-            SubscribeFamily::Unsubscribe => {
-                matches!(Unsubscribe::decode(&mut src), Err(DecodeError::MalformedPacket(_)))
-            }
-            SubscribeFamily::SubscribeAck => {
-                matches!(SubscribeAck::decode(&mut src), Err(DecodeError::MalformedPacket(_)))
-            }
-            SubscribeFamily::UnsubscribeAck => {
-                matches!(UnsubscribeAck::decode(&mut src), Err(DecodeError::MalformedPacket(_)))
-            }
-        };
-        assert!(rejected_as_malformed);
+        let error = match target {
+            SubscribeFamily::Subscribe => Subscribe::decode(&mut src).map(drop),
+            SubscribeFamily::Unsubscribe => Unsubscribe::decode(&mut src).map(drop),
+            SubscribeFamily::SubscribeAck => SubscribeAck::decode(&mut src).map(drop),
+            SubscribeFamily::UnsubscribeAck => UnsubscribeAck::decode(&mut src).map(drop),
+        }
+        .expect_err("rejected");
+        assert_eq!(u8::from(error.to_reason_code()), reason, "{error:?}");
     }
 
     #[test]
