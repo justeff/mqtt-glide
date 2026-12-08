@@ -2306,6 +2306,24 @@ async fn a_broker_disconnect_wins_over_the_write_error_it_caused() {
     assert!(command_rx.is_some(), "the command receiver goes back to the driver");
 }
 
+/// Once the driver is gone, `shutdown()` returns at once and needs no Tokio timer: it can be
+/// called from a runtime without one, as before it waited for the driver.
+#[test]
+fn shutdown_of_a_finished_driver_needs_no_timer() {
+    let (tx, _rx) = mpsc::channel::<InboundMessage>(1);
+    let (client, connection, _phase) = connect(
+        crate::test_util::options_for(1),
+        static_test_credentials(),
+        NoReconnect,
+        tx,
+        NoopLifecycle,
+    )
+    .expect("connect wiring");
+    drop(connection);
+    let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+    runtime.block_on(client.shutdown());
+}
+
 /// The filters of each SUBSCRIBE, and whether an UNSUBSCRIBE was then unanswered.
 type UnsubscribeRaceLog = Arc<std::sync::Mutex<Vec<(Vec<String>, bool)>>>;
 

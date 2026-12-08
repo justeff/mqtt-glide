@@ -533,6 +533,8 @@ pub struct MqttClient {
     link_up: Arc<AtomicBool>,
     /// [`ConnectOptions::fail_fast_when_disconnected`].
     fail_fast_when_disconnected: bool,
+    /// [`ConnectOptions::graceful_disconnect_timeout`] plus [`SHUTDOWN_WAIT_GRACE`].
+    shutdown_wait: Duration,
     /// Session phase watch (the same one [`connect`] returns), for [`Self::session_phase`].
     phase: watch::Receiver<SessionPhase>,
     /// For [`Self::refused_subscriptions`].
@@ -581,10 +583,16 @@ impl Drop for Handles {
     }
 }
 
+/// Time [`MqttClient::shutdown`] gives the driver after the drain budget to write DISCONNECT
+/// and close the connection.
+const SHUTDOWN_WAIT_GRACE: Duration = Duration::from_secs(1);
+
 /// The [`ConnectOptions`] a client handle needs after the options moved into the driver.
 struct ClientOptions {
     ack_timeout: Duration,
     fail_fast_when_disconnected: bool,
+    /// How long [`MqttClient::shutdown`] waits for the driver to finish.
+    shutdown_wait: Duration,
 }
 
 /// State the driver shares with every client handle.
@@ -615,6 +623,7 @@ impl MqttClient {
             connected: shared.connected,
             link_up: shared.link_up,
             fail_fast_when_disconnected: options.fail_fast_when_disconnected,
+            shutdown_wait: options.shutdown_wait,
             phase: shared.phase,
             refused: shared.refused,
             router: shared.router,
@@ -1195,6 +1204,13 @@ impl MqttClient {
         await_ack(left, self.ack_timeout, reply_rx, AckKind::Unsubscribe).await
     }
 
+    /// The signal of [`Self::shutdown`], without waiting for the driver.
+    pub(crate) fn request_shutdown(&self) {
+        // Signalled via tokens, not the command channel, so a full channel cannot delay it.
+        self.handles.shutting_down.store(true, Ordering::Release);
+        self.handles.shut_down();
+    }
+
     /// Requests graceful shutdown of the connection driver.
     ///
     /// From this call on, every client command fails with [`ClientError::ShuttingDown`]. An
@@ -1210,13 +1226,24 @@ impl MqttClient {
     /// Only this discards the Will (DISCONNECT 0x00); dropping the last handle ends the
     /// connection the same way but has the broker publish it.
     ///
-    /// Returns once shutdown is requested, not when the driver finished; await the
-    /// [`Connection::run`] handle (or watch the session phase) for that. Connect / backoff
-    /// phases stop at once.
+    /// Returns when the driver has finished: DISCONNECT sent and the connection closed, or at
+    /// once from the connect and backoff phases. It waits no longer than the drain budget
+    /// plus one second, so a driver that is not running (a [`Connection::run`] never
+    /// spawned) or an `InboundSink` that awaits this call cannot make it hang; the drain then
+    /// goes on without the caller. Every clone may call it; all of them wait. Like the other
+    /// awaited calls it needs a Tokio runtime with the time driver, unless the driver has
+    /// finished already.
     pub async fn shutdown(&self) {
-        // Signalled via tokens, not the command channel, so a full channel cannot delay it.
-        self.handles.shutting_down.store(true, Ordering::Release);
-        self.handles.shut_down();
+        self.request_shutdown();
+        // The driver holds the only sender of the phase watch: it closes when `run` returns
+        // (after joining the session tasks) or its future is dropped.
+        let mut phase = self.phase.clone();
+        // Gone already: nothing to wait for, and no timer needed.
+        if phase.has_changed().is_err() {
+            return;
+        }
+        let finished = async { while phase.changed().await.is_ok() {} };
+        let _ = timeout(self.shutdown_wait, finished).await;
     }
 
     /// Whether [`Self::shutdown`] was called.
@@ -1392,6 +1419,7 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     let ack_deadlines = AckDeadlines::default();
     let client_options = ClientOptions {
         ack_timeout: options.ack_timeout,
+        shutdown_wait: options.graceful_disconnect_timeout.saturating_add(SHUTDOWN_WAIT_GRACE),
         fail_fast_when_disconnected: options.fail_fast_when_disconnected,
     };
 
@@ -3261,6 +3289,40 @@ mod tests {
             .expect("publish enqueued before shutdown must complete on its PUBACK");
         let _ = timeout(Duration::from_secs(3), run).await.expect("driver stops");
         assert_eq!(recorded_at_least(&events, 3).await, ["publish", "puback", "disconnect"]);
+    }
+
+    /// `shutdown().await` returns once the driver has finished: the drain done, DISCONNECT
+    /// sent and the driver gone, so a program may end right after it.
+    #[tokio::test]
+    async fn shutdown_returns_when_the_driver_has_finished() {
+        let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let port = spawn_drain_broker(0, Duration::from_millis(100), false, Arc::clone(&events)).await;
+        let (client, _rx, run) = start(client_options(port)).await;
+
+        let completion = client
+            .try_start_publish(Publish::new("t/drain", "x").qos(QoS::AtLeastOnce))
+            .expect("enqueue");
+        client.shutdown().await;
+        assert!(client.session_phase().has_changed().is_err(), "the driver has finished");
+        let answered = futures_util::FutureExt::now_or_never(completion.wait()).expect("answered during the drain");
+        answered.expect("acknowledged");
+        assert_eq!(recorded_at_least(&events, 3).await, ["publish", "puback", "disconnect"]);
+        let _ = run.await;
+    }
+
+    /// A driver that never runs cannot keep `shutdown()` waiting longer than the drain budget
+    /// plus the grace.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_does_not_wait_for_a_driver_that_never_runs() {
+        let url = BrokerUrl::parse("mqtt://127.0.0.1:9").expect("url");
+        let options = ConnectOptions::new(url).graceful_disconnect_timeout(Duration::from_secs(2));
+        let (tx, _rx) = flume::bounded::<InboundMessage>(1);
+        let (client, _connection, _phase) =
+            connect(options, AnonymousCredentials, NoReconnect, tx, NoopLifecycle).expect("connect");
+
+        let started = tokio::time::Instant::now();
+        client.shutdown().await;
+        assert_eq!(started.elapsed(), Duration::from_secs(2) + SHUTDOWN_WAIT_GRACE);
     }
 
     /// Inbound messages the broker sends while the client drains reach the app instead of

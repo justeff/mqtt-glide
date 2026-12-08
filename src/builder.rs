@@ -317,8 +317,7 @@ struct ShutdownUnlessReturned(Option<MqttClient>);
 impl Drop for ShutdownUnlessReturned {
     fn drop(&mut self) {
         if let Some(client) = self.0.take() {
-            // Only sets the shutdown signals; never pending.
-            let _ = futures_util::FutureExt::now_or_never(client.shutdown());
+            client.request_shutdown();
         }
     }
 }
