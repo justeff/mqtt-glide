@@ -488,11 +488,12 @@ mod tests {
 
     #[test]
     fn build_connect_maps_will_message() {
-        let options = sample_options()
-            .will("status/offline", "dead")
-            .will_qos(QoS::AtLeastOnce)
-            .will_retain(true)
-            .will_delay_interval(10);
+        let options = sample_options().will(
+            WillMessage::new("status/offline", "dead")
+                .qos(QoS::AtLeastOnce)
+                .retain(true)
+                .will_delay_interval(10),
+        );
         let will = options.will_message.clone().expect("will set");
         validate_will_message(&will).expect("valid will");
         assert_eq!(will.qos, QoS::AtLeastOnce);

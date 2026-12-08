@@ -1475,6 +1475,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::WillMessage;
     use crate::ack::PublishError;
     use crate::codec::{
         ConnectAck, DecodedFrame, InboundMessage, Packet, PublishAck, PublishMessage, QoS, SubscribeAck,
@@ -1548,7 +1549,7 @@ mod tests {
     #[test]
     fn connect_rejects_invalid_will_message_before_dial() {
         let url = BrokerUrl::parse("mqtt://127.0.0.1:9").expect("url");
-        let options = ConnectOptions::new(url).will("wild/+/card", "x");
+        let options = ConnectOptions::new(url).will(WillMessage::new("wild/+/card", "x"));
         let (tx, _rx) = flume::bounded(1);
         let err = connect(options, AnonymousCredentials, NoReconnect, tx, NoopLifecycle)
             .expect_err("wildcard will topic must fail before dial");

@@ -19,7 +19,7 @@ use mqtt_glide::codec::{ConnectAck, DecodedFrame, Packet, PublishDelivery, Subsc
 use mqtt_glide::{
     AuthError, ClientId, ConnectAckReason, ConnectOptions, ConnectionOutcome, DEFAULT_MAX_PACKET_SIZE,
     DisconnectReason, InboundMessage, NoopLifecycle, ProtocolError, Publish, PublishMessage, QoS, SessionPhase,
-    StandardReconnectPolicy, connect,
+    StandardReconnectPolicy, WillMessage, connect,
 };
 use rstest::rstest;
 use tokio::net::TcpListener;
@@ -1025,7 +1025,7 @@ async fn shutdown_during_resubscribe_sends_disconnect() {
     .await;
 
     let options = local_options(port, "will")
-        .will("status/will", "died")
+        .will(WillMessage::new("status/will", "died"))
         .ack_timeout(Duration::from_secs(10));
     let (tx, _rx) = mpsc::channel(4);
     let started = TestClient::connected(options, static_credentials(), quick_retry(), tx).await;
@@ -1221,7 +1221,7 @@ async fn shutdown_before_the_connack_sends_disconnect() {
     })
     .await;
 
-    let options = local_options(port, "will-before-connack").will("status/will", "died");
+    let options = local_options(port, "will-before-connack").will(WillMessage::new("status/will", "died"));
     let (tx, _rx) = mpsc::channel(4);
     let started = TestClient::spawn(options, static_credentials(), NoReconnect, tx);
     timeout(Duration::from_secs(5), connect_seen_rx)
@@ -1265,7 +1265,7 @@ async fn shutdown_racing_the_connack_sends_disconnect() {
     .await;
 
     let shared = Arc::new(std::sync::OnceLock::new());
-    let options = local_options(port, "will-at-connack").will("status/will", "died");
+    let options = local_options(port, "will-at-connack").will(WillMessage::new("status/will", "died"));
     let (tx, _rx) = mpsc::channel::<InboundMessage>(4);
     let (client, connection, _phase) = connect(
         options,

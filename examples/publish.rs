@@ -12,7 +12,7 @@
 
 use std::num::NonZeroUsize;
 
-use mqtt_glide::{ClientBuilder, Publish, PublishProperties, QoS, shared_filter};
+use mqtt_glide::{ClientBuilder, Publish, PublishProperties, QoS, WillMessage, shared_filter};
 use tokio::sync::mpsc;
 
 #[tokio::main(flavor = "current_thread")]
@@ -22,9 +22,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client = ClientBuilder::new(&broker)?
         // Graceful `shutdown()` → Normal DISCONNECT → broker deletes the Will.
-        .will("demo/glide/lwt", "offline")
-        .will_qos(QoS::AtLeastOnce)
-        .will_retain(true)
+        .will(
+            WillMessage::new("demo/glide/lwt", "offline")
+                .qos(QoS::AtLeastOnce)
+                .retain(true),
+        )
         .inbound_sink(tx)
         .connect()
         .await?;

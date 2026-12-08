@@ -5,7 +5,7 @@ use std::time::Duration;
 use mqtt_glide::testing::{FaultProxy, PubAck, TestBroker};
 use mqtt_glide::{
     AppError, ClientBuilder, ConnectError, Delivery, InboundMessage, MqttClient, Publish, QoS, StandardReconnectPolicy,
-    Subscription,
+    Subscription, WillMessage,
 };
 use mqtt_glide::{ConnectAckReason, PublishAckReason, SubscribeAckReason, TransportError};
 use tokio::sync::mpsc;
@@ -194,7 +194,7 @@ async fn a_dropped_client_reconnects_resubscribes_and_its_will_goes_out() {
         .expect("url")
         .client_id("device")
         .expect("client id")
-        .will("status/device", "offline")
+        .will(WillMessage::new("status/device", "offline"))
         .inbound_sink(tx)
         .reconnect(StandardReconnectPolicy::backoff(
             Duration::from_millis(20),
@@ -228,7 +228,7 @@ async fn device_with_a_will(broker: &TestBroker) -> (MqttClient, mpsc::Receiver<
         .expect("url")
         .client_id("device")
         .expect("client id")
-        .will("status/device", "offline")
+        .will(WillMessage::new("status/device", "offline"))
         .inbound_sink(tx)
         .connect()
         .await

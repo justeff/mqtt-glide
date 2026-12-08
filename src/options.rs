@@ -8,7 +8,7 @@ use std::time::Duration;
 use nonzero_ext::nonzero;
 
 use crate::auth::{Authenticator, SharedAuthenticator};
-use crate::codec::{QoS, WillMessage};
+use crate::codec::WillMessage;
 use crate::tls::TlsConfig;
 use crate::util::{BrokerUrl, ClientId, HttpProxy};
 
@@ -521,51 +521,11 @@ impl ConnectOptions {
         self
     }
 
-    /// Sets the Will Message for CONNECT (§3.1.2.5).
-    ///
-    /// Builds [`WillMessage`] internally with defaults: QoS 0, retain `false`. Chain
-    /// [`Self::will_qos`] / [`Self::will_retain`] (and other `will_*` helpers) as needed.
-    /// Topic Name / QoS rules are enforced at [`crate::connect`] /
-    /// [`crate::ClientBuilder::connect`] time.
-    ///
-    /// For a pre-built [`WillMessage`], use [`Self::will_message`].
-    pub fn will(mut self, topic: impl Into<bytestring::ByteString>, payload: impl Into<bytes::Bytes>) -> Self {
-        self.will_message = Some(WillMessage::new(topic, payload));
-        self
-    }
-
-    /// Sets Will QoS on an existing Will (§3.1.2.6). No-op if [`Self::will`] was not called.
-    ///
-    /// Default when unset: [`QoS::AtMostOnce`]. QoS 2 is rejected at connect.
-    pub fn will_qos(mut self, qos: QoS) -> Self {
-        if let Some(will) = self.will_message.as_mut() {
-            will.qos = qos;
-        }
-        self
-    }
-
-    /// Sets Will Retain on an existing Will (§3.1.2.7). No-op if [`Self::will`] was not called.
-    ///
-    /// Default when unset: `false`.
-    pub fn will_retain(mut self, retain: bool) -> Self {
-        if let Some(will) = self.will_message.as_mut() {
-            will.retain = retain;
-        }
-        self
-    }
-
-    /// Sets Will Delay Interval in seconds on an existing Will (§3.1.3.2.2); `0` omits it (no
-    /// delay).
-    ///
-    /// No-op if [`Self::will`] was not called. Only meaningful with non-zero Session Expiry.
-    pub fn will_delay_interval(mut self, seconds: u32) -> Self {
-        self.will_message = self.will_message.map(|will| will.will_delay_interval(seconds));
-        self
-    }
-
-    /// Replaces the Will Message with a pre-built [`WillMessage`] (power path), or clears it with [`None`].
-    pub fn will_message(mut self, will_message: Option<WillMessage>) -> Self {
-        self.will_message = will_message;
+    /// Sets the Will Message the broker publishes when the connection ends without a
+    /// DISCONNECT (§3.1.2.5), e.g. `WillMessage::new(topic, payload).qos(QoS::AtLeastOnce)`.
+    /// Topic Name and QoS rules are checked at [`crate::connect`] / [`crate::ClientBuilder::connect`].
+    pub fn will(mut self, will: WillMessage) -> Self {
+        self.will_message = Some(will);
         self
     }
 }
@@ -573,6 +533,7 @@ impl ConnectOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::QoS;
 
     /// [`ConnectOptions::new`] must apply every documented default, and each named
     /// constant must match the values asserted below (including the 2 s graceful
@@ -637,10 +598,11 @@ mod tests {
     #[test]
     fn will_fluent_sets_defaults_and_overrides() {
         let url = BrokerUrl::parse("mqtt://broker.example").expect("valid url");
-        let options = ConnectOptions::new(url)
-            .will("status/offline", "gone")
-            .will_qos(QoS::AtLeastOnce)
-            .will_retain(true);
+        let options = ConnectOptions::new(url).will(
+            WillMessage::new("status/offline", "gone")
+                .qos(QoS::AtLeastOnce)
+                .retain(true),
+        );
         let will = options.will_message.expect("will");
         assert_eq!(&*will.topic, "status/offline");
         assert_eq!(will.payload.as_ref(), b"gone");
@@ -648,7 +610,10 @@ mod tests {
         assert!(will.retain);
 
         let url = BrokerUrl::parse("mqtt://broker.example").expect("valid url");
-        let will = ConnectOptions::new(url).will("t", "p").will_message.expect("will");
+        let will = ConnectOptions::new(url)
+            .will(WillMessage::new("t", "p"))
+            .will_message
+            .expect("will");
         assert_eq!(will.qos, QoS::AtMostOnce);
         assert!(!will.retain);
     }
