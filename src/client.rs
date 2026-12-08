@@ -711,8 +711,9 @@ impl MqttClient {
     /// - [`ClientError::Auth`]: the authenticator failed, or the broker refused the client
     ///   (DISCONNECT 0x87 Not authorized, or 0x8C Bad authentication method as
     ///   [`AuthError::BadAuthenticationMethod`](crate::AuthError::BadAuthenticationMethod)). The connection was
-    ///   closed, unless [`Authenticator::start`](crate::Authenticator::start) failed (nothing
-    ///   was sent then); the client reconnects per its [`ReconnectPolicy`] and authenticates anew.
+    ///   closed, unless [`Authenticator::start`](crate::Authenticator::start) failed or its
+    ///   AUTH would exceed the broker's Maximum Packet Size (nothing was sent then); the
+    ///   client reconnects per its [`ReconnectPolicy`] and authenticates anew.
     /// - [`ClientError::Timeout`]: the broker did not answer an AUTH within
     ///   [`ConnectOptions::ack_timeout`]; the connection was closed.
     /// - [`ClientError::ConnectionLost`]: the connection ended otherwise during the exchange.
