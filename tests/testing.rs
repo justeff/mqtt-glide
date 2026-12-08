@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use mqtt_glide::testing::{FaultProxy, PubAck, TestBroker};
+use mqtt_glide::bytes::Bytes;
+use mqtt_glide::testing::{AuthStep, FaultProxy, PubAck, TestBroker};
 use mqtt_glide::{
     ClientBuilder, ClientError, ConnectError, Delivery, InboundMessage, MqttClient, Publish, QoS,
     StandardReconnectPolicy, Subscription, WillMessage,
@@ -1245,6 +1246,216 @@ async fn the_broker_keeps_to_the_clients_receive_maximum() {
     assert!(next_frame().await.is_none(), "still two unacknowledged");
 }
 
+/// A raw MQTT 5 connection to `broker`, for what the client never does.
+struct Raw {
+    read: tokio_util::codec::FramedRead<tokio::net::tcp::OwnedReadHalf, mqtt_glide::codec::V5Codec>,
+    write: tokio_util::codec::FramedWrite<tokio::net::tcp::OwnedWriteHalf, mqtt_glide::codec::V5Codec>,
+}
+
+impl Raw {
+    async fn connect(
+        broker: &TestBroker,
+        connect: mqtt_glide::codec::Connect,
+    ) -> (Self, mqtt_glide::codec::ConnectAck) {
+        use mqtt_glide::codec::{DecodedFrame, Packet};
+
+        let mut raw = Self::open(broker, connect).await;
+        match raw.next().await {
+            Some(DecodedFrame::Control(Packet::ConnectAck(ack))) => (raw, *ack),
+            other => panic!("expected CONNACK, got {other:?}"),
+        }
+    }
+
+    /// Sends `connect` and leaves the answer unread.
+    async fn open(broker: &TestBroker, connect: mqtt_glide::codec::Connect) -> Self {
+        use mqtt_glide::codec::{Packet, V5Codec};
+
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", broker.port()))
+            .await
+            .expect("connect");
+        let (read, write) = stream.into_split();
+        let mut raw = Self {
+            read: tokio_util::codec::FramedRead::new(read, V5Codec::with_max_packet_size(0)),
+            write: tokio_util::codec::FramedWrite::new(write, V5Codec::with_max_packet_size(0)),
+        };
+        raw.send(Packet::Connect(Box::new(connect))).await;
+        raw
+    }
+
+    /// The next frame within 300 ms.
+    async fn next(&mut self) -> Option<mqtt_glide::codec::DecodedFrame> {
+        use futures_util::StreamExt;
+
+        tokio::time::timeout(Duration::from_millis(300), self.read.next())
+            .await
+            .ok()
+            .flatten()
+            .map(|frame| frame.expect("decode").0)
+    }
+
+    async fn send(&mut self, packet: mqtt_glide::codec::Packet) {
+        use futures_util::SinkExt;
+
+        self.write.send(packet).await.expect("send");
+    }
+
+    async fn subscribe_qos1(&mut self, filter: &str) {
+        use mqtt_glide::SubscriptionOptions;
+        use mqtt_glide::codec::{DecodedFrame, Packet, Subscribe};
+
+        self.send(Packet::Subscribe(Subscribe {
+            packet_id: std::num::NonZeroU16::MIN,
+            id: None,
+            user_properties: Vec::new(),
+            topic_filters: vec![(
+                filter.into(),
+                SubscriptionOptions {
+                    qos: QoS::AtLeastOnce,
+                    ..SubscriptionOptions::default()
+                },
+            )],
+        }))
+        .await;
+        assert!(matches!(
+            self.next().await,
+            Some(DecodedFrame::Control(Packet::SubscribeAck(_)))
+        ));
+    }
+
+    /// The payloads of the PUBLISHes that come before a quiet 300 ms, with their Packet
+    /// Identifiers and DUP flags.
+    async fn publishes(&mut self) -> Vec<(std::num::NonZeroU16, bool, String)> {
+        let mut seen = Vec::new();
+        while let Some(mqtt_glide::codec::DecodedFrame::Publish(publish)) = self.next().await {
+            seen.push((
+                publish.meta.packet_id.expect("QoS 1"),
+                publish.meta.dup,
+                String::from_utf8_lossy(&publish.message.payload).into_owned(),
+            ));
+        }
+        seen
+    }
+}
+
+/// A resumed session's unacknowledged deliveries go out again within the new connection's
+/// Receive Maximum and Maximum Packet Size: one that no longer fits is dropped as a new one
+/// would be.
+#[tokio::test]
+async fn a_resumed_session_replays_within_the_new_limits() {
+    use std::num::{NonZeroU16, NonZeroU32};
+
+    use mqtt_glide::codec::{Connect, Packet, PublishAck};
+
+    let broker = TestBroker::start().await.expect("broker");
+    let first = Connect {
+        clean_start: true,
+        client_id: "resumer".into(),
+        session_expiry_interval: 60,
+        ..Connect::default()
+    };
+    let (mut raw, _) = Raw::connect(&broker, first).await;
+    raw.subscribe_qos1("replay/#").await;
+    for payload in ["0".to_owned(), "1".to_owned(), "x".repeat(200), "3".to_owned()] {
+        broker.publish(Publish::new("replay/t", payload).qos(QoS::AtLeastOnce));
+    }
+    assert_eq!(raw.publishes().await.len(), 4, "all four delivered, none acknowledged");
+    drop(raw);
+    assert!(
+        broker.wait_for_connects(1, Duration::from_secs(1)).await,
+        "the broker saw the first connection"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let again = Connect {
+        clean_start: false,
+        client_id: "resumer".into(),
+        session_expiry_interval: 60,
+        receive_max: NonZeroU16::new(2),
+        max_packet_size: NonZeroU32::new(100),
+        ..Connect::default()
+    };
+    let (mut raw, ack) = Raw::connect(&broker, again).await;
+    assert!(ack.session_present);
+    let replayed = raw.publishes().await;
+    let payloads: Vec<_> = replayed
+        .iter()
+        .map(|(_, dup, payload)| (*dup, payload.as_str()))
+        .collect();
+    assert_eq!(payloads, [(true, "0"), (true, "1")], "two, the Receive Maximum");
+    raw.send(Packet::PublishAck(PublishAck {
+        packet_id: replayed[0].0,
+        ..PublishAck::default()
+    }))
+    .await;
+    let rest: Vec<_> = raw
+        .publishes()
+        .await
+        .into_iter()
+        .map(|(_, dup, payload)| (dup, payload))
+        .collect();
+    assert_eq!(rest, [(true, "3".to_owned())], "the large one no longer fits");
+}
+
+/// The broker keeps to the client's Maximum Packet Size from the CONNECT on: an AUTH
+/// challenge too large for it is not sent.
+#[tokio::test]
+async fn an_auth_challenge_keeps_to_the_clients_maximum_packet_size() {
+    use mqtt_glide::codec::{Connect, DecodedFrame, Packet};
+
+    let broker = TestBroker::start().await.expect("broker");
+    broker.enhanced_auth("m", |_| AuthStep::Continue(Bytes::from(vec![b'x'; 64])));
+    let connect = Connect {
+        clean_start: true,
+        auth_method: Some("m".into()),
+        max_packet_size: std::num::NonZeroU32::new(32),
+        ..Connect::default()
+    };
+    let mut raw = Raw::open(&broker, connect).await;
+    let frame = raw.next().await;
+    assert!(
+        !matches!(frame, Some(DecodedFrame::Control(Packet::Auth(_)))),
+        "{frame:?}"
+    );
+}
+
+/// A PUBACK's Reason String is left out when it would take the PUBACK past the client's
+/// Maximum Packet Size ([MQTT-3.4.2-2]).
+#[tokio::test]
+async fn a_puback_keeps_to_the_clients_maximum_packet_size() {
+    use std::num::{NonZeroU16, NonZeroU32};
+
+    use mqtt_glide::PublishMessage;
+    use mqtt_glide::codec::{Connect, DecodedFrame, Packet, PublishDelivery, encode_publish};
+    use mqtt_glide::testing::PubAck;
+    use tokio::io::AsyncWriteExt;
+
+    let broker = TestBroker::start().await.expect("broker");
+    broker.ack_publishes(|_| PubAck::new(PublishAckReason::Success).reason_string("x".repeat(200)));
+    let connect = Connect {
+        clean_start: true,
+        client_id: "small".into(),
+        max_packet_size: NonZeroU32::new(64),
+        ..Connect::default()
+    };
+    let (mut raw, _) = Raw::connect(&broker, connect).await;
+    let delivery = PublishDelivery {
+        dup: false,
+        retain: false,
+        qos: QoS::AtLeastOnce,
+        packet_id: NonZeroU16::new(5),
+    };
+    let mut wire = bytes::BytesMut::new();
+    encode_publish(&PublishMessage::new("small/t", "x"), delivery, 0, &mut wire).expect("encode");
+    raw.write.get_mut().write_all(&wire).await.expect("PUBLISH");
+    match raw.next().await {
+        Some(DecodedFrame::Control(Packet::PublishAck(ack))) => {
+            assert_eq!(ack.packet_id.get(), 5);
+            assert_eq!(ack.reason_string, None);
+        }
+        other => panic!("expected the PUBACK, got {other:?}"),
+    }
+}
+
 /// A broker that keeps to a small Receive Maximum is never taken for one past it, however
 /// slowly the application reads: every message arrives, the connection stays.
 #[tokio::test]
@@ -1504,4 +1715,137 @@ async fn shutdown_after_a_reconnect_ends_the_new_connection() {
         ended,
         SessionPhase::Disconnected(ConnectionOutcome::Shutdown(ShutdownError::Requested))
     );
+}
+
+/// A device with `will`, as `id`, resuming a session of `expiry` seconds.
+async fn device_with(broker: &TestBroker, id: &str, will: WillMessage, expiry: u32) -> MqttClient {
+    let (tx, _rx) = mpsc::channel(16);
+    ClientBuilder::new(broker.url())
+        .expect("url")
+        .client_id(id)
+        .expect("client id")
+        .will(will)
+        .inbound_sink(tx)
+        .reconnect(mqtt_glide::NoReconnect)
+        .options(|options| options.clean_start(false).session_expiry(expiry))
+        .connect()
+        .await
+        .expect("connect")
+}
+
+/// A connection taken over by another with the same Client Identifier ends without
+/// DISCONNECT 0x00, so its Will is published (§3.1.4, §3.1.2.5).
+#[tokio::test]
+async fn a_taken_over_connection_publishes_its_will() {
+    let broker = TestBroker::start().await.expect("broker");
+    let (observer, mut observer_rx) = client(&broker.url(), "observer").await;
+    observer
+        .subscribe([("status/#", QoS::AtMostOnce)])
+        .await
+        .expect("subscribe");
+    let _first = device_with(&broker, "device", WillMessage::new("status/device", "offline"), 0).await;
+    let _second = device_with(&broker, "device", WillMessage::new("status/device", "offline"), 0).await;
+    let will = next(&mut observer_rx).await;
+    assert_eq!(&will.payload[..], b"offline");
+}
+
+/// A Will Delay Interval holds the Will back (§3.1.2.5): published once it passed, and not at
+/// all when the client resumes its session before ([MQTT-3.1.3-9]).
+#[tokio::test]
+async fn a_will_delay_holds_the_will_back_until_the_client_returns() {
+    let broker = TestBroker::start().await.expect("broker");
+    let (observer, mut observer_rx) = client(&broker.url(), "observer").await;
+    observer
+        .subscribe([("status/#", QoS::AtMostOnce)])
+        .await
+        .expect("subscribe");
+    let delayed = |topic: &'static str| WillMessage::new(topic, "offline").will_delay_interval(1);
+
+    let _late = device_with(&broker, "late", delayed("status/late"), 60).await;
+    // From a thread outside the runtime, as a test may drive the broker.
+    let dropped = std::thread::scope(|scope| scope.spawn(|| broker.drop_client("late")).join());
+    assert!(dropped.expect("no panic"));
+    let early = tokio::time::timeout(Duration::from_millis(500), observer_rx.recv()).await;
+    assert!(early.is_err(), "not before the delay: {early:?}");
+    assert_eq!(&*next(&mut observer_rx).await.topic, "status/late");
+
+    let _back = device_with(&broker, "back", delayed("status/back"), 60).await;
+    assert!(broker.drop_client("back"));
+    let _resumed = device_with(&broker, "back", delayed("status/back"), 60).await;
+    let none = tokio::time::timeout(Duration::from_millis(1500), observer_rx.recv()).await;
+    assert!(none.is_err(), "the resumed session cancelled it: {none:?}");
+}
+
+/// The broker never sends a client a packet above the Maximum Packet Size it announced
+/// ([MQTT-3.1.2-24]): a message too large for it is dropped as if delivered, not resent.
+#[tokio::test]
+async fn a_message_too_large_for_the_client_is_not_sent_to_it() {
+    let broker = TestBroker::start().await.expect("broker");
+    let (tx, mut rx) = mpsc::channel(16);
+    let small = ClientBuilder::new(broker.url())
+        .expect("url")
+        .client_id("small")
+        .expect("client id")
+        .inbound_sink(tx)
+        .options(|options| options.max_packet_size(std::num::NonZeroU32::new(256).expect("nz")))
+        .connect()
+        .await
+        .expect("connect");
+    small.subscribe([("big/#", QoS::AtLeastOnce)]).await.expect("subscribe");
+    broker.publish(Publish::new("big/one", vec![0u8; 1024]).qos(QoS::AtLeastOnce));
+    broker.publish(Publish::new("big/two", "fits").qos(QoS::AtLeastOnce));
+    assert_eq!(&next(&mut rx).await.payload[..], b"fits");
+    assert_eq!(broker.connect_count(), 1, "the client did not have to reconnect");
+}
+
+/// The broker does not offer Subscription Identifiers, which its deliveries never carry:
+/// `subscribe_with_id` is refused as against any broker without them.
+#[tokio::test]
+async fn subscription_identifiers_are_not_offered() {
+    let broker = TestBroker::start().await.expect("broker");
+    let (app, _rx) = client(&broker.url(), "app").await;
+    let refused = app
+        .subscribe_with_id(7, [("tagged/#", QoS::AtMostOnce)])
+        .await
+        .expect_err("not offered");
+    assert!(matches!(refused, ClientError::Invalid(_)), "{refused:?}");
+}
+
+/// Only DISCONNECT 0x00 discards the Will ([MQTT-3.14.4-3]): a client that leaves with an
+/// error reason (0x80, as after a failed re-authentication) has its Will published.
+#[tokio::test]
+async fn a_disconnect_with_an_error_reason_publishes_the_will() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let broker = TestBroker::start().await.expect("broker");
+    let (observer, mut observer_rx) = client(&broker.url(), "observer").await;
+    observer
+        .subscribe([("status/#", QoS::AtMostOnce)])
+        .await
+        .expect("subscribe");
+
+    let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", broker.port()))
+        .await
+        .expect("connect");
+    #[rustfmt::skip]
+    let connect: &[u8] = &[
+        0x10, 31,
+        0x00, 0x04, b'M', b'Q', b'T', b'T', 0x05,
+        0x06, // Will Flag, Clean Start
+        0x00, 0x3C, 0x00, // Keep Alive 60 s, no properties
+        0x00, 0x01, b'w', // Client Identifier
+        0x00, // no Will properties
+        0x00, 0x08, b's', b't', b'a', b't', b'u', b's', b'/', b'w',
+        0x00, 0x04, b'g', b'o', b'n', b'e',
+    ];
+    raw.write_all(connect).await.expect("CONNECT");
+    let mut connack = [0u8; 2];
+    raw.read_exact(&mut connack).await.expect("CONNACK");
+    assert_eq!(connack[0], 0x20);
+    let mut rest = vec![0u8; usize::from(connack[1])];
+    raw.read_exact(&mut rest).await.expect("CONNACK body");
+    raw.write_all(&[0xE0, 0x01, 0x80]).await.expect("DISCONNECT 0x80");
+
+    let will = next(&mut observer_rx).await;
+    assert_eq!((&*will.topic, &will.payload[..]), ("status/w", &b"gone"[..]));
 }

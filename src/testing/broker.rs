@@ -60,11 +60,6 @@ impl PubAck {
             .push(UserProperty::from((name.into(), value.into())));
         self
     }
-
-    /// Whether the broker keeps the message (reason code below 0x80).
-    fn accepts(&self) -> bool {
-        u8::from(self.reason) < 0x80
-    }
 }
 
 type AckFn = Arc<dyn Fn(&ReceivedPublish) -> PubAck + Send + Sync>;
@@ -129,11 +124,13 @@ pub struct TestBroker {
     accept_task: JoinHandle<()>,
 }
 
-#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
-    /// Woken whenever a publish is recorded or a client connects.
+    /// Woken whenever a publish is recorded, a client connects, or its subscriptions change.
     changed: Notify,
+    /// The broker's runtime: `drop_client` may be called from outside it, and a delayed Will
+    /// still needs its timer.
+    runtime: tokio::runtime::Handle,
 }
 
 #[derive(Default)]
@@ -159,6 +156,65 @@ struct State {
     session_expiry: Option<u32>,
     /// Enhanced authentication: the method it accepts and how it answers.
     enhanced_auth: Option<(ByteString, AuthFn)>,
+    /// Wills waiting out their Will Delay Interval, by Client Identifier.
+    pending_wills: HashMap<String, PendingWill>,
+    /// The last [`PendingWill::generation`] given out.
+    will_generation: u64,
+}
+
+/// The Will of a connection that ended without DISCONNECT 0x00.
+struct LostWill {
+    client_id: String,
+    will: WillMessage,
+    /// Seconds until it is published: the Will Delay Interval, or less if the session ends
+    /// first (§3.1.2.5).
+    delay: u32,
+}
+
+/// A [`LostWill`] waiting out its delay.
+struct PendingWill {
+    will: WillMessage,
+    task: JoinHandle<()>,
+    /// Tells this Will from a later one of the same client, which its timer must not take.
+    generation: u64,
+}
+
+/// Holds `lost` back for its delay unless a new connection resumes the session first
+/// ([MQTT-3.1.3-9]); returns it when it has none, to be routed once the lock is released.
+/// Under the lock that ended the connection: a resuming CONNECT finds the Will held.
+fn hold_will(shared: &Arc<Shared>, state: &mut State, lost: LostWill) -> Option<WillMessage> {
+    if lost.delay == 0 {
+        return Some(lost.will);
+    }
+    state.will_generation += 1;
+    let generation = state.will_generation;
+    let task = shared.runtime.spawn({
+        let shared = Arc::clone(shared);
+        let client_id = lost.client_id.clone();
+        async move {
+            tokio::time::sleep(Duration::from_secs(u64::from(lost.delay))).await;
+            let pending = {
+                let mut state = lock(&shared);
+                let ours = state
+                    .pending_wills
+                    .get(&client_id)
+                    .is_some_and(|pending| pending.generation == generation);
+                ours.then(|| state.pending_wills.remove(&client_id)).flatten()
+            };
+            if let Some(pending) = pending {
+                route(&shared, None, will_delivery(pending.will));
+            }
+        }
+    });
+    let held = PendingWill {
+        will: lost.will,
+        task,
+        generation,
+    };
+    if let Some(replaced) = state.pending_wills.insert(lost.client_id, held) {
+        replaced.task.abort();
+    }
+    None
 }
 
 struct Conn {
@@ -169,11 +225,16 @@ struct Conn {
     task: Option<JoinHandle<()>>,
     /// QoS 1 deliveries to this client not yet acknowledged, in send order.
     unacked: Vec<(NonZeroU16, Delivery)>,
+    /// Those of `unacked` a resumed session has yet to send again, in order: they wait for
+    /// room in the Receive Maximum like new ones.
+    replay: std::collections::VecDeque<NonZeroU16>,
     /// The client's Receive Maximum: at most this many in `unacked` ([MQTT-3.3.4-9]).
     receive_max: usize,
     /// QoS 1 deliveries waiting for a PUBACK to make room, in order.
     waiting: std::collections::VecDeque<Delivery>,
     next_packet_id: u16,
+    /// The client's Maximum Packet Size from CONNECT; 0: none.
+    max_packet_size: u32,
     /// Session Expiry Interval from CONNECT (or a later DISCONNECT); 0 ends the session with
     /// the connection.
     session_expiry: u32,
@@ -205,9 +266,11 @@ impl Conn {
             will: None,
             task,
             unacked: Vec::new(),
+            replay: std::collections::VecDeque::new(),
             receive_max: usize::from(u16::MAX),
             waiting: std::collections::VecDeque::new(),
             next_packet_id: 0,
+            max_packet_size: 0,
             session_expiry: 0,
         }
     }
@@ -222,9 +285,12 @@ impl Conn {
         self.send(delivery);
     }
 
-    /// A PUBACK for `packet_id`: frees its slot and sends what waited for one.
+    /// A PUBACK for `packet_id`: frees its slot and sends what waited for one, the replay of
+    /// a resumed session first.
     fn acknowledged(&mut self, packet_id: NonZeroU16) {
         self.unacked.retain(|(id, _)| *id != packet_id);
+        self.replay.retain(|id| *id != packet_id);
+        self.send_replay();
         while self.unacked.len() < self.receive_max
             && let Some(delivery) = self.waiting.pop_front()
         {
@@ -232,7 +298,42 @@ impl Conn {
         }
     }
 
+    /// Takes over the unacknowledged deliveries of a resumed session and sends them again with
+    /// their Packet Identifiers and DUP, in order, as far as the Receive Maximum allows
+    /// ([MQTT-4.4.0-1], [MQTT-3.3.4-9]).
+    fn resume(&mut self, unacked: Vec<(NonZeroU16, Delivery)>) {
+        self.replay = unacked.iter().map(|(id, _)| *id).collect();
+        self.unacked = unacked;
+        self.send_replay();
+    }
+
+    fn send_replay(&mut self) {
+        while self.unacked.len() - self.replay.len() < self.receive_max
+            && let Some(packet_id) = self.replay.pop_front()
+        {
+            let Some(index) = self.unacked.iter().position(|(id, _)| *id == packet_id) else {
+                continue;
+            };
+            let delivery = self.unacked[index].1.clone();
+            if !fits(&delivery, self.max_packet_size) {
+                // Fitted the last connection's Maximum Packet Size, not this one's: dropped as
+                // if sent, as a new one would be.
+                self.unacked.remove(index);
+                continue;
+            }
+            let _ = self.tx.send(Outgoing::Publish {
+                delivery,
+                packet_id: Some(packet_id),
+                dup: true,
+            });
+        }
+    }
+
     fn send(&mut self, delivery: Delivery) {
+        // Too large for the client: dropped as if sent ([MQTT-3.1.2-25]), so not resent either.
+        if !fits(&delivery, self.max_packet_size) {
+            return;
+        }
         let packet_id = (delivery.qos != QoS::AtMostOnce).then(|| {
             loop {
                 self.next_packet_id = self.next_packet_id.checked_add(1).unwrap_or(1);
@@ -274,15 +375,19 @@ impl Conn {
 }
 
 impl State {
-    /// Removes connection `id`, keeping its session; returns its Will and task.
-    fn end_connection(&mut self, id: u64) -> Option<(Option<WillMessage>, Option<JoinHandle<()>>)> {
+    /// Removes connection `id`, keeping its session; returns its task and its Will.
+    fn end_connection(&mut self, id: u64) -> Option<(Option<JoinHandle<()>>, Option<LostWill>)> {
         let mut conn = self.connections.remove(&id)?;
-        let will = conn.will.take();
+        let will = conn.will.take().map(|will| LostWill {
+            client_id: conn.client_id.clone(),
+            delay: will.will_delay_interval.unwrap_or(0).min(conn.session_expiry),
+            will,
+        });
         let task = conn.task.take();
         if let Some((client_id, session)) = conn.into_session(tokio::time::Instant::now()) {
             self.sessions.insert(client_id, session);
         }
-        Some((will, task))
+        Some((task, will))
     }
 }
 
@@ -311,6 +416,9 @@ enum Outgoing {
         packet_id: Option<NonZeroU16>,
         dup: bool,
     },
+    /// The client's Maximum Packet Size (0: none): the codec leaves out optional properties
+    /// that would exceed it ([MQTT-3.1.2-25]).
+    Limit(u32),
     Close,
 }
 
@@ -323,27 +431,24 @@ impl TestBroker {
     pub async fn start() -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            state: Mutex::default(),
+            changed: Notify::new(),
+            runtime: tokio::runtime::Handle::current(),
+        });
         let accept_task = tokio::spawn({
             let shared = Arc::clone(&shared);
             async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     let _ = stream.set_nodelay(true);
-                    let id = {
-                        let mut state = lock(&shared);
-                        state.next_connection += 1;
-                        state.next_connection
-                    };
-                    let task = tokio::spawn(serve(Arc::clone(&shared), id, stream));
-                    // The connection registers itself on CONNECT; keep the task to abort it.
+                    // Registered with its task before it runs, so dropping the connections
+                    // aborts it also while it waits for the CONNECT; the CONNECT fills it in.
                     let mut state = lock(&shared);
-                    match state.connections.get_mut(&id) {
-                        Some(conn) => conn.task = Some(task),
-                        None => {
-                            let conn = Conn::new(String::new(), mpsc::unbounded_channel().0, Some(task));
-                            state.connections.insert(id, conn);
-                        }
-                    }
+                    state.next_connection += 1;
+                    let id = state.next_connection;
+                    let task = tokio::spawn(serve(Arc::clone(&shared), id, stream));
+                    let conn = Conn::new(String::new(), mpsc::unbounded_channel().0, Some(task));
+                    state.connections.insert(id, conn);
                 }
             }
         });
@@ -380,19 +485,9 @@ impl TestBroker {
     /// Waits until clients have published at least `count` messages or `timeout` passes, and
     /// returns what arrived by then (possibly fewer than `count`).
     pub async fn wait_for_publishes(&self, count: usize, timeout: Duration) -> Vec<ReceivedPublish> {
-        let deadline = crate::util::deadline_after(timeout);
-        loop {
-            let changed = self.shared.changed.notified();
-            {
-                let state = lock(&self.shared);
-                if state.received.len() >= count {
-                    return state.received.clone();
-                }
-            }
-            if tokio::time::timeout_at(deadline, changed).await.is_err() {
-                return self.received();
-            }
-        }
+        self.wait_until(timeout, || lock(&self.shared).received.len() >= count)
+            .await;
+        self.received()
     }
 
     /// Client Identifiers of the clients connected right now.
@@ -416,16 +511,7 @@ impl TestBroker {
     /// Waits until at least `count` CONNECTs were accepted or `timeout` passes; returns whether
     /// they were.
     pub async fn wait_for_connects(&self, count: usize, timeout: Duration) -> bool {
-        let deadline = crate::util::deadline_after(timeout);
-        loop {
-            let changed = self.shared.changed.notified();
-            if self.connect_count() >= count {
-                return true;
-            }
-            if tokio::time::timeout_at(deadline, changed).await.is_err() {
-                return self.connect_count() >= count;
-            }
-        }
+        self.wait_until(timeout, || self.connect_count() >= count).await
     }
 
     /// Topic Filters `client_id` is subscribed to right now (shared ones with their
@@ -449,14 +535,23 @@ impl TestBroker {
     /// before [`publish`](Self::publish) so the message does not go out before the code under
     /// test has subscribed, also after a reconnect.
     pub async fn wait_for_subscription(&self, client_id: &str, filter: &str, timeout: Duration) -> bool {
+        self.wait_until(timeout, || {
+            self.subscriptions(client_id).iter().any(|sub| sub == filter)
+        })
+        .await
+    }
+
+    /// Waits until `done` holds or `timeout` passes; returns whether it holds.
+    async fn wait_until(&self, timeout: Duration, done: impl Fn() -> bool) -> bool {
         let deadline = crate::util::deadline_after(timeout);
         loop {
+            // Registered before the check, so a change in between still wakes this wait.
             let changed = self.shared.changed.notified();
-            if self.subscriptions(client_id).iter().any(|sub| sub == filter) {
+            if done() {
                 return true;
             }
             if tokio::time::timeout_at(deadline, changed).await.is_err() {
-                return self.subscriptions(client_id).iter().any(|sub| sub == filter);
+                return done();
             }
         }
     }
@@ -546,10 +641,16 @@ impl TestBroker {
                 .iter()
                 .filter(|id| state.connections.get(id).is_some_and(|conn| !conn.client_id.is_empty()))
                 .count();
-            let dropped: Vec<_> = ids.iter().filter_map(|id| state.end_connection(*id)).collect();
+            let mut dropped = Vec::new();
+            for id in ids {
+                if let Some((task, will)) = state.end_connection(id) {
+                    let now = will.and_then(|will| hold_will(&self.shared, &mut state, will));
+                    dropped.push((task, now));
+                }
+            }
             (count, dropped)
         };
-        for (will, task) in dropped {
+        for (task, will) in dropped {
             if let Some(task) = task {
                 task.abort();
             }
@@ -631,6 +732,9 @@ impl Drop for TestBroker {
                 task.abort();
             }
         }
+        for (_, pending) in state.pending_wills.drain() {
+            pending.task.abort();
+        }
     }
 }
 
@@ -671,30 +775,23 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
         return;
     };
     let (tx, rx) = mpsc::unbounded_channel();
-    let writer = tokio::spawn(write_loop(write, rx));
-
-    let refuse = lock(&shared).refuse_with;
-    if let Some(reason) = refuse {
-        let _ = tx.send(Outgoing::Packet(Packet::ConnectAck(Box::new(ConnectAck {
-            reason_code: reason,
-            ..ConnectAck::default()
-        }))));
-        let _ = tx.send(Outgoing::Close);
-        let _ = writer.await;
-        unregister(&shared, id);
-        return;
-    }
+    let mut writer = AbortOnDrop(tokio::spawn(write_loop(write, rx)));
+    // The client's limit holds from its CONNECT on, for AUTH challenges and a refusal too.
+    let max_packet_size = connect.max_packet_size.map_or(0, std::num::NonZeroU32::get);
+    let _ = tx.send(Outgoing::Limit(max_packet_size));
 
     let assigned = connect.client_id.is_empty().then(|| format!("test-broker-{id}"));
     let client_id = assigned.clone().unwrap_or_else(|| connect.client_id.to_string());
-    // Enhanced authentication before the CONNACK (§4.12).
-    let mut accepted_auth = None;
-    if let Some(method) = connect.auth_method.clone() {
-        let configured = lock(&shared).enhanced_auth.clone();
-        let refusal = match configured.filter(|(accepted, _)| *accepted == method) {
-            None => Some(ConnectAckReason::BadAuthenticationMethod),
-            Some((_, answer)) => {
-                match authenticate_connect(
+    // A refusal set on the broker wins; then enhanced authentication before the CONNACK (§4.12).
+    let refuse_with = lock(&shared).refuse_with;
+    let accepted = match (refuse_with, connect.auth_method.clone()) {
+        (Some(reason), _) => Err(reason),
+        (None, None) => Ok(None),
+        (None, Some(method)) => {
+            let configured = lock(&shared).enhanced_auth.clone();
+            match configured.filter(|(accepted, _)| *accepted == method) {
+                None => Err(ConnectAckReason::BadAuthenticationMethod),
+                Some((_, answer)) => authenticate_connect(
                     &answer,
                     &method,
                     &client_id,
@@ -703,30 +800,30 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                     &mut frames,
                 )
                 .await
-                {
-                    Ok(data) => {
-                        accepted_auth = Some((method, data));
-                        None
-                    }
-                    Err(reason) => Some(reason),
-                }
+                .map(|data| Some((method, data))),
             }
-        };
-        if let Some(reason) = refusal {
+        }
+    };
+    let (auth_method, auth_data) = match accepted {
+        Ok(auth) => auth.map_or((None, None), |(method, data)| (Some(method), data)),
+        Err(reason) => {
             let _ = tx.send(Outgoing::Packet(Packet::ConnectAck(Box::new(ConnectAck {
                 reason_code: reason,
                 ..ConnectAck::default()
             }))));
             let _ = tx.send(Outgoing::Close);
-            let _ = writer.await;
+            let _ = (&mut writer.0).await;
             unregister(&shared, id);
             return;
         }
-    }
-    let (auth_method, auth_data) = accepted_auth.map_or((None, None), |(method, data)| (Some(method), data));
-    {
+    };
+    let wills_now = {
         let mut state = lock(&shared);
-        let task = state.connections.remove(&id).and_then(|mut conn| conn.task.take());
+        // No placeholder: the connection was dropped while its CONNECT was read.
+        let Some(mut placeholder) = state.connections.remove(&id) else {
+            return;
+        };
+        let task = placeholder.task.take();
         // A new connection with the same Client Identifier takes the session over (§3.1.4).
         let taken_over: Vec<u64> = state
             .connections
@@ -734,6 +831,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
             .filter(|(_, conn)| conn.client_id == client_id)
             .map(|(other, _)| *other)
             .collect();
+        let mut lost_wills = Vec::new();
         for other in taken_over {
             if let Some(conn) = state.connections.get(&other) {
                 let _ = conn.tx.send(Outgoing::Packet(Packet::Disconnect(Disconnect::new(
@@ -741,12 +839,27 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                 ))));
                 let _ = conn.tx.send(Outgoing::Close);
             }
-            // Its Will is not published: the client is still there (§3.1.4).
-            state.end_connection(other);
+            lost_wills.extend(state.end_connection(other).and_then(|(_, will)| will));
         }
         // Clean Start discards a kept session; otherwise an unexpired one resumes (§3.1.2.4).
         let kept = state.sessions.remove(&client_id);
         let resumed = kept.filter(|session| !connect.clean_start && !session.expired(tokio::time::Instant::now()));
+        // The Will of the connection taken over (§3.1.4), or one still delayed from a lost
+        // connection: published now, unless it has a delay and this connection resumes the
+        // session, which cancels it ([MQTT-3.1.3-9]); a new session ends the old one first.
+        if let Some(pending) = state.pending_wills.remove(&client_id) {
+            pending.task.abort();
+            lost_wills.push(LostWill {
+                client_id: client_id.clone(),
+                will: pending.will,
+                delay: 1,
+            });
+        }
+        let wills_now: Vec<_> = lost_wills
+            .into_iter()
+            .filter(|lost| lost.delay == 0 || resumed.is_none())
+            .map(|lost| lost.will)
+            .collect();
         let mut conn = Conn::new(client_id.clone(), tx.clone(), task);
         conn.will = connect.will_message.clone();
         let session_expiry = state.session_expiry;
@@ -754,6 +867,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
         conn.receive_max = connect
             .receive_max
             .map_or(usize::from(u16::MAX), |max| usize::from(max.get()));
+        conn.max_packet_size = max_packet_size;
         let _ = tx.send(Outgoing::Packet(Packet::ConnectAck(Box::new(ConnectAck {
             session_present: resumed.is_some(),
             max_qos: QoS::AtLeastOnce,
@@ -764,27 +878,25 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
             auth_method: auth_method.clone(),
             auth_data,
             session_expiry_interval: session_expiry,
+            // Delivered messages never carry them (see the module documentation).
+            subscription_identifiers_available: false,
             ..ConnectAck::default()
         }))));
         if let Some(session) = resumed {
             conn.subscriptions = session.subscriptions;
             conn.next_packet_id = session.next_packet_id;
-            // Unacknowledged deliveries again with their Packet Identifiers and DUP, in
-            // order, then what queued up meanwhile ([MQTT-4.4.0-1]).
-            conn.unacked = session.unacked;
-            for (packet_id, delivery) in &conn.unacked {
-                let _ = tx.send(Outgoing::Publish {
-                    delivery: delivery.clone(),
-                    packet_id: Some(*packet_id),
-                    dup: true,
-                });
-            }
+            // Unacknowledged deliveries again, then what queued up meanwhile.
+            conn.resume(session.unacked);
             for delivery in session.queued {
                 conn.deliver(delivery);
             }
         }
         state.connections.insert(id, conn);
         state.connects += 1;
+        wills_now
+    };
+    for will in wills_now {
+        route(&shared, None, will_delivery(will));
     }
     shared.changed.notify_waiters();
 
@@ -796,22 +908,16 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                 // What the broker could not forward, a control character in the topic for one
                 // (§1.5.4), ends the connection as at Mosquitto and HiveMQ: taken and then
                 // dropped, it would look delivered to the publisher.
-                let wire = PublishDelivery {
-                    dup: false,
-                    retain: packet.meta.retain,
-                    qos: packet.meta.qos,
-                    packet_id: packet.meta.packet_id,
-                };
-                if encode_publish(&packet.message, wire, 0, &mut BytesMut::new()).is_err() {
-                    let refusal = Disconnect::new(DisconnectReason::MalformedPacket);
-                    let _ = tx.send(Outgoing::Packet(Packet::Disconnect(refusal)));
-                    break;
-                }
                 let delivery = Delivery {
                     message: packet.message,
                     qos: packet.meta.qos,
                     retain: packet.meta.retain,
                 };
+                if !fits(&delivery, 0) {
+                    let refusal = Disconnect::new(DisconnectReason::MalformedPacket);
+                    let _ = tx.send(Outgoing::Packet(Packet::Disconnect(refusal)));
+                    break;
+                }
                 let received = ReceivedPublish {
                     client_id: client_id.clone(),
                     topic: delivery.message.topic.clone(),
@@ -821,28 +927,29 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                     dup: packet.meta.dup,
                     properties: delivery.message.properties.clone().into(),
                 };
-                if let Some(packet_id) = packet.meta.packet_id {
-                    let (answer, withhold) = {
-                        let state = lock(&shared);
-                        (state.ack_with.clone(), state.withhold_pubacks)
-                    };
+                let (answer, withhold) = {
+                    let state = lock(&shared);
+                    (state.ack_with.clone(), state.withhold_pubacks)
+                };
+                let ack = packet.meta.packet_id.map(|packet_id| {
                     let ack = answer.map_or_else(|| PubAck::new(PublishAckReason::Success), |answer| answer(&received));
-                    let accepted = ack.accepts();
-                    if !withhold {
-                        let _ = tx.send(Outgoing::Packet(Packet::PublishAck(PublishAck {
-                            packet_id,
-                            reason_code: ack.reason,
-                            reason_string: ack.reason_string,
-                            properties: ack.user_properties,
-                        })));
-                    }
-                    if !accepted {
-                        continue;
-                    }
+                    (packet_id, ack)
+                });
+                // Recorded and routed before the PUBACK: a client that saw it acknowledged
+                // finds it in `received()` and at the subscribers.
+                if ack.as_ref().is_none_or(|(_, ack)| ack.reason.is_success()) {
+                    lock(&shared).received.push(received);
+                    route(&shared, Some(id), delivery);
+                    shared.changed.notify_waiters();
                 }
-                lock(&shared).received.push(received);
-                route(&shared, Some(id), delivery);
-                shared.changed.notify_waiters();
+                if let Some((packet_id, ack)) = ack.filter(|_| !withhold) {
+                    let _ = tx.send(Outgoing::Packet(Packet::PublishAck(PublishAck {
+                        packet_id,
+                        reason_code: ack.reason,
+                        reason_string: ack.reason_string,
+                        properties: ack.user_properties,
+                    })));
+                }
             }
             DecodedFrame::Control(Packet::Subscribe(subscribe)) => {
                 let mut status = Vec::with_capacity(subscribe.topic_filters.len());
@@ -1009,7 +1116,9 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                 }
             }
             DecodedFrame::Control(Packet::Disconnect(disconnect)) => {
-                clean_disconnect = disconnect.reason_code != DisconnectReason::DisconnectWithWillMessage;
+                // Only Normal disconnection discards the Will ([MQTT-3.14.4-3]); any other
+                // reason, 0x04 and the error codes alike, keeps it.
+                clean_disconnect = disconnect.reason_code == DisconnectReason::NormalDisconnection;
                 // The client may change its Session Expiry Interval when it leaves (§3.14.2.2.2).
                 if let Some(expiry) = disconnect.session_expiry_interval
                     && let Some(conn) = lock(&shared).connections.get_mut(&id)
@@ -1024,13 +1133,15 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
 
     let will = {
         let mut state = lock(&shared);
-        state.end_connection(id).and_then(|(will, _)| will)
+        let lost = state.end_connection(id).and_then(|(_, will)| will);
+        lost.filter(|_| !clean_disconnect)
+            .and_then(|lost| hold_will(&shared, &mut state, lost))
     };
-    if let Some(will) = will.filter(|_| !clean_disconnect) {
-        route(&shared, Some(id), will_delivery(will));
+    if let Some(will) = will {
+        route(&shared, None, will_delivery(will));
     }
     let _ = tx.send(Outgoing::Close);
-    let _ = writer.await;
+    let _ = (&mut writer.0).await;
 }
 
 /// The CONNECT part of enhanced authentication: challenges until `answer` accepts (its
@@ -1079,6 +1190,28 @@ fn auth_packet(reason_code: AuthReasonCode, method: Option<ByteString>, data: Op
     })
 }
 
+/// Whether `delivery` can be encoded within `max_packet_size` (0: no limit beyond the
+/// protocol's): a client's Maximum Packet Size, or a topic the broker could not forward.
+fn fits(delivery: &Delivery, max_packet_size: u32) -> bool {
+    let wire = PublishDelivery {
+        dup: false,
+        retain: delivery.retain,
+        qos: delivery.qos,
+        packet_id: (delivery.qos != QoS::AtMostOnce).then_some(NonZeroU16::MAX),
+    };
+    encode_publish(&delivery.message, wire, max_packet_size, &mut BytesMut::new()).is_ok()
+}
+
+/// Aborts the writer when the connection's task ends early (aborted: a network cut sends
+/// nothing more, not what is still queued).
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 fn unregister(shared: &Shared, id: u64) {
     lock(shared).connections.remove(&id);
 }
@@ -1089,6 +1222,10 @@ async fn write_loop(mut write: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<O
     while let Some(outgoing) = rx.recv().await {
         buf.clear();
         let encoded = match outgoing {
+            Outgoing::Limit(max_packet_size) => {
+                codec.set_max_outbound_size(max_packet_size);
+                false
+            }
             Outgoing::Packet(packet) => codec.encode_packet(packet, &mut buf).is_ok(),
             Outgoing::Publish {
                 delivery,
@@ -1101,7 +1238,7 @@ async fn write_loop(mut write: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<O
                     qos: delivery.qos,
                     packet_id,
                 };
-                encode_publish(&delivery.message, wire, 0, &mut buf).is_ok()
+                encode_publish(&delivery.message, wire, codec.max_outbound_size(), &mut buf).is_ok()
             }
             Outgoing::Close => break,
         };

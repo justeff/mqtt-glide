@@ -2,7 +2,8 @@
 //!
 //! - [`TestBroker`]: a small in-process MQTT 5 broker on a local port, so code that uses an
 //!   [`MqttClient`](crate::MqttClient) can be tested without a container. It routes publishes
-//!   between its clients, keeps retained messages, publishes Wills, records everything clients
+//!   between its clients, keeps retained messages, publishes Wills (after their Will Delay
+//!   Interval, unless the client resumes its session first), records everything clients
 //!   publish, and lets a test refuse connections, answer publishes with a chosen PUBACK (or
 //!   reject them, or lose the PUBACKs) or drop every connection. A client that connects with
 //!   a Session Expiry Interval keeps its session across connections: subscriptions,
@@ -14,8 +15,8 @@
 //!   connects).
 //!
 //! The broker is for tests, not production: sessions live in memory only (gone with the
-//! broker), no checks of username and password, no QoS 2, and no Subscription Identifiers on delivered
-//! messages. Shared subscriptions deliver to their connected members only.
+//! broker), no checks of username and password, no QoS 2, and no Subscription Identifiers
+//! (its CONNACK says so). Shared subscriptions deliver to their connected members only.
 //!
 //! # Examples
 //!

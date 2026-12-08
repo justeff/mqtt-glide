@@ -79,12 +79,7 @@ impl FaultProxy {
                 // Taken now: a reset (or the proxy's drop) while dialing upstream must end this
                 // connection too.
                 let epoch = faults.epoch.load(Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let Ok(upstream) = TcpStream::connect(upstream).await else {
-                        return;
-                    };
-                    serve(client, upstream, faults, epoch).await;
-                });
+                tokio::spawn(serve(client, upstream, faults, epoch));
             }
         });
         Ok(Self {
@@ -155,38 +150,54 @@ impl Drop for FaultProxy {
     }
 }
 
-async fn serve(client: TcpStream, upstream: TcpStream, faults: Arc<Faults>, epoch: u64) {
+/// Dials `upstream` for `client` and forwards between them until either side closes (passed
+/// on as FIN), or [`FaultProxy::reset_all`] aborts them, also while dialing (RST towards the
+/// client).
+async fn serve(client: TcpStream, upstream: SocketAddr, faults: Arc<Faults>, epoch: u64) {
+    let reset = faults.reset.notified();
+    tokio::pin!(reset);
+    reset.as_mut().enable();
+    if faults.epoch.load(Ordering::SeqCst) != epoch {
+        return abort(client);
+    }
+    let upstream = tokio::select! {
+        dialed = TcpStream::connect(upstream) => match dialed {
+            Ok(upstream) => upstream,
+            Err(_) => return,
+        },
+        () = &mut reset => return abort(client),
+    };
     let _ = client.set_nodelay(true);
     let _ = upstream.set_nodelay(true);
-    // Linger 0 → dropping the socket sends RST instead of FIN, like a crashed peer.
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut upstream_read, mut upstream_write) = upstream.into_split();
+    let was_reset = tokio::select! {
+        () = &mut reset => true,
+        () = pump(&mut client_read, &mut upstream_write, &faults, &faults.slice_up) => false,
+        () = pump(&mut upstream_read, &mut client_write, &faults, &faults.slice_down) => false,
+    };
+    if was_reset {
+        if let Ok(client) = client_read.reunite(client_write) {
+            abort(client);
+        }
+    } else {
+        // A broker that closed after its last packet (a refused CONNACK, a DISCONNECT): the
+        // client reads all of it, then the close.
+        let _ = client_write.shutdown().await;
+    }
+}
+
+/// Drops `client` with RST instead of FIN, like a crashed peer.
+fn abort(client: TcpStream) {
     #[allow(
         deprecated,
         reason = "tokio deprecates set_linger for its blocking close; the RST is the point"
     )]
     let _ = client.set_linger(Some(Duration::ZERO));
-    let (client_read, client_write) = client.into_split();
-    let (upstream_read, upstream_write) = upstream.into_split();
-    let reset = faults.reset.notified();
-    tokio::pin!(reset);
-    reset.as_mut().enable();
-    if faults.epoch.load(Ordering::SeqCst) != epoch {
-        return;
-    }
-    tokio::select! {
-        () = &mut reset => {}
-        () = pump(client_read, upstream_write, Arc::clone(&faults), Direction::TowardsBroker) => {}
-        () = pump(upstream_read, client_write, Arc::clone(&faults), Direction::TowardsClient) => {}
-    }
-    // Dropping all four halves closes both sockets (RST towards the client).
 }
 
-#[derive(Clone, Copy)]
-enum Direction {
-    TowardsBroker,
-    TowardsClient,
-}
-
-async fn pump(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, faults: Arc<Faults>, direction: Direction) {
+/// Copies `from` to `to` under the faults, in chunks of `slice` bytes (0: as read).
+async fn pump(from: &mut OwnedReadHalf, to: &mut OwnedWriteHalf, faults: &Faults, slice: &AtomicUsize) {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         let read = match from.read(&mut buf).await {
@@ -200,10 +211,6 @@ async fn pump(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, faults: Arc<Fault
         if latency > 0 {
             tokio::time::sleep(Duration::from_millis(latency)).await;
         }
-        let slice = match direction {
-            Direction::TowardsBroker => &faults.slice_up,
-            Direction::TowardsClient => &faults.slice_down,
-        };
         let slice = match slice.load(Ordering::SeqCst) {
             0 => read,
             n => n,
