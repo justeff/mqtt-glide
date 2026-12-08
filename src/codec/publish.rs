@@ -185,8 +185,11 @@ impl std::fmt::Debug for Properties {
 /// Application PUBLISH message: topic, payload, and transferable v5 properties.
 #[derive(PartialEq, Eq, Clone)]
 pub struct PublishMessage {
+    /// Topic Name the message is published to.
     pub topic: ByteString,
+    /// Application payload.
     pub payload: Bytes,
+    /// PUBLISH properties that travel with the message.
     pub properties: Properties,
 }
 

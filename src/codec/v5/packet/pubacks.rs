@@ -66,14 +66,23 @@ pub struct PubRelComp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PublishAckReason {
+    /// The message is accepted.
     Success = 0,
+    /// The message is accepted, but no subscriber matches it.
     NoMatchingSubscribers = 16,
+    /// The broker refuses the message without saying why.
     UnspecifiedError = 128,
+    /// The broker refuses the message for a reason of its own.
     ImplementationSpecificError = 131,
+    /// The client may not publish to this topic.
     NotAuthorized = 135,
+    /// The broker does not accept the Topic Name.
     TopicNameInvalid = 144,
+    /// The Packet Identifier is already in use.
     PacketIdentifierInUse = 145,
+    /// An administrative quota is exceeded.
     QuotaExceeded = 151,
+    /// The payload does not match its Payload Format Indicator.
     PayloadFormatInvalid = 153,
 }
 

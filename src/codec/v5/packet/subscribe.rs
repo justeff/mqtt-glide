@@ -36,9 +36,13 @@ pub struct Subscribe {
 /// Encodes QoS, No Local, Retain As Published, and Retain Handling.
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub struct SubscriptionOptions {
+    /// Maximum QoS the broker may deliver with.
     pub qos: QoS,
+    /// No Local: the broker does not send the client's own publishes back to it.
     pub no_local: bool,
+    /// Retain As Published: forwarded messages keep their RETAIN flag.
     pub retain_as_published: bool,
+    /// Whether the broker sends retained messages on subscribing.
     pub retain_handling: RetainHandling,
 }
 
@@ -57,8 +61,11 @@ impl Default for SubscriptionOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum RetainHandling {
+    /// Send retained messages on every subscribe.
     AtSubscribe = 0,
+    /// Send retained messages only for a subscription that did not exist yet.
     AtSubscribeNew = 1,
+    /// Do not send retained messages on subscribing.
     NoAtSubscribe = 2,
 }
 
@@ -115,17 +122,29 @@ pub struct UnsubscribeAck {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SubscribeAckReason {
+    /// Subscribed; messages arrive with at most QoS 0.
     GrantedQos0 = 0,
+    /// Subscribed; messages arrive with at most QoS 1.
     GrantedQos1 = 1,
+    /// Subscribed; messages arrive with at most QoS 2.
     GrantedQos2 = 2,
+    /// The broker refuses the subscription without saying why.
     UnspecifiedError = 128,
+    /// The broker refuses the subscription for a reason of its own.
     ImplementationSpecificError = 131,
+    /// The client may not subscribe to this filter.
     NotAuthorized = 135,
+    /// The broker does not accept the Topic Filter.
     TopicFilterInvalid = 143,
+    /// The Packet Identifier is already in use.
     PacketIdentifierInUse = 145,
+    /// An administrative quota is exceeded.
     QuotaExceeded = 151,
+    /// The broker does not support Shared Subscriptions.
     SharedSubscriptionNotSupported = 158,
+    /// The broker does not support Subscription Identifiers.
     SubscriptionIdentifiersNotSupported = 161,
+    /// The broker does not support wildcards in Topic Filters.
     WildcardSubscriptionsNotSupported = 162,
 }
 
@@ -169,12 +188,19 @@ impl From<SubscribeAckReason> for u8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum UnsubscribeAckReason {
+    /// The subscription is deleted.
     Success = 0,
+    /// There was no such subscription.
     NoSubscriptionExisted = 17,
+    /// The broker refuses the unsubscribe without saying why.
     UnspecifiedError = 128,
+    /// The broker refuses the unsubscribe for a reason of its own.
     ImplementationSpecificError = 131,
+    /// The client may not unsubscribe from this filter.
     NotAuthorized = 135,
+    /// The broker does not accept the Topic Filter.
     TopicFilterInvalid = 143,
+    /// The Packet Identifier is already in use.
     PacketIdentifierInUse = 145,
 }
 
