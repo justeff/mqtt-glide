@@ -100,6 +100,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An HTTP proxy that sends interim 1xx responses before its `200` no longer fails the connection (RFC 9110 §15.2)
 - A `Requester` whose last clone is dropped without `close()` unsubscribes from its response topic in the background, so messages on it are no longer swallowed and the subscription is not restored on every reconnect. A `close()` and a new requester for the same topic no longer race to leave the new one unsubscribed, and a response counts only on the topic its request named
 - `TestBroker` follows the spec more closely: it publishes the Will of a connection taken over by another with the same Client Identifier or ended with a DISCONNECT other than 0x00, holds a Will back for its Will Delay Interval (cancelled when the client resumes its session), never sends a client a packet above its Maximum Packet Size, records and routes a publish before acknowledging it, no longer offers Subscription Identifiers it never delivers, and `drop_client` cuts the connection without sending what was still queued. `FaultProxy` passes a broker's close on as a close instead of a reset (so a refusal arrives whole), and `reset_all` also ends connections still being dialled upstream
+- `TestBroker` refuses a SUBSCRIBE with No Local on a shared subscription, a Protocol Error ([MQTT-3.8.3-4])
 
 ## [0.5.3] - 2026-11-30
 

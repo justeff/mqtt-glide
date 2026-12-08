@@ -259,6 +259,10 @@ impl Subscribe {
         while src.has_remaining() {
             let topic = decode_non_empty_topic(src)?;
             let opts = SubscriptionOptions::decode(src)?;
+            ensure!(
+                !(opts.no_local && crate::util::shared_filter::is_shared_subscription_filter(&topic)),
+                DecodeError::ProtocolViolation("No Local on a shared subscription") // [MQTT-3.8.3-4]
+            );
             topic_filters.push((topic, opts));
         }
 
@@ -593,6 +597,18 @@ mod tests {
         assert!(matches!(
             SubscriptionOptions::decode(&mut src),
             Err(DecodeError::MalformedPacket("invalid encoding"))
+        ));
+    }
+
+    #[test]
+    fn subscribe_decode_rejects_no_local_on_a_shared_filter() {
+        let filter = b"$share/g/t";
+        let mut wire = vec![0x12, 0x34, 0x00, 0x00, filter.len() as u8];
+        wire.extend_from_slice(filter);
+        wire.push(0b0000_0100);
+        assert!(matches!(
+            Subscribe::decode(&mut Bytes::from(wire)),
+            Err(DecodeError::ProtocolViolation(_))
         ));
     }
 

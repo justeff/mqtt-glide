@@ -762,11 +762,13 @@ fn arb_v5_subscribe() -> impl Strategy<Value = Subscribe> {
             topic_filters: filters
                 .into_iter()
                 .map(|(topic, qos, no_local, retain_as_published, retain_handling)| {
+                    let shared = topic.starts_with("$share/");
                     (
                         topic,
                         SubscriptionOptions {
                             qos,
-                            no_local,
+                            // A Protocol Error on a shared subscription ([MQTT-3.8.3-4]).
+                            no_local: no_local && !shared,
                             retain_as_published,
                             retain_handling,
                         },
