@@ -183,6 +183,19 @@ mod readme_doctests {}
 /// ```compile_fail
 /// let _ = mqtt_glide::SubscribeAckReason::GrantedQos1.is_granted();
 /// ```
+///
+/// `ConnectOptions` is set through its setters; its fields are the client's own:
+///
+/// ```compile_fail
+/// let options = mqtt_glide::ConnectOptions::new(mqtt_glide::BrokerUrl::parse("mqtt://localhost").unwrap());
+/// let _ = options.keep_alive;
+/// ```
+///
+/// ```
+/// let options = mqtt_glide::ConnectOptions::new(mqtt_glide::BrokerUrl::parse("mqtt://localhost").unwrap())
+///     .keep_alive(30);
+/// let _ = format!("{options:?}");
+/// ```
 #[cfg(doctest)]
 pub struct ApiGuards;
 

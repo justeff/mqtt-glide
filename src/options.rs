@@ -156,19 +156,17 @@ impl TcpKeepalive {
 
 /// Broker endpoint and session parameters for [`crate::connect`].
 ///
-/// Prefer the fluent setters to build. Fields are `pub` so the driver
-/// and callers can read values without `get_*` accessors; they are also writable
-/// (no extra validation beyond the field types).
+/// Built with the setters; a setting left unset keeps its default.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
     /// Parsed broker endpoint (host, port, TLS requirement).
-    pub broker_url: BrokerUrl,
+    pub(crate) broker_url: BrokerUrl,
     /// MQTT client identifier sent in CONNECT, if set.
-    pub client_id: Option<ClientId>,
+    pub(crate) client_id: Option<ClientId>,
     /// MQTT Keep Alive in seconds; 0: off.
-    pub keep_alive: u16,
+    pub(crate) keep_alive: u16,
     /// Client **Receive Maximum** (inbound QoS-1 pipelining window).
-    pub receive_maximum: NonZeroU16,
+    pub(crate) receive_maximum: NonZeroU16,
     /// MQTT v5 **Clean Start** flag.
     ///
     /// `false` asks the broker to resume a stored session. Within the process, unacknowledged
@@ -178,111 +176,59 @@ pub struct ConnectOptions {
     /// with the default 0 the broker ends the session on disconnect.
     /// Cross-process resume requires a stable [`ClientId`] (via [`ClientId::try_new`]).
     /// [`ClientId::from_prefix`] always mints a fresh UUID.
-    pub clean_start: bool,
+    pub(crate) clean_start: bool,
     /// **Session Expiry Interval** in seconds; 0: the session ends with the connection.
-    pub session_expiry: u32,
+    pub(crate) session_expiry: u32,
     /// Whether `TCP_NODELAY` is enabled on the underlying socket.
-    pub tcp_nodelay: bool,
-    /// Socket send buffer (`SO_SNDBUF`) in bytes, set before connecting. `None` (default)
-    /// keeps the operating system's default.
-    ///
-    /// On Linux a fixed size turns off the kernel's buffer autotuning for the socket, and the
-    /// kernel doubles the value and caps it at `net.core.wmem_max`. Set it only when the
-    /// default measurably limits throughput, for example on a link with a long round trip.
-    pub tcp_send_buffer_size: Option<NonZeroU32>,
-    /// Socket receive buffer (`SO_RCVBUF`) in bytes, set before connecting so the TCP window
-    /// scale is negotiated for it. `None` (default) keeps the operating system's default.
-    ///
-    /// On Linux a fixed size turns off receive buffer autotuning for the socket, and the
-    /// kernel doubles the value and caps it at `net.core.rmem_max`.
-    pub tcp_recv_buffer_size: Option<NonZeroU32>,
-    /// TCP keepalive probes on the socket. `None` (default) leaves them off: MQTT Keep Alive
-    /// already notices a dead peer, unless it is off ([`Self::keep_alive`] zero).
-    pub tcp_keepalive: Option<TcpKeepalive>,
+    pub(crate) tcp_nodelay: bool,
+    /// Socket send buffer (`SO_SNDBUF`) in bytes.
+    pub(crate) tcp_send_buffer_size: Option<NonZeroU32>,
+    /// Socket receive buffer (`SO_RCVBUF`) in bytes.
+    pub(crate) tcp_recv_buffer_size: Option<NonZeroU32>,
+    /// TCP keepalive probes on the socket.
+    pub(crate) tcp_keepalive: Option<TcpKeepalive>,
     /// TLS settings; set, they turn on TLS even for an `mqtt://` / `ws://` URL. `None` with an
     /// `mqtts://` / `wss://` URL means [`TlsConfig::system_roots`].
-    pub tls: Option<TlsConfig>,
+    pub(crate) tls: Option<TlsConfig>,
     /// Deadline for awaiting PUBACK / SUBACK / UNSUBACK ([`DEFAULT_ACK_TIMEOUT`] when unset).
-    pub ack_timeout: Duration,
+    pub(crate) ack_timeout: Duration,
     /// How long the broker may leave the oldest QoS 1 publish in flight, or a SUBSCRIBE or
     /// UNSUBSCRIBE, unanswered before the client ends the connection and reconnects (at least
     /// [`Self::ack_timeout`]; `None`: never). See [`Self::ack_stall_timeout`](Self::ack_stall_timeout()).
-    pub ack_stall_timeout: Option<Duration>,
+    pub(crate) ack_stall_timeout: Option<Duration>,
     /// Shared budget for TCP dial + optional TLS + waiting for CONNACK
     /// ([`DEFAULT_CONNECT_TIMEOUT`] when unset). Stage-specific timeout messages still apply.
-    pub connect_timeout: Duration,
+    pub(crate) connect_timeout: Duration,
     /// Budget for the [`crate::MqttClient::shutdown`] drain.
     ///
     /// Default: [`DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT`] (2 s). Caps sending queued commands,
     /// waiting for outbound `PUBACK`s while inbound is still delivered, the final inbound
     /// `PUBACK` flush and `DISCONNECT`, so shutdown cannot hang on a stalled broker or socket.
-    pub graceful_disconnect_timeout: Duration,
-    /// Bounded capacity of the application → write-task command channel.
-    ///
-    /// When full, awaited calls ([`crate::MqttClient::publish`], `send`, `subscribe`,
-    /// `unsubscribe`, `PublishWindow::push`) wait up to [`Self::ack_timeout`] for room, then
-    /// return [`crate::AppError::Backpressure`]; [`crate::MqttClient::try_start_publish`] fails at
-    /// once. This queue is independent of MQTT **Receive Maximum** (inbound QoS-1 pipelining)
-    /// and outbound publish inflight limits.
-    ///
-    /// Default: [`DEFAULT_COMMAND_CHANNEL_CAPACITY`] (32). Zero is rejected (`NonZeroUsize`).
-    pub command_channel_capacity: NonZeroUsize,
+    pub(crate) graceful_disconnect_timeout: Duration,
+    /// Capacity of the application → write-task command channel.
+    pub(crate) command_channel_capacity: NonZeroUsize,
     /// Optional Will Message published by the broker on abnormal disconnect (§3.1.2.5).
     ///
     /// Default `None` (no Will Flag). Validated when connecting: Topic Name rules, QoS 0|1 only.
     /// CONNACK Maximum QoS / Retain Available apply to later PUBLISH, not to this CONNECT field
     /// (the Will is already on the wire before CONNACK).
-    pub will_message: Option<WillMessage>,
+    pub(crate) will_message: Option<WillMessage>,
     /// Client **Maximum Packet Size** advertised in CONNECT and enforced on the inbound decoder
     /// ([MQTT-3.1.2-24]). Default: [`DEFAULT_MAX_PACKET_SIZE`] (1 MiB). Broker CONNACK limits
     /// still apply only to outbound encode.
-    pub max_packet_size: NonZeroU32,
-    /// Inbound **Topic Alias Maximum** advertised in CONNECT: how many Topic Aliases the
-    /// broker may use towards this client (§3.1.2.11.5). Default 0 (none). Aliases are
-    /// resolved before delivery, so the application always sees the full topic.
-    pub topic_alias_maximum: u16,
-    /// Outbound Topic Aliases this client uses at most, further capped by the broker's
-    /// CONNACK Topic Alias Maximum. Default 0 (off). The least recently used topic is
-    /// rebound when all are taken; worth it for long topics published often.
-    pub outbound_topic_aliases: u16,
-    /// Reject commands with [`crate::AppError::NotConnected`] while no connection is up
-    /// (connecting, reconnect backoff) instead of queueing them for the next connection.
-    /// Commands are taken from the CONNACK on, also while the subscriptions are being restored
-    /// and [`crate::MqttClient::is_connected`] is still `false`: they go out at once then.
-    ///
-    /// Default `false`: queueing is what a resumable session wants, and the caller's wait is
-    /// still bounded by [`Self::ack_timeout`]. Set it when a publish that cannot go out now is
-    /// worthless (live telemetry) or the application keeps its own buffer.
-    pub fail_fast_when_disconnected: bool,
-    /// Follow a broker's redirect (§4.11): a CONNACK or DISCONNECT with Reason Code 0x9C
-    /// (Use another server) or 0x9D (Server moved) and a Server Reference.
-    ///
-    /// When set, the next connection goes to the referenced server at once, whatever the
-    /// [`ReconnectPolicy`](crate::ReconnectPolicy) says; 0x9D keeps the new server for good,
-    /// 0x9C only for that connection. The reference's host and port replace the configured
-    /// ones; scheme, TLS and WebSocket path stay, and TLS verifies the new host's certificate.
-    /// After five redirects in a row (a session that ran for a minute before its redirect ends
-    /// the streak) the client stops following and leaves the next attempt to the reconnect
-    /// policy, towards the configured broker or the last 0x9D target.
-    ///
-    /// Default `false`: a redirect is then reported like any other refusal or disconnect (its
-    /// Server Reference is in the error text).
-    pub follow_server_redirects: bool,
-    /// Ask the broker for Response Information in CONNACK (§3.1.2.11.6): a topic prefix for
-    /// response topics, often one that only this client may subscribe to. The answer is
-    /// [`SessionParams::response_information`](crate::SessionParams::response_information);
-    /// a broker may send none.
-    ///
-    /// Default `false`.
-    pub request_response_information: bool,
-    /// Reach the broker through an HTTP proxy (`CONNECT` tunnel); see [`HttpProxy`].
-    ///
-    /// Default `None`: connect directly. Not read from `HTTP(S)_PROXY`; set it explicitly. A
-    /// proxy that refuses the tunnel ends the attempt with
-    /// [`TransportError::ProxyRefused`](crate::TransportError::ProxyRefused);
-    /// [`StandardReconnectPolicy`](crate::StandardReconnectPolicy) stops after three 407s in
-    /// a row, as the proxy credentials cannot change.
-    pub http_proxy: Option<HttpProxy>,
+    pub(crate) max_packet_size: NonZeroU32,
+    /// Inbound Topic Alias Maximum advertised in CONNECT.
+    pub(crate) topic_alias_maximum: u16,
+    /// Outbound Topic Aliases this client uses at most.
+    pub(crate) outbound_topic_aliases: u16,
+    /// Reject commands while no connection is up.
+    pub(crate) fail_fast_when_disconnected: bool,
+    /// Follow a broker's redirect (§4.11).
+    pub(crate) follow_server_redirects: bool,
+    /// Ask for Response Information in CONNACK.
+    pub(crate) request_response_information: bool,
+    /// HTTP proxy to reach the broker through.
+    pub(crate) http_proxy: Option<HttpProxy>,
     /// Enhanced authentication (§4.12); see [`Self::authenticator`]. Default `None`: CONNECT
     /// carries no Authentication Method.
     pub(crate) authenticator: Option<SharedAuthenticator>,
@@ -327,37 +273,71 @@ impl ConnectOptions {
         }
     }
 
-    /// Sets [`Self::topic_alias_maximum`] (inbound aliases the broker may use).
+    /// Inbound **Topic Alias Maximum** advertised in CONNECT: how many Topic Aliases the
+    /// broker may use towards this client (§3.1.2.11.5). Default 0 (none). Aliases are
+    /// resolved before delivery, so the application always sees the full topic.
     pub fn topic_alias_maximum(mut self, maximum: u16) -> Self {
         self.topic_alias_maximum = maximum;
         self
     }
 
-    /// Sets [`Self::outbound_topic_aliases`] (aliases this client may use when publishing).
+    /// Outbound Topic Aliases this client uses at most, further capped by the broker's
+    /// CONNACK Topic Alias Maximum. Default 0 (off). The least recently used topic is
+    /// rebound when all are taken; worth it for long topics published often.
     pub fn outbound_topic_aliases(mut self, count: u16) -> Self {
         self.outbound_topic_aliases = count;
         self
     }
 
-    /// Sets [`Self::fail_fast_when_disconnected`].
+    /// Reject commands with [`crate::AppError::NotConnected`] while no connection is up
+    /// (connecting, reconnect backoff) instead of queueing them for the next connection.
+    /// Commands are taken from the CONNACK on, also while the subscriptions are being restored
+    /// and [`crate::MqttClient::is_connected`] is still `false`: they go out at once then.
+    ///
+    /// Default `false`: queueing is what a resumable session wants, and the caller's wait is
+    /// still bounded by [`Self::ack_timeout`]. Set it when a publish that cannot go out now is
+    /// worthless (live telemetry) or the application keeps its own buffer.
     pub fn fail_fast_when_disconnected(mut self, fail_fast: bool) -> Self {
         self.fail_fast_when_disconnected = fail_fast;
         self
     }
 
-    /// Sets [`Self::follow_server_redirects`].
+    /// Follow a broker's redirect (§4.11): a CONNACK or DISCONNECT with Reason Code 0x9C
+    /// (Use another server) or 0x9D (Server moved) and a Server Reference.
+    ///
+    /// When set, the next connection goes to the referenced server at once, whatever the
+    /// [`ReconnectPolicy`](crate::ReconnectPolicy) says; 0x9D keeps the new server for good,
+    /// 0x9C only for that connection. The reference's host and port replace the configured
+    /// ones; scheme, TLS and WebSocket path stay, and TLS verifies the new host's certificate.
+    /// After five redirects in a row (a session that ran for a minute before its redirect ends
+    /// the streak) the client stops following and leaves the next attempt to the reconnect
+    /// policy, towards the configured broker or the last 0x9D target.
+    ///
+    /// Default `false`: a redirect is then reported like any other refusal or disconnect (its
+    /// Server Reference is in the error text).
     pub fn follow_server_redirects(mut self, follow: bool) -> Self {
         self.follow_server_redirects = follow;
         self
     }
 
-    /// Sets [`Self::request_response_information`].
+    /// Ask the broker for Response Information in CONNACK (§3.1.2.11.6): a topic prefix for
+    /// response topics, often one that only this client may subscribe to. The answer is
+    /// [`SessionParams::response_information`](crate::SessionParams::response_information);
+    /// a broker may send none.
+    ///
+    /// Default `false`.
     pub fn request_response_information(mut self, request: bool) -> Self {
         self.request_response_information = request;
         self
     }
 
-    /// Sets [`Self::http_proxy`].
+    /// Reach the broker through an HTTP proxy (`CONNECT` tunnel); see [`HttpProxy`].
+    ///
+    /// Unset (default): connect directly. Not read from `HTTP(S)_PROXY`; set it explicitly. A
+    /// proxy that refuses the tunnel ends the attempt with
+    /// [`TransportError::ProxyRefused`](crate::TransportError::ProxyRefused);
+    /// [`StandardReconnectPolicy`](crate::StandardReconnectPolicy) stops after three 407s in
+    /// a row, as the proxy credentials cannot change.
     pub fn http_proxy(mut self, proxy: HttpProxy) -> Self {
         self.http_proxy = Some(proxy);
         self
@@ -384,7 +364,7 @@ impl ConnectOptions {
     ///
     /// Use [`ClientId::try_new`] for a stable ID across process restarts, or
     /// [`ClientId::from_prefix`] for a fresh random ID. Without one (only with [`crate::connect`];
-    /// (the builder generates one), the broker assigns an ID, which the client keeps for its later
+    /// the builder generates one) the broker assigns an ID, which the client keeps for its later
     /// connections to that broker ([`SessionParams::client_id`](crate::SessionParams::client_id)).
     pub fn client_id(mut self, client_id: ClientId) -> Self {
         self.client_id = Some(client_id);
@@ -445,19 +425,29 @@ impl ConnectOptions {
         self
     }
 
-    /// Sets [`Self::tcp_send_buffer_size`] (`SO_SNDBUF`).
+    /// Socket send buffer (`SO_SNDBUF`) in bytes, set before connecting. Unset (default):
+    /// the operating system's default.
+    ///
+    /// On Linux a fixed size turns off the kernel's buffer autotuning for the socket, and the
+    /// kernel doubles the value and caps it at `net.core.wmem_max`. Set it only when the
+    /// default measurably limits throughput, for example on a link with a long round trip.
     pub fn tcp_send_buffer_size(mut self, bytes: NonZeroU32) -> Self {
         self.tcp_send_buffer_size = Some(bytes);
         self
     }
 
-    /// Sets [`Self::tcp_recv_buffer_size`] (`SO_RCVBUF`).
+    /// Socket receive buffer (`SO_RCVBUF`) in bytes, set before connecting so the TCP window
+    /// scale is negotiated for it. Unset (default): the operating system's default.
+    ///
+    /// On Linux a fixed size turns off receive buffer autotuning for the socket, and the
+    /// kernel doubles the value and caps it at `net.core.rmem_max`.
     pub fn tcp_recv_buffer_size(mut self, bytes: NonZeroU32) -> Self {
         self.tcp_recv_buffer_size = Some(bytes);
         self
     }
 
-    /// Turns on TCP keepalive probes ([`Self::tcp_keepalive`]).
+    /// Turns TCP keepalive probes on the socket on (off by default): MQTT Keep Alive already
+    /// notices a dead peer, unless it is off ([`Self::keep_alive`] zero).
     pub fn tcp_keepalive(mut self, keepalive: TcpKeepalive) -> Self {
         self.tcp_keepalive = Some(keepalive);
         self
@@ -465,7 +455,8 @@ impl ConnectOptions {
 
     /// Connects over TLS with these settings: custom CA, client certificate, ALPN, server name.
     ///
-    /// Turns on TLS even for an `mqtt://` / `ws://` URL.
+    /// Turns on TLS even for an `mqtt://` / `ws://` URL. Unset (default): TLS only for an
+    /// `mqtts://` / `wss://` URL, with [`TlsConfig::system_roots`].
     pub fn tls(mut self, tls: TlsConfig) -> Self {
         self.tls = Some(tls);
         self
@@ -516,7 +507,13 @@ impl ConnectOptions {
         self
     }
 
-    /// Sets the bounded application → write-task command channel capacity.
+    /// Sets the bounded capacity of the application → write-task command channel.
+    ///
+    /// When full, awaited calls ([`crate::MqttClient::publish`], `send`, `subscribe`,
+    /// `unsubscribe`, `PublishWindow::push`) wait up to [`Self::ack_timeout`] for room, then
+    /// return [`crate::AppError::Backpressure`]; [`crate::MqttClient::try_start_publish`] fails at
+    /// once. This queue is independent of MQTT **Receive Maximum** (inbound QoS-1 pipelining)
+    /// and outbound publish inflight limits.
     ///
     /// Default: [`DEFAULT_COMMAND_CHANNEL_CAPACITY`] (32). Zero is rejected (`NonZeroUsize`).
     pub fn command_channel_capacity(mut self, command_channel_capacity: NonZeroUsize) -> Self {
