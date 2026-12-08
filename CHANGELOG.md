@@ -97,6 +97,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `shutdown()` drain that waits for acknowledgements longer than the Keep Alive sends PINGREQs, so the broker does not close the connection for silence (and publish the Will) before the DISCONNECT
 - `reauthenticate()` counts the broker's `ack_timeout` from when its AUTH was written, not from when it was queued: an AUTH that waited behind a large publish or a slow socket no longer fails with `ClientError::Timeout` and closes the connection
 - A connection the broker refused (or whose handshake failed) is closed at once instead of being held open through the reconnect delay
+- An HTTP proxy that sends interim 1xx responses before its `200` no longer fails the connection (RFC 9110 §15.2)
 
 ## [0.5.3] - 2026-11-30
 

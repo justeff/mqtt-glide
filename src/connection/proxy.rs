@@ -32,9 +32,29 @@ where
     stream.write_all(request.as_bytes()).await.map_err(proxy_io)?;
     stream.flush().await.map_err(proxy_io)?;
 
-    let head = read_response_head(stream).await?;
+    // Interim 1xx responses may come first (RFC 9110 §15.2); the final one decides.
+    let (status, head) = loop {
+        let head = read_response_head(stream).await?;
+        let status = status_of(&head)?;
+        if !(100..200).contains(&status) || status == 101 {
+            break (status, head);
+        }
+    };
     let status_line = head.lines().next().unwrap_or_default();
-    let status = status_line
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(TransportError::ProxyRefused {
+            status,
+            status_line: crate::util::printable(status_line, STATUS_LINE_MAX),
+        })
+    }
+}
+
+/// The status code of a response head.
+fn status_of(head: &str) -> Result<u16, TransportError> {
+    let status_line = head.lines().next().unwrap_or_default();
+    status_line
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
@@ -47,15 +67,7 @@ where
                 )
                 .into(),
             )
-        })?;
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(TransportError::ProxyRefused {
-            status,
-            status_line: crate::util::printable(status_line, STATUS_LINE_MAX),
         })
-    }
 }
 
 /// The longest part of a proxy's status line that goes into an error.
@@ -154,6 +166,15 @@ mod tests {
              Proxy-Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\n\r\n"
         );
         assert_eq!(rest, b"MQT", "bytes after the handshake reach the broker side");
+    }
+
+    /// Interim 1xx responses before the final one are skipped (RFC 9110 §15.2).
+    #[tokio::test]
+    async fn interim_responses_before_the_tunnel_are_skipped() {
+        let response = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+        let (result, _, rest) = run_proxy(response, HttpProxy::new("proxy", 3128)).await;
+        result.expect("tunnel up");
+        assert_eq!(rest, b"MQT");
     }
 
     /// A response head of up to 8 KiB is read (long `Via` or cookie headers); one byte more is refused.
