@@ -29,6 +29,55 @@ use super::{
     WRITE_BUFFER_SOFT_FLUSH_BYTES, WriteOutcome,
 };
 
+/// Whether the write task gives the callers a send woke a turn before it writes.
+///
+/// A send wakes the write task, and on one worker the multi-thread runtime runs the task it
+/// woke last first: without a turn for the other woken callers, each publish would go out in a
+/// write of its own. With one worker the turn is always taken. With more, the callers often run
+/// on another worker, and when the broker answers each publish on its own, every freed slot
+/// brings one publish and the turn finds nothing but costs a pass through the scheduler: after
+/// such a turn the next [`Self::SKIP_AFTER_EMPTY`] drains that run the channel empty write
+/// without one.
+#[derive(Debug)]
+pub(super) struct CallerTurn {
+    single_worker: bool,
+    skip: u32,
+}
+
+impl CallerTurn {
+    /// Drains without a turn after one that brought nothing. Measured on two workers: 8 kept
+    /// most of the scheduler cost against a broker answering each publish alone, 512 left 5%.
+    const SKIP_AFTER_EMPTY: u32 = 512;
+
+    /// For the runtime this task runs on; outside one, as for one worker.
+    pub(super) fn new() -> Self {
+        Self::for_workers(tokio::runtime::Handle::try_current().map_or(1, |handle| handle.metrics().num_workers()))
+    }
+
+    fn for_workers(workers: usize) -> Self {
+        Self {
+            single_worker: workers <= 1,
+            skip: 0,
+        }
+    }
+
+    /// Whether to give the callers a turn now.
+    fn take(&mut self) -> bool {
+        if self.single_worker || self.skip == 0 {
+            return true;
+        }
+        self.skip -= 1;
+        false
+    }
+
+    /// After a turn: whether it brought commands.
+    fn taken(&mut self, brought: bool) {
+        if !self.single_worker && !brought {
+            self.skip = Self::SKIP_AFTER_EMPTY;
+        }
+    }
+}
+
 /// Mutable state needed to dispatch one [`ClientCommand`].
 pub(super) struct CommandDispatchCtx<'a, W>
 where
@@ -45,6 +94,7 @@ where
     pub(super) subscription_identifiers_available: bool,
     /// CONNACK Wildcard and Shared Subscription Available.
     pub(super) filter_support: FilterSupport,
+    pub(super) caller_turn: &'a mut CallerTurn,
 }
 
 /// Result of [`dispatch_client_command`].
@@ -210,10 +260,12 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     // Not sized from Receive Maximum: that is the *inbound* window, which says nothing about how
-    // many outbound publishes may share a write. The drain never awaits except for the soft
-    // flush, so the cap only bounds how long control and keep-alive wait behind a burst.
+    // many outbound publishes may share a write. The drain awaits only for the soft flush and
+    // the callers' turn, so the cap only bounds how long control and keep-alive wait behind a burst.
     let batch = MAX_IO_BATCH;
     let mut since_flush = 0;
+    // One turn for the woken callers per drain, when the channel first runs empty.
+    let mut let_callers_in = true;
     for _ in 0..MAX_READY_DRAIN {
         // Full parked queue: leave further commands in the bounded channel.
         if fed_publishes >= batch || ctx.publish_waiters.parked_full() {
@@ -260,6 +312,18 @@ where
                 }
             }
             Ok(other) => return Ok(Some(other)),
+            Err(mpsc::error::TryRecvError::Empty) if let_callers_in && ctx.caller_turn.take() => {
+                let_callers_in = false;
+                tokio::task::yield_now().await;
+                ctx.caller_turn.taken(!ctx.command_rx.is_empty());
+                // The connection may have ended during the turn: what came in stays queued for
+                // the next one instead of being written to this one.
+                if let FlushAbort::Hot { cancel, .. } = ctx.flush_abort
+                    && cancel.is_cancelled()
+                {
+                    break;
+                }
+            }
             Err(mpsc::error::TryRecvError::Empty) => break,
             Err(mpsc::error::TryRecvError::Disconnected) => {
                 return Err(WriteOutcome::CommandChannelClosed);
@@ -829,5 +893,32 @@ pub(super) fn publish_topic_invalid_reason(topic: &str) -> Option<&'static str> 
         Some("publish topic must not contain wildcard characters")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CallerTurn;
+
+    #[test]
+    fn one_worker_always_gives_the_callers_a_turn() {
+        let mut turn = CallerTurn::for_workers(1);
+        for _ in 0..3 {
+            assert!(turn.take());
+            turn.taken(false);
+        }
+    }
+
+    #[test]
+    fn a_turn_that_brought_nothing_pauses_the_turns() {
+        let mut turn = CallerTurn::for_workers(2);
+        assert!(turn.take());
+        turn.taken(true);
+        assert!(turn.take(), "a turn that brought commands keeps them on");
+        turn.taken(false);
+        for _ in 0..CallerTurn::SKIP_AFTER_EMPTY {
+            assert!(!turn.take());
+        }
+        assert!(turn.take(), "tried again after the pause");
     }
 }

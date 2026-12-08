@@ -758,6 +758,7 @@ struct WriteTask<'l, W> {
     awaiting_pingresp: bool,
     /// `blocked_progress` when the PINGRESP watchdog last looked.
     ping_seen_progress: u32,
+    caller_turn: commands::CallerTurn,
 }
 
 /// How a step of the write loop leaves it.
@@ -1098,6 +1099,7 @@ where
                 flush_abort: self.flush_abort,
                 subscription_identifiers_available: self.links.subscription_identifiers_available,
                 filter_support: self.links.filter_support,
+                caller_turn: &mut self.caller_turn,
             },
             true, // primary recv path coalesces ready PUBLISHes
         )
@@ -1222,6 +1224,7 @@ where
         ack_watch,
         awaiting_pingresp: false,
         ping_seen_progress: 0,
+        caller_turn: commands::CallerTurn::new(),
     };
     let mut ping_timer = keep_alive_ping_timer(links.keep_alive);
 

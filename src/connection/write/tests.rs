@@ -1560,6 +1560,137 @@ async fn queued_pubacks_send_the_parked_publishes_in_one_write() {
     let _ = timeout(Duration::from_secs(2), peer).await;
 }
 
+/// Publishers woken together share a write. With one runtime worker the first send wakes the
+/// write task, which runs next (Tokio's LIFO slot): it lets the other woken publishers queue
+/// theirs before it flushes instead of writing each publish alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn publishers_woken_together_share_a_write() {
+    use crate::codec::DecodedFrame;
+
+    const PUBLISHERS: usize = 8;
+    let (task_end, peer_end) = tokio::io::duplex(64 * 1024);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let framed = FramedWrite::new(
+        CountingWriter {
+            inner: task_end,
+            writes: Arc::clone(&writes),
+        },
+        V5Codec::with_max_packet_size(0),
+    );
+    let (wired_tx, mut wired_rx) = mpsc::unbounded_channel::<()>();
+    let peer = tokio::spawn(async move {
+        let mut framed = FramedRead::new(peer_end, V5Codec::with_max_packet_size(0));
+        while let Some(Ok((frame, _))) = framed.next().await {
+            if let DecodedFrame::Publish(_) = frame {
+                let _ = wired_tx.send(());
+            }
+        }
+    });
+    let harness = spawn_write_task(framed, WriteSessionOverrides::default());
+    let before = writes.load(Ordering::Relaxed);
+
+    let gate = Arc::new(tokio::sync::Barrier::new(PUBLISHERS));
+    let mut publishers = Vec::new();
+    for _ in 0..PUBLISHERS {
+        let gate = Arc::clone(&gate);
+        let command_tx = harness.command_tx.clone();
+        publishers.push(tokio::spawn(async move {
+            gate.wait().await;
+            let (reply, ticket) = publish_reply(false);
+            let command = ClientCommand::Publish {
+                message: PublishMessage {
+                    topic: ByteString::from_static("t/together"),
+                    payload: Bytes::from_static(b"x"),
+                    properties: Default::default(),
+                },
+                qos: QoS::AtMostOnce,
+                retain: false,
+                reply,
+            };
+            command_tx.send(command).await.expect("publish command");
+            // Held until joined: a dropped ticket withdraws its publish.
+            ticket
+        }));
+    }
+    for _ in 0..PUBLISHERS {
+        timeout(Duration::from_secs(2), wired_rx.recv())
+            .await
+            .expect("publish must reach the wire")
+            .expect("peer alive");
+    }
+    let used = writes.load(Ordering::Relaxed) - before;
+    assert!(used <= 2, "{PUBLISHERS} publishes woken together took {used} writes");
+    for publisher in publishers {
+        drop(publisher.await.expect("publisher"));
+    }
+
+    drop(harness.command_tx);
+    drop(harness.control_tx);
+    harness.cancel.cancel();
+    let _ = timeout(Duration::from_secs(2), harness.join).await;
+    // The harness keeps a writer clone, so the duplex never closes on its own.
+    peer.abort();
+}
+
+/// A publish that comes in during the callers' turn after the connection ended stays queued
+/// for the next connection instead of being written to the ended one.
+#[tokio::test(start_paused = true)]
+async fn a_publish_arriving_during_the_callers_turn_after_a_cancel_stays_queued() {
+    let (task_end, _peer) = tokio::io::duplex(1 << 20);
+    let framed = FramedWrite::new(task_end, V5Codec::with_max_packet_size(0));
+    let carry = Arc::new(std::sync::Mutex::new(Carry::default()));
+    let harness = spawn_write_task(
+        framed,
+        WriteSessionOverrides {
+            inflight_capacity: nonzero!(16u16),
+            session_carry: Some(Arc::clone(&carry)),
+            ..Default::default()
+        },
+    );
+    let (first, _first_ticket) = publish_reply(true);
+    harness
+        .command_tx
+        .try_send(ClientCommand::Publish {
+            message: PublishMessage {
+                topic: ByteString::from_static("t"),
+                payload: Bytes::from_static(b"x"),
+                properties: Default::default(),
+            },
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            reply: first,
+        })
+        .expect("first publish");
+    // One worker: the write task takes the first publish, finds the channel empty and gives
+    // the callers their turn, which is this task's next step.
+    tokio::task::yield_now().await;
+    let (second, _second_ticket) = publish_reply(true);
+    harness
+        .command_tx
+        .try_send(ClientCommand::Publish {
+            message: PublishMessage {
+                topic: ByteString::from_static("t"),
+                payload: Bytes::from_static(b"x"),
+                properties: Default::default(),
+            },
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            reply: second,
+        })
+        .expect("second publish");
+    harness.cancel.cancel();
+    let outcome = timeout(Duration::from_secs(2), harness.join)
+        .await
+        .expect("ends")
+        .expect("join");
+    assert_eq!(outcome, WriteOutcome::Cancelled);
+    assert_eq!(
+        carry.lock().expect("test value").unacked.len(),
+        1,
+        "only the publish taken before the cancel was written"
+    );
+}
+
 /// Records the largest slice one `poll_write` was handed: what the write buffer held.
 struct LargestWrite<W> {
     inner: W,
