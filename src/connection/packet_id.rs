@@ -104,8 +104,6 @@ impl InflightPots {
         if !self.has_publish_capacity() {
             return Err(ClientError::Backpressure(BackpressureKind::PacketIdentifiers));
         }
-        self.ensure_slot_len(usize::from(self.publish_capacity) + 1);
-
         let mut candidate = Self::normalize_publish_id(self.next_publish, self.publish_capacity);
         for _ in 0..self.publish_capacity {
             let index = usize::from(candidate);
@@ -164,8 +162,8 @@ impl InflightPots {
     /// when one is free there, inside it only when the space above is exhausted.
     #[allow(clippy::expect_used, reason = "the window and the ids above it start at 1")]
     pub(crate) fn alloc_subscribe(&mut self) -> Result<NonZeroU16, ClientError> {
-        let above = self.publish_capacity.saturating_add(1);
-        if above > self.publish_capacity {
+        if self.publish_capacity < u16::MAX {
+            let above = self.publish_capacity + 1;
             let span = u16::MAX - above + 1;
             for _ in 0..span {
                 let candidate = if self.next_control < above {
@@ -210,9 +208,6 @@ impl InflightPots {
         let cap = publish_capacity.get();
         self.publish_capacity = cap;
         self.ensure_slot_len(usize::from(cap) + 1);
-        if self.next_publish == 0 || self.next_publish > cap {
-            self.next_publish = 1;
-        }
         let in_window = self.slots[1..=usize::from(cap)]
             .iter()
             .filter(|slot| **slot == Slot::Subscribe)
@@ -289,21 +284,17 @@ impl InflightPots {
     ///
     /// Keeps the invariant: every ID in `subscribe_high` has `id.get() as usize >= slots.len()`.
     fn migrate_subscribe_high_into_slots(&mut self) {
-        if self.subscribe_high.is_empty() {
-            return;
-        }
-        let limit = self.slots.len();
-        let mut still_high = HashSet::new();
-        for id in self.subscribe_high.drain() {
+        let slots = &mut self.slots;
+        let limit = slots.len();
+        self.subscribe_high.retain(|id| {
             let index = usize::from(id.get());
-            if index < limit {
-                debug_assert_eq!(self.slots[index], Slot::Free);
-                self.slots[index] = Slot::Subscribe;
-            } else {
-                still_high.insert(id);
+            if index >= limit {
+                return true;
             }
-        }
-        self.subscribe_high = still_high;
+            debug_assert_eq!(slots[index], Slot::Free);
+            slots[index] = Slot::Subscribe;
+            false
+        });
     }
 
     const fn normalize_publish_id(id: u16, capacity: u16) -> u16 {

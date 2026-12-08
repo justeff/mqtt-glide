@@ -55,12 +55,7 @@ pub(crate) async fn accept_connect_send_connack(
     framed_read: &mut MockFramedRead,
     framed_write: &mut MockFramedWrite,
 ) -> bool {
-    match framed_read.next().await {
-        Some(Ok((DecodedFrame::Control(Packet::Connect(_)), _))) => {
-            framed_write.send(Packet::ConnectAck(Box::default())).await.is_ok()
-        }
-        _ => false,
-    }
+    accept_connect_send_connack_with(framed_read, framed_write, ConnectAck::default()).await
 }
 
 /// Accept CONNECT and reply with a caller-supplied CONNACK (e.g. a custom `receive_max`).
@@ -247,15 +242,6 @@ pub(crate) async fn spawn_mock_broker_with_inbound_topic_alias()
     (port, reason_rx)
 }
 
-/// Accepts CONNECT, CONNACK, then closes so the client observes Transport loss.
-pub(crate) async fn spawn_mock_broker_close_after_connack() -> u16 {
-    spawn_broker_loop(|mut framed_read, mut framed_write| async move {
-        let _ = accept_connect_send_connack(&mut framed_read, &mut framed_write).await;
-        // Drop TCP immediately so the session ends with Transport.
-    })
-    .await
-}
-
 /// Encode a QoS 1 PUBLISH onto the mock broker write half (PUBLISH is not a `Packet` variant).
 pub(crate) async fn send_inbound_qos1_publish(
     framed_write: &mut MockFramedWrite,
@@ -312,14 +298,13 @@ pub(crate) async fn test_connect() -> (
 
 /// Wait until the phase watch reports a CONNACK-backed Connected session.
 pub(crate) async fn await_connected(phase: &mut watch::Receiver<SessionPhase>) {
-    let guard = timeout(
+    timeout(
         Duration::from_secs(5),
         phase.wait_for(|p| matches!(p, SessionPhase::Connected { .. })),
     )
     .await
     .expect("Connected timeout")
     .expect("phase watch closed");
-    assert!(matches!(*guard, SessionPhase::Connected { .. }));
 }
 
 /// Wait until the phase watch reports Disconnected; returns the observed phase.

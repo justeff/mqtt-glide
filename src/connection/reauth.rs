@@ -1017,7 +1017,7 @@ mod tests {
 
     /// No answer within the ack timeout closes the connection; time the read task spent on a
     /// full inbound sink does not count.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn missing_answer_times_out_unless_the_read_task_was_held_up() {
         let mut rig = rig(Scripted::default(), Duration::from_millis(50));
         let answer = rig.started().await;
@@ -1101,7 +1101,7 @@ mod tests {
     /// request and leaves the connection (nothing was sent), a hung answer closes it with
     /// DISCONNECT 0x80 ([MQTT-4.12.1-2]). Data longer than a two-byte length is refused the same
     /// way before it reaches the encoder.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn hung_or_oversized_authenticator_steps_fail() {
         let mut hung_start = rig(
             Scripted {

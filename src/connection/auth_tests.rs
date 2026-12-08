@@ -15,7 +15,6 @@ use crate::codec::{Auth, AuthReasonCode, ConnectAck, DecodedFrame, DisconnectRea
 use crate::connection::NoopLifecycle;
 use crate::error::{AuthError, ClientError, ConnectionOutcome, ProtocolError, TransportError};
 use crate::options::ConnectOptions;
-use crate::util::BrokerUrl;
 
 const METHOD: &str = "scripted";
 const WAIT: Duration = Duration::from_secs(5);
@@ -105,8 +104,7 @@ where
         let _ = report_tx.send(script(read, write).await);
     })
     .await;
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
-    let mut options = configure(ConnectOptions::new(url));
+    let mut options = configure(crate::test_util::options_for(port));
     if let Some(authenticator) = authenticator {
         options = options.authenticator(authenticator);
     }
@@ -484,8 +482,7 @@ async fn reauthenticate_calls_that_gave_up_leave_room() {
         std::future::pending::<()>().await;
     })
     .await;
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
-    let options = ConnectOptions::new(url).authenticator(Scripted::default());
+    let options = crate::test_util::options_for(port).authenticator(Scripted::default());
     let (tx, rx) = flume::bounded::<InboundMessage>(1);
     let (client, connection, _phase) =
         connect(options, static_test_credentials(), NoReconnect, tx, NoopLifecycle).expect("wiring");

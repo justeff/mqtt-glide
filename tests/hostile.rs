@@ -819,6 +819,7 @@ async fn unsubscribed_filter_is_not_resubscribed(#[case] reason: u8) {
 #[rstest]
 #[case::malformed_publish(publish("a", 1, 0, &[], b"x"), 0x81)]
 #[case::garbage(vec![0xFF; 16], 0x81)]
+#[case::reserved_packet_type(vec![0x00, 0x00], 0x81)]
 #[case::unknown_topic_alias(publish("", 0, 0, &[prop::u16(0x23, 2)], b"x"), 0x82)]
 #[case::topic_alias_above_maximum(publish("a", 0, 0, &[prop::u16(0x23, 4)], b"x"), 0x94)]
 #[case::qos2_publish(publish("a", 2, 4, &[], b"x"), 0x82)]

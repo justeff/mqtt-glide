@@ -1,4 +1,4 @@
-//! Duplex / MockIo unit tests for read/write I/O edge cases (TL-02 / TL-04).
+//! Duplex / MockIo unit tests for read/write I/O edge cases.
 //!
 //! These drive [`read::run`] / [`write::run`] over `tokio::io::duplex` or tiny
 //! test-only mocks ([`StallWrite`], [`FailWrite`]) — no `TcpListener`.
@@ -431,19 +431,19 @@ async fn write_task_pingreq_over_duplex() {
 
     let peer_read = tokio::spawn(async move {
         let mut framed = FramedRead::new(peer, V5Codec::with_max_packet_size(0));
-        match framed.next().await {
-            Some(Ok((DecodedFrame::Control(Packet::PingRequest), _))) => true,
-            other => panic!("expected PingRequest on duplex peer, got {other:?}"),
-        }
+        framed.next().await
     });
 
     harness.control_tx.send(ControlMessage::PingReq).await.expect("pingreq");
 
-    let saw_ping = timeout(Duration::from_secs(2), peer_read)
+    let frame = timeout(Duration::from_secs(2), peer_read)
         .await
         .expect("peer timeout")
         .expect("peer join");
-    assert!(saw_ping);
+    assert!(
+        matches!(frame, Some(Ok((DecodedFrame::Control(Packet::PingRequest), _)))),
+        "{frame:?}"
+    );
 
     drop(harness.control_tx);
     harness.cancel.cancel();
@@ -489,7 +489,7 @@ async fn write_task_hanging_poll_write_stalls_until_released() {
     assert_eq!(outcome, WriteOutcome::Cancelled);
 }
 
-/// Write I/O error: FailWrite injects ConnectionReset on the chosen poll — task exits Transport (table #1).
+/// Write I/O error: FailWrite injects ConnectionReset on the chosen poll — task exits Transport.
 #[rstest]
 #[case::fail_first_write(FailOn::Write(1))]
 #[case::fail_first_flush(FailOn::Flush(1))]
@@ -610,7 +610,7 @@ async fn subscribe_behind_a_flush_cut_by_shutdown_is_answered_shutting_down() {
     let _ = harness.join.await;
 }
 
-/// Truncated / illegal inbound bytes: read task surfaces protocol or transport without hanging (table #2).
+/// Truncated / illegal inbound bytes: read task surfaces protocol or transport without hanging.
 ///
 /// A packet the codec rejects is answered with a DISCONNECT carrying the matching reason before
 /// the connection closes ([MQTT-3.14.1-1], §4.13); a stream that merely ends gets none.
@@ -662,7 +662,7 @@ async fn read_task_malformed_or_truncated_inbound(#[case] bytes: &[u8], #[case] 
     assert!(harness.handoff_rx.is_empty(), "bad inbound must not deliver a publish");
 }
 
-/// Cancel / shutdown_notify while poll_write is Pending: task exits without releasing the stall (table #3 / TL-05).
+/// Cancel / shutdown_notify while poll_write is Pending: task exits without releasing the stall.
 #[rstest]
 #[case::session_cancel(false)]
 #[case::shutdown_notify(true)]
@@ -743,7 +743,7 @@ async fn write_task_stuck_flush_shutdown_then_disconnect() {
     );
 }
 
-/// Handoff full then drain: second publish stalls until recv frees capacity (table #4).
+/// Handoff full then drain: second publish stalls until recv frees capacity.
 #[tokio::test(start_paused = true)]
 async fn read_task_handoff_full_then_drain() {
     let wire = sample_qos0_publish_wire();

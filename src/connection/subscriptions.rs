@@ -311,7 +311,7 @@ pub(crate) fn restore_retry_delay(attempt: u32) -> Duration {
 /// Returns whether a SUBACK reason code grants a subscription.
 ///
 /// Connection QoS 2 is out of scope — only QoS 0/1 count as granted for the registry.
-pub(crate) fn subscribe_reason_granted(reason: SubscribeAckReason) -> bool {
+fn subscribe_reason_granted(reason: SubscribeAckReason) -> bool {
     matches!(
         reason,
         SubscribeAckReason::GrantedQos0 | SubscribeAckReason::GrantedQos1
@@ -354,7 +354,7 @@ pub(crate) fn apply_unsubscribe_ack_to_registry(
 }
 
 /// Reason String of a subscription refused without asking the broker.
-pub(crate) const NOT_OFFERED: &str = "not offered by the broker on this connection (CONNACK)";
+const NOT_OFFERED: &str = "not offered by the broker on this connection (CONNACK)";
 
 /// The kinds of Topic Filter the broker accepts on this connection (CONNACK Wildcard and Shared
 /// Subscription Available, both `true` when absent).

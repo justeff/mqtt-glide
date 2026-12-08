@@ -35,21 +35,18 @@ pub(crate) fn control_channel_capacity(receive_maximum: NonZeroU16) -> usize {
 /// This path is separate from [`ClientCommand`] so control traffic is never
 /// displaced by application publish/subscribe work.
 ///
-/// Keep-alive PINGREQ is scheduled by the write-task timer as [`crate::codec::Packet::PingRequest`],
-/// not via this enum. Test-only variants inject control traffic for isolation tests.
+/// Keep-alive PINGREQ is scheduled by the write-task timer, not via this enum. Every
+/// acknowledgement carries the generation of the read task that observed it; one from an
+/// earlier connection is discarded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControlMessage {
     /// Test hook: inject a keep-alive probe on the control path (prod uses the write-task timer).
     #[cfg(test)]
-    #[doc(hidden)]
     PingReq,
     /// DISCONNECT with this reason (Malformed Packet, Protocol Error, …) queued by the read
     /// task before it stops on a bad inbound packet.
     ProtocolDisconnect(DisconnectReason),
     /// Broker SUBACK — completes a subscribe waiter in the write task.
-    ///
-    /// `generation` is the read-task connection generation that observed the frame;
-    /// stale-generation ACKs are discarded, same as [`Self::PublishAck`].
     SubscribeAck {
         /// Decoded SUBACK packet.
         ack: SubscribeAck,
@@ -57,9 +54,6 @@ pub(crate) enum ControlMessage {
         generation: Generation,
     },
     /// Broker UNSUBACK — completes an unsubscribe waiter in the write task.
-    ///
-    /// `generation` is the read-task connection generation that observed the frame;
-    /// stale-generation ACKs are discarded, same as [`Self::SubscribeAck`].
     UnsubscribeAck {
         /// Decoded UNSUBACK packet.
         ack: UnsubscribeAck,
@@ -67,9 +61,6 @@ pub(crate) enum ControlMessage {
         generation: Generation,
     },
     /// Broker PUBACK — completes an outbound QoS-1 publish waiter.
-    ///
-    /// `generation` is the read-task connection generation that observed the frame;
-    /// stale-generation ACKs are discarded.
     PublishAck {
         /// Decoded PUBACK packet.
         ack: PublishAck,
@@ -242,11 +233,9 @@ impl PublishTicket {
 
 /// Application commands routed to the write task over a bounded channel.
 #[derive(Debug)]
-#[non_exhaustive]
 pub(crate) enum ClientCommand {
     /// No-op used by tests to fill the command channel.
     #[cfg(test)]
-    #[doc(hidden)]
     Noop,
     /// Test hook: enter graceful shutdown through the command channel (production uses the
     /// shutdown token, which a full channel cannot delay).
@@ -283,7 +272,6 @@ pub(crate) enum ClientCommand {
     ///
     /// Does **not** allocate from the inflight pot — not the production packet-ID ownership model.
     #[cfg(test)]
-    #[doc(hidden)]
     InsertPublishWaiter {
         /// Packet identifier the subsequent PUBACK will target.
         packet_id: NonZeroU16,
@@ -294,7 +282,6 @@ pub(crate) enum ClientCommand {
     ///
     /// Does **not** allocate from the inflight pot — not the production packet-ID ownership model.
     #[cfg(test)]
-    #[doc(hidden)]
     InsertSubscribeWaiter {
         /// Packet identifier the subsequent SUBACK will target.
         packet_id: NonZeroU16,
@@ -305,7 +292,6 @@ pub(crate) enum ClientCommand {
     ///
     /// Does **not** allocate from the inflight pot — not the production packet-ID ownership model.
     #[cfg(test)]
-    #[doc(hidden)]
     InsertUnsubscribeWaiter {
         /// Packet identifier the subsequent UNSUBACK will target.
         packet_id: NonZeroU16,
@@ -314,16 +300,12 @@ pub(crate) enum ClientCommand {
     },
 }
 
-/// Bounded control channel sender type alias.
 pub(crate) type ControlSender = mpsc::Sender<ControlMessage>;
 
-/// Bounded control channel receiver type alias.
 pub(crate) type ControlReceiver = mpsc::Receiver<ControlMessage>;
 
-/// Bounded command channel sender type alias.
 pub(crate) type CommandSender = mpsc::Sender<ClientCommand>;
 
-/// Bounded command channel receiver type alias.
 pub(crate) type CommandReceiver = mpsc::Receiver<ClientCommand>;
 
 /// Fails what is still queued once nothing will send it: publishes with

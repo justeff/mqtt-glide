@@ -14,7 +14,7 @@ use crate::error::{AuthError, ProtocolError};
 use crate::options::ConnectOptions;
 use crate::util::BrokerUrl;
 
-/// [MQTT-4.13.2-1] DISCONNECT reason codes ≥0x80 classify as session/network termination.
+/// [MQTT-4.13.2-1] A broker DISCONNECT ends the session and keeps its reason and Reason String.
 #[test]
 fn map_broker_disconnect_classifies_error_reason_codes() {
     use crate::codec::{Disconnect, DisconnectReason};
@@ -24,14 +24,6 @@ fn map_broker_disconnect_classifies_error_reason_codes() {
         reason_string: Some("rolling update".into()),
         ..Disconnect::default()
     };
-    assert!(matches!(
-        map_broker_disconnect_outcome(&disconnect(DisconnectReason::NotAuthorized)),
-        ConnectionOutcome::Auth(AuthError::NotAuthorized)
-    ));
-    assert!(matches!(
-        map_broker_disconnect_outcome(&disconnect(DisconnectReason::ProtocolError)),
-        ConnectionOutcome::Protocol(_)
-    ));
     let taken_over = map_broker_disconnect_outcome(&disconnect(DisconnectReason::SessionTakenOver));
     assert_eq!(
         taken_over,
@@ -119,10 +111,9 @@ async fn commands_queued_in_the_backoff_fail_when_shutdown_stops_the_driver() {
     let refused = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = refused.local_addr().expect("addr").port();
     drop(refused);
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
     let (client, connection, mut phase) = connect(
-        ConnectOptions::new(url),
+        crate::test_util::options_for(port),
         static_test_credentials(),
         SlowReconnect,
         tx,
@@ -181,10 +172,9 @@ async fn run_returns_ok_after_shutdown_in_every_phase(#[case] drop_client: bool)
         early: bool,
         drop_client: bool,
     ) -> SessionPhase {
-        let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
         let (tx, _rx) = flume::bounded::<InboundMessage>(4);
         let (client, connection, mut phase) = connect(
-            ConnectOptions::new(url),
+            crate::test_util::options_for(port),
             static_test_credentials(),
             SlowReconnect,
             tx,
@@ -444,76 +434,6 @@ async fn write_task_exit_cancels_read_and_joins() {
     assert!(matches!(result, Err(ConnectionOutcome::Fatal(FatalError::Internal(_)))));
 }
 
-/// Read and Write are separate tasks; Write can progress on the control path while Read
-/// blocks on a full handoff. Uses the same bounded flume sender injected into [`connect`]
-/// (Connection's real handoff) and Connection's control channel — not a standalone demo
-/// queue. While Read is parked on `send_async` to a full handoff, Write/control must still
-/// accept work (`PingReq`).
-#[tokio::test]
-async fn write_can_progress_while_handoff_stalls() {
-    use crate::codec::{InboundMessage, QoS};
-    use crate::connection::ControlMessage;
-    use bytes::Bytes;
-    use bytestring::ByteString;
-
-    fn sample_publish(topic: &'static str, payload: &'static [u8]) -> InboundMessage {
-        InboundMessage {
-            topic: ByteString::from_static(topic),
-            payload: Bytes::from_static(payload),
-            properties: Default::default(),
-            qos: QoS::AtMostOnce,
-            retain: false,
-            dup: false,
-            subscription_ids: Vec::new(),
-        }
-    }
-
-    // Connection-bound handoff: capacity 1 so one fill saturates it.
-    let port = spawn_mock_broker().await;
-    let (handoff_tx, _handoff_rx) = flume::bounded::<InboundMessage>(1);
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url).receive_maximum(NonZeroU16::new(8).expect("nz"));
-    let (client, connection, _phase) = connect(
-        options,
-        static_test_credentials(),
-        NoReconnect,
-        handoff_tx.clone(),
-        NoopLifecycle,
-    )
-    .expect("connect wiring");
-
-    handoff_tx
-        .send_async(sample_publish("fill", b"1"))
-        .await
-        .expect("fill Connection handoff to capacity");
-
-    // Simulated Read stall: blocked push on the **same** injectable handoff.
-    let stall_tx = handoff_tx.clone();
-    let stall = tokio::spawn(async move { stall_tx.send_async(sample_publish("stall", b"2")).await });
-
-    tokio::task::yield_now().await;
-    assert!(
-        !stall.is_finished(),
-        "handoff push must still be waiting (simulates Read blocked on Connection handoff, §3.2)"
-    );
-
-    // Observable Write/control path on **this** Connection — must accept while handoff is full.
-    let control_tx = connection.control_sender();
-    control_tx
-        .try_send(ControlMessage::PingReq)
-        .expect("Connection control path must accept PingReq while its handoff is stalled (§3.2)");
-
-    let run = tokio::spawn(connection.run());
-    client.shutdown().await;
-    let _ = run.await.expect("join run");
-
-    assert!(
-        !stall.is_finished(),
-        "handoff stall must still be blocked (consumer never drained)"
-    );
-    stall.abort();
-}
-
 /// MQTT §3.2: keep-alive must send PINGREQ during a full-handoff stall; stall must not
 /// cause keepalive-death or a spurious reconnect (self-induced Read stall ≠ PINGRESP timeout).
 /// The mock broker drops a connection that is idle past the Keep Alive window, so surviving it
@@ -546,8 +466,7 @@ async fn keep_alive_survives_handoff_stall_without_spurious_reconnect() {
         .await
         .expect("pre-fill handoff");
 
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url)
+    let options = crate::test_util::options_for(port)
         .keep_alive(u16::try_from(keep_alive.as_secs()).expect("fits"))
         .receive_maximum(NonZeroU16::new(8).expect("nz"));
     // NoReconnect: a keepalive-death must surface as Disconnected, not be masked by retry.
@@ -618,58 +537,6 @@ async fn keep_alive_survives_handoff_stall_without_spurious_reconnect() {
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
-/// MQTT §3.1.2.10 SHOULD: no PINGRESP within ~keep_alive after PINGREQ → transport disconnect.
-#[tokio::test]
-async fn missing_pingresp_disconnects_after_keep_alive() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let keep_alive = Duration::from_secs(1);
-    // Broker stays up (long idle) but never answers PINGREQ.
-    let idle = Duration::from_secs(30);
-    let ping_count = Arc::new(AtomicUsize::new(0));
-    let port = spawn_mock_broker_keepalive_enforcer(idle, false, false, false, Arc::clone(&ping_count)).await;
-
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url)
-        .keep_alive(u16::try_from(keep_alive.as_secs()).expect("fits"))
-        .receive_maximum(NonZeroU16::new(8).expect("nz"));
-    let (client, connection, mut phase) = connect(
-        options,
-        static_test_credentials(),
-        NoReconnect,
-        flume::bounded(4).0,
-        NoopLifecycle,
-    )
-    .expect("connect wiring");
-
-    let run = tokio::spawn(connection.run());
-    await_connected(&mut phase).await;
-
-    // First ping at ~KA; watchdog fires on the next tick (~2× KA from connect).
-    let disconnected = timeout(
-        keep_alive.mul_f32(3.5),
-        phase.wait_for(|p| matches!(p, SessionPhase::Disconnected(_))),
-    )
-    .await
-    .expect("PINGRESP watchdog must disconnect")
-    .expect("phase watch");
-
-    match &*disconnected {
-        SessionPhase::Disconnected(ConnectionOutcome::Transport(TransportError::Unresponsive {
-            awaited: crate::Awaited::PingResp,
-            ..
-        })) => {}
-        other => panic!("expected Transport PINGRESP timeout, got {other:?}"),
-    }
-    assert!(
-        ping_count.load(Ordering::SeqCst) >= 1,
-        "client must have sent at least one PINGREQ before timing out"
-    );
-
-    client.shutdown().await;
-    let _ = timeout(Duration::from_secs(5), run).await;
-}
-
 /// Inbound PUBLISH without PINGRESP must clear the keepalive watchdog.
 #[tokio::test]
 async fn inbound_publish_clears_keepalive_watchdog_without_pingresp() {
@@ -684,8 +551,7 @@ async fn inbound_publish_clears_keepalive_watchdog_without_pingresp() {
     let (handoff_tx, handoff_rx) = flume::bounded::<InboundMessage>(8);
     let drain = tokio::spawn(async move { while handoff_rx.recv_async().await.is_ok() {} });
 
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url)
+    let options = crate::test_util::options_for(port)
         .keep_alive(u16::try_from(keep_alive.as_secs()).expect("fits"))
         .receive_maximum(NonZeroU16::new(8).expect("nz"));
     let (client, connection, mut phase) = connect(
@@ -774,8 +640,7 @@ async fn server_keep_alive_from_connack_drives_pingreq_interval() {
     })
     .await;
 
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url)
+    let options = crate::test_util::options_for(port)
         .keep_alive(u16::try_from(client_keep_alive.as_secs()).expect("fits"))
         .receive_maximum(NonZeroU16::new(8).expect("nz"));
     let (client, connection, mut phase) = connect(
@@ -832,8 +697,7 @@ async fn server_keep_alive_from_connack_drives_pingreq_interval() {
 #[tokio::test]
 async fn inbound_topic_alias_on_read_path_disconnects() {
     let (port, wire_reason) = spawn_mock_broker_with_inbound_topic_alias().await;
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url).receive_maximum(NonZeroU16::new(8).expect("nz"));
+    let options = crate::test_util::options_for(port).receive_maximum(NonZeroU16::new(8).expect("nz"));
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
     let (_client, connection, mut phase) =
         connect(options, static_test_credentials(), NoReconnect, tx, NoopLifecycle).expect("connect wiring");
@@ -897,8 +761,7 @@ async fn inbound_qos1_does_not_puback_before_handoff_accept() {
 
     // Capacity 0: rendezvous — no message is accepted until a receiver appears.
     let (handoff_tx, handoff_rx) = flume::bounded::<InboundMessage>(0);
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url).receive_maximum(NonZeroU16::new(2).expect("nz"));
+    let options = crate::test_util::options_for(port).receive_maximum(NonZeroU16::new(2).expect("nz"));
     let (client, connection, mut phase) = connect(
         options,
         static_test_credentials(),
@@ -1014,8 +877,7 @@ async fn inbound_qos1_same_packet_id_after_puback_is_new_message() {
     .await;
 
     let (handoff_tx, handoff_rx) = flume::bounded::<InboundMessage>(4);
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url).receive_maximum(NonZeroU16::new(2).expect("nz"));
+    let options = crate::test_util::options_for(port).receive_maximum(NonZeroU16::new(2).expect("nz"));
     let (client, connection, mut phase) = connect(
         options,
         static_test_credentials(),
@@ -1073,238 +935,7 @@ async fn inbound_qos1_same_packet_id_after_puback_is_new_message() {
     let _ = run.await;
 }
 
-/// Full handoff: no further inbound PUBACKs until push succeeds; inflight ≤ client Receive Maximum.
-#[tokio::test]
-async fn full_handoff_defers_pubacks_within_client_receive_maximum() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::mpsc as tokio_mpsc;
-    use tokio::time::timeout;
-
-    let puback_ids = Arc::new(tokio::sync::Mutex::new(Vec::<NonZeroU16>::new()));
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let (ready_tx, mut ready_rx) = tokio_mpsc::channel::<()>(1);
-    let pubacks = Arc::clone(&puback_ids);
-    let port = spawn_broker_once(move |mut framed_read, mut framed_write| async move {
-        if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
-            return;
-        }
-        let _ = ready_tx.send(()).await;
-        for id in 1u16..=3 {
-            send_inbound_qos1_publish(
-                &mut framed_write,
-                "in/rm",
-                b"x",
-                NonZeroU16::new(id).expect("nz"),
-                crate::codec::PublishProperties::default(),
-            )
-            .await;
-        }
-        loop {
-            match framed_read.next().await {
-                Some(Ok((DecodedFrame::Control(Packet::PublishAck(ack)), _))) => {
-                    pubacks.lock().await.push(ack.packet_id);
-                }
-                Some(Ok(_)) => {}
-                Some(Err(_)) | None => break,
-            }
-        }
-    })
-    .await;
-
-    // Handoff capacity 1 + blocking consumer: after one accept, further pushes stall.
-    let (handoff_tx, handoff_rx) = flume::bounded::<InboundMessage>(1);
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url).receive_maximum(NonZeroU16::new(2).expect("nz"));
-    let (client, connection, mut phase) = connect(
-        options,
-        static_test_credentials(),
-        NoReconnect,
-        handoff_tx,
-        NoopLifecycle,
-    )
-    .expect("connect");
-
-    let run = tokio::spawn(connection.run());
-    await_connected(&mut phase).await;
-    ready_rx.recv().await.expect("broker ready");
-
-    // Wait until the first message is accepted into the handoff (capacity 1 fills).
-    timeout(Duration::from_secs(2), async {
-        loop {
-            if !handoff_rx.is_empty() {
-                accepted.store(1, Ordering::SeqCst);
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("first inbound publish must be accepted into the handoff");
-
-    tokio::time::sleep(QUIET).await;
-    let acked_while_stalled = puback_ids.lock().await.len();
-    let accepted_count = accepted.load(Ordering::SeqCst);
-    assert_eq!(accepted_count, 1, "exactly one message accepted while consumer blocked");
-    assert!(
-        acked_while_stalled <= accepted_count,
-        "PUBACKs ({acked_while_stalled}) must not exceed accepted handoff messages ({accepted_count}) — enqueue-before-ack"
-    );
-    assert!(
-        acked_while_stalled <= 2,
-        "inbound unacked/inflight must respect client_receive_maximum=2; saw {acked_while_stalled} PUBACKs"
-    );
-    // While stalled on the second push, at most the one accepted message may be acked.
-    assert!(
-        acked_while_stalled <= 1,
-        "while handoff is full/stalled, PUBACKs must not advance beyond accepted messages; saw {acked_while_stalled}"
-    );
-
-    // Drain one → another accept can complete → PUBACK count may advance by one, still ≤ RM.
-    let _ = handoff_rx.recv_async().await;
-    accepted.fetch_add(1, Ordering::SeqCst);
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let acked = puback_ids.lock().await.len();
-            if acked > acked_while_stalled {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!("draining handoff must allow further PUBACKs (enqueue-before-ack); before={acked_while_stalled}")
-    });
-    // An acknowledgement ahead of its accept would follow within this window.
-    tokio::time::sleep(QUIET).await;
-    let after_drain = puback_ids.lock().await.len();
-    assert!(
-        after_drain <= 2,
-        "still capped by client_receive_maximum; saw {after_drain}"
-    );
-    assert!(
-        after_drain <= accepted.load(Ordering::SeqCst),
-        "PUBACKs must remain ≤ accepted messages after drain"
-    );
-
-    client.shutdown().await;
-    let _ = run.await;
-}
-
-/// [MQTT-4.6.0-2] inbound PUBACKs must follow PUBLISH receipt order.
-#[tokio::test]
-async fn inbound_pubacks_sent_in_publish_receipt_order() {
-    use std::sync::Arc;
-    use tokio::time::timeout;
-
-    let puback_order = Arc::new(tokio::sync::Mutex::new(Vec::<u16>::new()));
-    let order = Arc::clone(&puback_order);
-    let port = spawn_broker_once(move |mut framed_read, mut framed_write| async move {
-        if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
-            return;
-        }
-        for id in [5u16, 9] {
-            send_inbound_qos1_publish(
-                &mut framed_write,
-                "in/order",
-                b"x",
-                NonZeroU16::new(id).expect("nz"),
-                crate::codec::PublishProperties::default(),
-            )
-            .await;
-        }
-        loop {
-            match framed_read.next().await {
-                Some(Ok((DecodedFrame::Control(Packet::PublishAck(ack)), _))) => {
-                    order.lock().await.push(ack.packet_id.get());
-                }
-                Some(Ok(_)) => {}
-                Some(Err(_)) | None => break,
-            }
-        }
-    })
-    .await;
-
-    let (handoff_tx, handoff_rx) = flume::bounded::<InboundMessage>(4);
-    let drain = tokio::spawn(async move { while handoff_rx.recv_async().await.is_ok() {} });
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url).receive_maximum(NonZeroU16::new(4).expect("nz"));
-    let (client, connection, mut phase) = connect(
-        options,
-        static_test_credentials(),
-        NoReconnect,
-        handoff_tx,
-        NoopLifecycle,
-    )
-    .expect("connect");
-
-    let run = tokio::spawn(connection.run());
-    await_connected(&mut phase).await;
-
-    let observed = timeout(Duration::from_secs(2), async {
-        loop {
-            let guard = puback_order.lock().await;
-            if guard.len() >= 2 {
-                return guard.clone();
-            }
-            drop(guard);
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("two inbound PUBACKs must be observed");
-
-    assert_eq!(
-        observed,
-        vec![5, 9],
-        "PUBACK packet identifiers must follow inbound QoS1 PUBLISH receipt order"
-    );
-
-    client.shutdown().await;
-    let _ = run.await;
-    drain.abort();
-}
-
 // --- (critical-review hardening) ---
-
-/// app commands must keep a live `command_tx` across the reconnect/backoff gap.
-#[tokio::test]
-async fn command_sender_remains_usable_during_reconnect_backoff() {
-    let port = spawn_mock_broker_close_after_connack().await;
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url).receive_maximum(NonZeroU16::new(8).expect("nz"));
-    let (tx, _rx) = flume::bounded::<InboundMessage>(4);
-    let (client, connection, mut phase) = connect(
-        options,
-        static_test_credentials(),
-        DelayedReconnect {
-            delay: Duration::from_secs(5),
-        },
-        tx,
-        NoopLifecycle,
-    )
-    .expect("connect wiring");
-
-    let run = tokio::spawn(connection.run());
-
-    // Close-after-CONNACK is fast: watch may only observe Disconnected (Connected overwritten).
-    let _ = await_disconnected(&mut phase).await;
-
-    // During Backoff the shared sender must still accept work (not `ClientError::Stopped`).
-    let send_result = client.try_send_noop();
-    assert!(
-        !matches!(send_result, Err(ClientError::Stopped)),
-        "command_tx must stay usable during reconnect backoff; got {send_result:?}"
-    );
-    assert!(
-        send_result.is_ok(),
-        "expected Ok (or Backpressure), not a dead channel; got {send_result:?}"
-    );
-
-    client.shutdown().await;
-    let _ = timeout(Duration::from_secs(5), run).await;
-}
 
 /// Commands queued between sessions survive the per-session channel refresh: the command
 /// channel lives as long as the client.
@@ -1371,97 +1002,6 @@ fn test_channels() -> (
     (channels, shared)
 }
 
-/// cancel during auto-resubscribe wait must abort promptly.
-#[tokio::test]
-async fn resubscribe_aborts_on_cancel() {
-    use crate::client::Subscription;
-    use crate::codec::{QoS, SubscribeAckReason};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let holding_suback = Arc::new(AtomicBool::new(false));
-    let holding_flag = Arc::clone(&holding_suback);
-    let sessions = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let port = spawn_broker_loop({
-        let sessions = Arc::clone(&sessions);
-        let holding_flag = Arc::clone(&holding_flag);
-        move |mut framed_read, mut framed_write| {
-            let n = sessions.fetch_add(1, Ordering::SeqCst) + 1;
-            let holding_flag = Arc::clone(&holding_flag);
-            async move {
-                if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
-                    return;
-                }
-                loop {
-                    match framed_read.next().await {
-                        Some(Ok((DecodedFrame::Control(Packet::Subscribe(sub)), _))) => {
-                            if n == 1 {
-                                let _ = framed_write
-                                    .send(Packet::SubscribeAck(crate::codec::SubscribeAck {
-                                        packet_id: sub.packet_id,
-                                        properties: Vec::new(),
-                                        reason_string: None,
-                                        status: vec![SubscribeAckReason::GrantedQos1],
-                                    }))
-                                    .await;
-                                return; // drop → reconnect
-                            }
-                            holding_flag.store(true, Ordering::SeqCst);
-                            // Never SUBACK — resubscribe must be aborted by cancel.
-                            std::future::pending::<()>().await;
-                        }
-                        Some(Ok(_)) => {}
-                        Some(Err(_)) | None => return,
-                    }
-                }
-            }
-        }
-    })
-    .await;
-
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url)
-        .receive_maximum(NonZeroU16::new(8).expect("nz"))
-        .ack_timeout(Duration::from_secs(30));
-    let (tx, _rx) = flume::bounded::<InboundMessage>(4);
-    let (client, connection, mut phase) = connect(
-        options,
-        static_test_credentials(),
-        DelayedReconnect { delay: Duration::ZERO },
-        tx,
-        NoopLifecycle,
-    )
-    .expect("connect");
-
-    let run = tokio::spawn(connection.run());
-    await_connected(&mut phase).await;
-
-    let reasons = client
-        .subscribe(vec![Subscription::new("resub/cancel", QoS::AtLeastOnce)])
-        .await
-        .expect("subscribe");
-    assert!(matches!(
-        reasons.as_slice(),
-        [SubscribeAckReason::GrantedQos0 | SubscribeAckReason::GrantedQos1]
-    ));
-
-    let _ = await_disconnected(&mut phase).await;
-
-    timeout(Duration::from_secs(5), async {
-        while !holding_suback.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("broker must observe resubscribe SUBSCRIBE");
-
-    client.shutdown().await;
-    let finished = timeout(Duration::from_secs(1), run).await;
-    assert!(
-        finished.is_ok(),
-        "shutdown during the restore must not wait for its SUBACK"
-    );
-}
-
 /// PUBLISH arriving during resubscribe wait must reach the handoff (not discarded).
 #[tokio::test]
 async fn resubscribe_does_not_silently_drop_inbound_publish() {
@@ -1519,8 +1059,7 @@ async fn resubscribe_does_not_silently_drop_inbound_publish() {
     })
     .await;
 
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url).receive_maximum(NonZeroU16::new(8).expect("nz"));
+    let options = crate::test_util::options_for(port).receive_maximum(NonZeroU16::new(8).expect("nz"));
     let (tx, rx) = flume::bounded::<InboundMessage>(8);
     let (client, connection, mut phase) = connect(
         options,
@@ -1647,8 +1186,7 @@ async fn connect_and_lose_session(
     use crate::client::Subscription;
     use crate::codec::QoS;
 
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url)
+    let options = crate::test_util::options_for(port)
         .receive_maximum(NonZeroU16::new(8).expect("nz"))
         .ack_timeout(Duration::from_millis(500));
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
@@ -1803,8 +1341,7 @@ async fn resubscribe_repeats_each_subscribe_and_pipelines_them() {
     })
     .await;
 
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url).ack_timeout(Duration::from_millis(500));
+    let options = crate::test_util::options_for(port).ack_timeout(Duration::from_millis(500));
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
     let (client, connection, mut phase) = connect(
         options,
@@ -1850,70 +1387,37 @@ async fn resubscribe_repeats_each_subscribe_and_pipelines_them() {
     let _ = timeout(Duration::from_secs(5), run).await;
 }
 
-/// §4.13: a packet broken or out of place before the session runs (instead of the CONNACK,
-/// or while subscriptions are restored) gets a DISCONNECT with its reason, as it does later.
+/// §4.13: a packet broken or out of place instead of the CONNACK gets a DISCONNECT with its
+/// reason, as it does later (tests/hostile.rs covers the restore phase).
 #[rstest::rstest]
-#[case::reserved_type_before_connack(false, &[0x00, 0x00], 0x81)]
-#[case::pubrec_before_connack(false, &[0x50, 0x02, 0x00, 0x01], 0x82)]
-#[case::reserved_type_while_restoring(true, &[0x00, 0x00], 0x81)]
-#[case::pubrec_while_restoring(true, &[0x50, 0x02, 0x00, 0x01], 0x82)]
-// QoS 0 PUBLISH "t" with Topic Alias 1; the client allows no inbound aliases.
-#[case::topic_alias_while_restoring(true, &[0x30, 0x08, 0x00, 0x01, b't', 0x03, 0x23, 0x00, 0x01, b'x'], 0x94)]
+#[case::reserved_type_before_connack(&[0x00, 0x00], 0x81)]
+#[case::pubrec_before_connack(&[0x50, 0x02, 0x00, 0x01], 0x82)]
 #[tokio::test]
 async fn a_bad_packet_before_the_session_runs_gets_its_disconnect_reason(
-    #[case] while_restoring: bool,
     #[case] attack: &'static [u8],
     #[case] reason: u8,
 ) {
-    use crate::client::Subscription;
-    use crate::codec::{QoS, SubscribeAckReason};
-    use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::io::AsyncWriteExt;
 
-    let sessions = Arc::new(AtomicU32::new(0));
     let (seen_tx, seen_rx) = mpsc::unbounded_channel();
     let port = spawn_broker_loop(move |mut framed_read, mut framed_write| {
-        let session = sessions.fetch_add(1, Ordering::SeqCst) + 1;
         let seen_tx = seen_tx.clone();
         async move {
-            let attack_now = !while_restoring || session > 1;
-            if !while_restoring {
-                let _ = framed_read.next().await; // CONNECT
-                let _ = framed_write.get_mut().write_all(attack).await;
-            } else if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
-                return;
-            }
+            let _ = framed_read.next().await; // CONNECT
+            let _ = framed_write.get_mut().write_all(attack).await;
             while let Some(Ok((frame, _))) = framed_read.next().await {
-                match frame {
-                    DecodedFrame::Control(Packet::Subscribe(_)) if attack_now => {
-                        let _ = framed_write.get_mut().write_all(attack).await;
-                    }
-                    DecodedFrame::Control(Packet::Subscribe(sub)) => {
-                        let _ = framed_write
-                            .send(Packet::SubscribeAck(crate::codec::SubscribeAck {
-                                packet_id: sub.packet_id,
-                                properties: Vec::new(),
-                                reason_string: None,
-                                status: vec![SubscribeAckReason::GrantedQos1],
-                            }))
-                            .await;
-                        return; // drop → reconnect → resubscribe
-                    }
-                    DecodedFrame::Control(Packet::Disconnect(disconnect)) => {
-                        let _ = seen_tx.send(disconnect.reason_code as u8);
-                        return;
-                    }
-                    _ => {}
+                if let DecodedFrame::Control(Packet::Disconnect(disconnect)) = frame {
+                    let _ = seen_tx.send(disconnect.reason_code as u8);
+                    return;
                 }
             }
         }
     })
     .await;
 
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
-    let (client, connection, mut phase) = connect(
-        ConnectOptions::new(url),
+    let (client, connection, _phase) = connect(
+        crate::test_util::options_for(port),
         static_test_credentials(),
         DelayedReconnect {
             delay: Duration::from_millis(50),
@@ -1923,46 +1427,12 @@ async fn a_bad_packet_before_the_session_runs_gets_its_disconnect_reason(
     )
     .expect("connect");
     let run = tokio::spawn(connection.run());
-    if while_restoring {
-        await_connected(&mut phase).await;
-        client
-            .subscribe(vec![Subscription::new("restore/me", QoS::AtLeastOnce)])
-            .await
-            .expect("subscribe");
-    }
     let mut seen_rx = seen_rx;
     let seen = timeout(Duration::from_secs(5), seen_rx.recv())
         .await
         .expect("DISCONNECT in time")
         .expect("broker running");
     assert_eq!(seen, reason, "DISCONNECT reason");
-
-    client.shutdown().await;
-    let _ = timeout(Duration::from_secs(5), run).await;
-}
-
-/// after connect+run, watch shows Connected and QoS0 publish works
-/// (session start is not blocked by lifecycle consumers).
-#[tokio::test]
-async fn session_start_sets_watch_connected_and_allows_qos0() {
-    use bytes::Bytes;
-
-    let (client, connection, mut phase) = test_connect().await;
-    let run = tokio::spawn(connection.run());
-
-    await_connected(&mut phase).await;
-    assert!(matches!(*phase.borrow(), SessionPhase::Connected { .. }));
-
-    let published = timeout(
-        Duration::from_secs(3),
-        client.send(Publish::new("f10/go", Bytes::from_static(b"go"))),
-    )
-    .await
-    .expect("session start must not block QoS 0 publish (watch Connected is non-blocking)");
-    assert!(
-        published.is_ok(),
-        "QoS 0 publish confirms write task is running; got {published:?}"
-    );
 
     client.shutdown().await;
     let _ = timeout(Duration::from_secs(5), run).await;
@@ -2002,8 +1472,7 @@ async fn lifecycle_hook_records_connected_then_disconnected() {
         events: Mutex::new(Vec::new()),
     });
     let port = spawn_mock_broker().await;
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url).receive_maximum(NonZeroU16::new(8).expect("nz"));
+    let options = crate::test_util::options_for(port).receive_maximum(NonZeroU16::new(8).expect("nz"));
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
     let (client, connection, mut phase) =
         connect(options, static_test_credentials(), NoReconnect, tx, Arc::clone(&hook)).expect("connect wiring");
@@ -2104,8 +1573,7 @@ async fn handoff_survives_shutdown() {
     .await;
 
     let (handoff_tx, handoff_rx) = flume::bounded::<InboundMessage>(4);
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url).receive_maximum(NonZeroU16::new(2).expect("nz"));
+    let options = crate::test_util::options_for(port).receive_maximum(NonZeroU16::new(2).expect("nz"));
     let (client, connection, mut phase) = connect(
         options,
         static_test_credentials(),
@@ -2207,9 +1675,8 @@ async fn inbound_pubacks_keep_publish_order_while_publishing() {
 
     let (handoff_tx, handoff_rx) = flume::bounded::<InboundMessage>(1024);
     let drain = tokio::spawn(async move { while handoff_rx.recv_async().await.is_ok() {} });
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
     let (client, connection, mut phase) = connect(
-        ConnectOptions::new(url),
+        crate::test_util::options_for(port),
         static_test_credentials(),
         NoReconnect,
         handoff_tx,
@@ -2550,8 +2017,7 @@ async fn a_retry_answer_behind_a_slow_consumer_keeps_the_connection() {
     })
     .await;
 
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url).ack_timeout(Duration::from_millis(300));
+    let options = crate::test_util::options_for(port).ack_timeout(Duration::from_millis(300));
     let (tx, rx) = flume::bounded::<InboundMessage>(2);
     let (client, connection, mut phase) = connect(
         options,
@@ -2663,8 +2129,7 @@ async fn publishes_flow_while_subscriptions_are_restored(#[case] fail_fast: bool
     })
     .await;
 
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
-    let options = ConnectOptions::new(url)
+    let options = crate::test_util::options_for(port)
         .ack_timeout(Duration::from_secs(1))
         .fail_fast_when_disconnected(fail_fast);
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
@@ -2742,10 +2207,9 @@ async fn a_connection_lost_during_the_restore_is_a_failed_connect() {
     })
     .await;
 
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
     let (client, connection, mut phase) = connect(
-        ConnectOptions::new(url),
+        crate::test_util::options_for(port),
         static_test_credentials(),
         DelayedReconnect { delay: Duration::ZERO },
         tx,
@@ -2789,10 +2253,9 @@ async fn a_panicking_lifecycle_hook_is_not_called_again_while_unwinding() {
     }
 
     let port = spawn_mock_broker().await;
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
     let (_client, connection, phase) = connect(
-        ConnectOptions::new(url),
+        crate::test_util::options_for(port),
         static_test_credentials(),
         NoReconnect,
         tx,

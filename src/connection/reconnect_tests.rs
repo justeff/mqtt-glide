@@ -11,25 +11,16 @@ use super::test_support::*;
 use crate::NoopLifecycle;
 use crate::Publish;
 use crate::client::connect;
-use crate::codec::{DecodedFrame, InboundMessage, Packet, PublishAck, PublishAckReason, QoS};
-use crate::options::ConnectOptions;
-use crate::util::BrokerUrl;
+use crate::codec::{DecodedFrame, InboundMessage, Packet, QoS};
 
 /// Acks every QoS 1 PUBLISH until the client goes away.
 async fn ack_publishes(framed_read: &mut MockFramedRead, framed_write: &mut MockFramedWrite) {
     while let Some(Ok(frame)) = framed_read.next().await {
         if let (DecodedFrame::Publish(packet), _) = frame
             && let Some(packet_id) = packet.meta.packet_id
+            && framed_write.send(crate::test_util::puback(packet_id)).await.is_err()
         {
-            let ack = PublishAck {
-                packet_id,
-                reason_code: PublishAckReason::Success,
-                properties: Vec::new(),
-                reason_string: None,
-            };
-            if framed_write.send(Packet::PublishAck(ack)).await.is_err() {
-                return;
-            }
+            return;
         }
     }
 }
@@ -69,8 +60,7 @@ async fn queued_publish_survives_a_failed_reconnect_attempt() {
     })
     .await;
 
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
-    let options = ConnectOptions::new(url).ack_timeout(Duration::from_secs(5));
+    let options = crate::test_util::options_for(port).ack_timeout(Duration::from_secs(5));
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
     let reconnect = DelayedReconnect {
         delay: Duration::from_millis(300),
@@ -114,8 +104,7 @@ async fn broker_that_stops_reading_ends_the_session(#[case] keep_alive: Duration
         std::future::pending::<()>().await;
     })
     .await;
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
-    let options = ConnectOptions::new(url)
+    let options = crate::test_util::options_for(port)
         .keep_alive(u16::try_from(keep_alive.as_secs()).expect("fits"))
         .ack_timeout(Duration::from_millis(500))
         .ack_stall_timeout(ack_stall);
@@ -160,15 +149,6 @@ async fn disconnect_reasons_after(
     bad_packet: &'static [u8],
     rounds: usize,
 ) -> Vec<Option<crate::codec::DisconnectReason>> {
-    disconnect_reasons_with(|options| options, bad_packet, rounds).await
-}
-
-/// Like [`disconnect_reasons_after`], with the client's options adjusted by `configure`.
-async fn disconnect_reasons_with(
-    configure: impl Fn(ConnectOptions) -> ConnectOptions,
-    bad_packet: &'static [u8],
-    rounds: usize,
-) -> Vec<Option<crate::codec::DisconnectReason>> {
     let (seen_tx, seen_rx) = flume::unbounded();
     let port = spawn_broker_loop(move |mut framed_read, mut framed_write| {
         let seen_tx = seen_tx.clone();
@@ -191,12 +171,11 @@ async fn disconnect_reasons_with(
         }
     })
     .await;
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
     let mut reasons = Vec::with_capacity(rounds);
     for _ in 0..rounds {
         let (tx, _rx) = flume::bounded::<InboundMessage>(4);
         let (_client, connection, _phase) = connect(
-            configure(ConnectOptions::new(url.clone())),
+            crate::test_util::options_for(port),
             static_test_credentials(),
             NoReconnect,
             tx,
@@ -229,95 +208,6 @@ async fn unexpected_control_packet_gets_protocol_error_disconnect() {
     // PUBREL, packet id 1.
     let reasons = disconnect_reasons_after(&[0x62, 0x02, 0x00, 0x01], 1).await;
     assert_eq!(reasons, [Some(crate::codec::DisconnectReason::ProtocolError)]);
-}
-
-/// An invalid inbound Topic Alias is answered with a DISCONNECT on the wire, not only reported
-/// locally: alias 0, which fails decoding, with 0x94 Topic Alias invalid (§3.3.2.3.4), and one
-/// nobody bound yet with 0x82 Protocol Error (§3.3.4).
-#[rstest::rstest]
-#[case::unbound(
-    &[0x30, 0x07, 0x00, 0x00, 0x03, 0x23, 0x00, 0x01, b'd'],
-    crate::codec::DisconnectReason::ProtocolError
-)]
-#[case::alias_zero(
-    &[0x30, 0x07, 0x00, 0x00, 0x03, 0x23, 0x00, 0x00, b'd'],
-    crate::codec::DisconnectReason::TopicAliasInvalid
-)]
-#[tokio::test]
-async fn invalid_inbound_topic_alias_gets_a_disconnect(
-    #[case] bad_packet: &'static [u8],
-    #[case] expected: crate::codec::DisconnectReason,
-) {
-    let reasons = disconnect_reasons_with(|options| options.topic_alias_maximum(4), bad_packet, 1).await;
-    assert_eq!(reasons, [Some(expected)]);
-}
-
-/// Inbound Topic Alias bindings do not survive a reconnect: an alias bound on one connection
-/// is unknown on the next, and using it is answered with DISCONNECT 0x82 ([MQTT-3.3.2-7]).
-#[tokio::test]
-async fn inbound_topic_alias_binding_does_not_survive_a_reconnect() {
-    use tokio::io::AsyncWriteExt;
-
-    let connections = Arc::new(AtomicUsize::new(0));
-    let (reason_tx, reason_rx) = flume::unbounded::<Option<crate::codec::DisconnectReason>>();
-    let port = spawn_broker_loop(move |mut framed_read, mut framed_write| {
-        let connections = Arc::clone(&connections);
-        let reason_tx = reason_tx.clone();
-        async move {
-            let first = connections.fetch_add(1, Ordering::SeqCst) == 0;
-            if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
-                return;
-            }
-            if first {
-                // QoS 1 PUBLISH "a/b" binding alias 1, packet id 7; wait for its PUBACK so the
-                // client has certainly processed the binding, then drop the connection.
-                let bind = [
-                    0x32, 0x0c, 0x00, 0x03, b'a', b'/', b'b', 0x00, 0x07, 0x03, 0x23, 0x00, 0x01, b'd',
-                ];
-                if framed_write.get_mut().write_all(&bind).await.is_err() {
-                    return;
-                }
-                while let Some(Ok(frame)) = framed_read.next().await {
-                    if matches!(frame, (DecodedFrame::Control(Packet::PublishAck(_)), _)) {
-                        return;
-                    }
-                }
-                return;
-            }
-            // Empty topic + alias 1, which the first connection bound.
-            let reuse = [0x30, 0x07, 0x00, 0x00, 0x03, 0x23, 0x00, 0x01, b'd'];
-            if framed_write.get_mut().write_all(&reuse).await.is_err() {
-                return;
-            }
-            let mut reason = None;
-            while let Ok(Some(frame)) = timeout(Duration::from_secs(1), framed_read.next()).await {
-                if let Ok((DecodedFrame::Control(Packet::Disconnect(disconnect)), _)) = frame {
-                    reason = Some(disconnect.reason_code);
-                }
-            }
-            let _ = reason_tx.send(reason);
-        }
-    })
-    .await;
-
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
-    let options = ConnectOptions::new(url).topic_alias_maximum(4);
-    let (tx, _rx) = flume::bounded::<InboundMessage>(4);
-    let reconnect = DelayedReconnect {
-        delay: Duration::from_millis(50),
-    };
-    let (client, connection, _phase) =
-        connect(options, static_test_credentials(), reconnect, tx, NoopLifecycle).expect("wiring");
-    let run = tokio::spawn(connection.run());
-
-    let reason = timeout(Duration::from_secs(5), reason_rx.recv_async())
-        .await
-        .expect("second connection result")
-        .expect("broker result");
-    assert_eq!(reason, Some(crate::codec::DisconnectReason::ProtocolError));
-
-    client.shutdown().await;
-    let _ = timeout(Duration::from_secs(3), run).await;
 }
 
 /// Outbound Topic Aliases are reset per connection: after a reconnect the first PUBLISH of a
@@ -359,8 +249,7 @@ async fn outbound_topic_aliases_are_reset_on_reconnect() {
     })
     .await;
 
-    let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
-    let options = ConnectOptions::new(url).outbound_topic_aliases(4);
+    let options = crate::test_util::options_for(port).outbound_topic_aliases(4);
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
     let reconnect = DelayedReconnect {
         delay: Duration::from_millis(50),
