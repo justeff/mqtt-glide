@@ -56,6 +56,9 @@ pub(super) struct GracefulDisconnectCtx<'a> {
     pub(super) publish_waiters: &'a mut PublishWaiters,
     pub(super) inflight: &'a mut InflightPots,
     pub(super) flush_budget: Duration,
+    /// The session's PINGREQ timer (`None` without Keep Alive), carried on: a drain that
+    /// waits longer pings on schedule, or the broker closes the link for silence.
+    pub(super) ping: Option<tokio::time::Interval>,
     pub(super) command_rx: &'a mut CommandReceiver,
     pub(super) publish_limits: BrokerPublishLimits,
     pub(super) subscription_registry: &'a Arc<RwLock<SubscriptionRegistry>>,
@@ -107,6 +110,7 @@ where
         publish_waiters,
         inflight,
         flush_budget,
+        mut ping,
         command_rx,
         publish_limits,
         subscription_registry,
@@ -190,6 +194,14 @@ where
                     #[allow(unreachable_patterns, reason = "covers test-only control variants")]
                     Some(_) => {}
                 },
+                _ = async {
+                    match ping.as_mut() {
+                        Some(timer) => timer.tick().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    send_packet(framed, Packet::PingRequest, flush_abort).await?;
+                }
                 result = &mut read_done, if !read_finished => {
                     // Peer closed / read failed: no PUBACK can arrive any more.
                     let _ = result;

@@ -897,10 +897,6 @@ where
     }
 
     async fn on_ping_tick(&mut self, framed: &mut FramedWrite<W, V5Codec>) -> Result<(), Exit> {
-        // Belt-and-suspenders if notify fired in the same wake as this tick.
-        if self.links.stopping() {
-            return Ok(());
-        }
         if let Err(outcome) = self.check_pingresp() {
             return Err(self.finish_after_queued_acks(outcome));
         }
@@ -1151,6 +1147,7 @@ where
         command_rx: &mut CommandReceiver,
         read_done: oneshot::Receiver<()>,
         outcome: WriteOutcome,
+        ping: Option<tokio::time::Interval>,
     ) -> WriteOutcome {
         let links = self.links;
         finish_hot_path_write_outcome(
@@ -1161,6 +1158,7 @@ where
                 publish_waiters: &mut self.publish_waiters,
                 inflight: &mut self.inflight,
                 flush_budget: links.graceful_disconnect_timeout,
+                ping,
                 command_rx,
                 publish_limits: links.publish_limits,
                 subscription_registry: &links.registry,
@@ -1368,7 +1366,15 @@ where
                     }
                 } => {
                     let mut framed = lock_writer(&links.shared).await;
-                    step!('exit, framed, task.on_ping_tick(&mut framed).await);
+                    if links.stopping() {
+                        // The drain pings from here on: it must not wait a whole interval for
+                        // the tick this one used up.
+                        if let Some(timer) = ping_timer.as_mut() {
+                            timer.reset_immediately();
+                        }
+                    } else {
+                        step!('exit, framed, task.on_ping_tick(&mut framed).await);
+                    }
                 }
                 control = task.control_rx.recv() => {
                     let mut framed = lock_writer(&links.shared).await;
@@ -1414,7 +1420,8 @@ where
             }
         }
     };
-    task.finish_hot(&mut framed, command_rx, read_done, outcome).await
+    task.finish_hot(&mut framed, command_rx, read_done, outcome, ping_timer)
+        .await
 }
 
 /// Fail waiters for `outcome` and return it (exit helper for the write loop).

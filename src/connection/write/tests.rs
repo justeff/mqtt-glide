@@ -2458,6 +2458,7 @@ impl GracefulParts {
                 waiters: &mut self.waiters,
                 publish_waiters: &mut self.publish_waiters,
                 inflight: &mut self.inflight,
+                ping: None,
                 flush_budget,
                 command_rx: &mut self.command_rx,
                 publish_limits: BrokerPublishLimits {

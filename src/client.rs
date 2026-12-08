@@ -3313,6 +3313,61 @@ mod tests {
         let _ = run.await;
     }
 
+    /// A drain that waits for acknowledgements longer than the Keep Alive goes on pinging on
+    /// the session's schedule, so the broker does not close the connection for silence
+    /// before the client's DISCONNECT ([MQTT-3.1.2-22]): also when the drain starts just
+    /// before a PINGREQ is due.
+    #[tokio::test]
+    async fn a_long_drain_keeps_the_connection_alive() {
+        let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let first_ping = Arc::new(tokio::sync::Mutex::new(None));
+        let port = spawn_broker_once({
+            let events = Arc::clone(&events);
+            let first_ping = Arc::clone(&first_ping);
+            move |mut framed_read, mut framed_write| async move {
+                if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
+                    return;
+                }
+                let connected = tokio::time::Instant::now();
+                // Never acknowledges the publish: the drain waits out its budget.
+                while let Some(Ok((frame, _))) = framed_read.next().await {
+                    match frame {
+                        DecodedFrame::Publish(_) => events.lock().await.push("publish"),
+                        DecodedFrame::Control(Packet::PingRequest) => {
+                            events.lock().await.push("pingreq");
+                            first_ping.lock().await.get_or_insert(connected.elapsed());
+                            let _ = framed_write.send(Packet::PingResponse).await;
+                        }
+                        DecodedFrame::Control(Packet::Disconnect(_)) => {
+                            events.lock().await.push("disconnect");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await;
+        let options = client_options(port)
+            .keep_alive(1)
+            .graceful_disconnect_timeout(Duration::from_millis(1500));
+        let (client, _rx, run) = start(options).await;
+
+        // The session's first PINGREQ is due a second after the CONNECT.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let _completion = client
+            .try_start_publish(Publish::new("t/drain", "x").qos(QoS::AtLeastOnce))
+            .expect("enqueue");
+        client.shutdown().await;
+        assert_eq!(recorded_at_least(&events, 3).await[..2], ["publish", "pingreq"]);
+        let first_ping = first_ping.lock().await.expect("pinged");
+        assert!(
+            first_ping < Duration::from_millis(1400),
+            "pinged {first_ping:?} after the CONNECT, the broker allows 1.5 s"
+        );
+        let _ = run.await;
+    }
+
     /// A driver that never runs cannot keep `shutdown()` waiting longer than the drain budget
     /// plus the grace.
     #[tokio::test(start_paused = true)]
