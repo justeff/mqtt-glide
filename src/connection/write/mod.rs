@@ -16,6 +16,7 @@ mod tests;
 
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -715,6 +716,431 @@ pub(crate) struct WriteSession {
     pub restore_ready: Option<oneshot::Sender<()>>,
 }
 
+/// What the write task works with for one connection and never changes.
+struct Links<W> {
+    shared: SharedWriter<W>,
+    registry: Arc<RwLock<SubscriptionRegistry>>,
+    cancel: StopSignal,
+    shutdown_notify: StopSignal,
+    graceful_disconnect_timeout: Duration,
+    keep_alive: Duration,
+    handoff_stalled: Arc<crate::connection::read::HandoffStall>,
+    inbound_activity: Arc<AtomicBool>,
+    inbound_publish_ack_counter: Option<Arc<AtomicUsize>>,
+    read_stop: StopSignal,
+    generation: Generation,
+    publish_limits: BrokerPublishLimits,
+    subscription_identifiers_available: bool,
+    filter_support: crate::connection::subscriptions::FilterSupport,
+    socket_written: Option<Arc<AtomicBool>>,
+    /// Counts flushes that found the socket full and then got bytes out (see [`FlushAbort`]).
+    blocked_progress: AtomicU32,
+    will_on_drop: Option<Arc<AtomicBool>>,
+}
+
+impl<W> Links<W> {
+    fn stopping(&self) -> bool {
+        self.shutdown_notify.is_cancelled() || self.cancel.is_cancelled()
+    }
+}
+
+/// What the write task keeps for one connection and changes as it goes; one method per event of
+/// [`run`]'s loop.
+struct WriteTask<'l, W> {
+    links: &'l Links<W>,
+    flush_abort: FlushAbort<'l>,
+    control_rx: ControlReceiver,
+    waiters: SubUnsubWaiters,
+    publish_waiters: PublishWaiters,
+    inflight: InflightPots,
+    restore: restore::Restore,
+    ack_watch: Option<ack_watch::AckWatch>,
+    awaiting_pingresp: bool,
+    /// `blocked_progress` when the PINGRESP watchdog last looked.
+    ping_seen_progress: u32,
+}
+
+/// How a step of the write loop leaves it.
+enum Exit {
+    /// Through [`finish_hot_path_write_outcome`], with the writer still held: a write that
+    /// failed, or a shutdown that won a flush.
+    Hot(WriteOutcome),
+    /// Waiters already failed: the task returns this as it is.
+    Done(WriteOutcome),
+}
+
+impl From<WriteOutcome> for Exit {
+    fn from(outcome: WriteOutcome) -> Self {
+        Self::Hot(outcome)
+    }
+}
+
+impl<'l, W> WriteTask<'l, W>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    /// Fails the waiters for `outcome` and returns it.
+    fn finish(&mut self, outcome: WriteOutcome) -> WriteOutcome {
+        finish_write_outcome(
+            &mut self.waiters,
+            &mut self.publish_waiters,
+            &mut self.inflight,
+            outcome,
+        )
+    }
+
+    /// [`Exit::Done`] for `outcome`, the queued acknowledgements applied first (best effort).
+    fn finish_after_queued_acks(&mut self, outcome: WriteOutcome) -> Exit {
+        let _ = self.apply_queued_acks();
+        Exit::Done(self.finish(outcome))
+    }
+
+    fn apply_queued_acks(&mut self) -> Result<Option<DisconnectReason>, WriteOutcome> {
+        apply_queued_acks(
+            &mut self.control_rx,
+            &mut self.waiters,
+            &mut self.publish_waiters,
+            &mut self.inflight,
+            &self.links.registry,
+            self.links.generation,
+        )
+    }
+
+    /// The restore, and what it works with.
+    fn restore_io<'a>(
+        &'a mut self,
+        framed: &'a mut FramedWrite<W, V5Codec>,
+    ) -> (&'a mut restore::Restore, restore::RestoreIo<'a, W>) {
+        let io = restore::RestoreIo {
+            framed,
+            inflight: &mut self.inflight,
+            waiters: &mut self.waiters,
+            registry: &self.links.registry,
+            flush_abort: self.flush_abort,
+            handoff: &self.links.handoff_stalled,
+            blocked_progress: &self.links.blocked_progress,
+        };
+        (&mut self.restore, io)
+    }
+
+    /// Publishes parked behind the broker's Receive Maximum go out as a PUBACK frees slots.
+    async fn send_window(&mut self, framed: &mut FramedWrite<W, V5Codec>) -> Result<(), Exit> {
+        send_parked_publishes(framed, &mut self.inflight, &mut self.publish_waiters, self.flush_abort).await?;
+        flush_writes(framed, self.flush_abort).await?;
+        Ok(())
+    }
+
+    /// The broker's answer to a subscribe or unsubscribe changed what the restore waits for.
+    async fn on_restore_change(&mut self, framed: &mut FramedWrite<W, V5Codec>) -> Result<(), Exit> {
+        let (restore, io) = self.restore_io(framed);
+        restore.on_change(io).await?;
+        Ok(())
+    }
+
+    async fn on_restore_wake(&mut self, framed: &mut FramedWrite<W, V5Codec>) -> Result<(), Exit> {
+        if self.links.stopping() {
+            return Ok(());
+        }
+        let (restore, io) = self.restore_io(framed);
+        restore.on_wake(io).await?;
+        Ok(())
+    }
+
+    /// Peer close or supervisor cancel: outstanding waiters must not hang on the lost
+    /// connection. Acknowledgements the read task got before the end still complete their
+    /// requests: a resumed session would resend an acknowledged publish, and a granted
+    /// subscription would be missing from the registry.
+    async fn on_cancel(&mut self, framed: &mut FramedWrite<W, V5Codec>) -> WriteOutcome {
+        let pending_disconnect = match self.apply_queued_acks() {
+            Ok(reason) => reason,
+            Err(outcome) => return self.finish(outcome),
+        };
+        // The read task ended on a packet it could not accept and queued a DISCONNECT reason;
+        // the cancel can win the race against that message.
+        if let Some(reason) = pending_disconnect {
+            send_disconnect_best_effort(framed, reason).await;
+        }
+        self.links.shared.pending_acks().close();
+        self.finish(WriteOutcome::Cancelled)
+    }
+
+    /// Whether the broker answered since the last PINGREQ; ends the connection if not.
+    fn check_pingresp(&mut self) -> Result<(), WriteOutcome> {
+        // Any inbound since the last tick proves broker liveness (not only PINGRESP).
+        // AcqRel pairs with read-task Release stores — do not weaken to Relaxed
+        // (delayed visibility can false-trigger PINGRESP timeout during handoff stall).
+        if self.links.inbound_activity.swap(false, Ordering::AcqRel) {
+            self.awaiting_pingresp = false;
+        }
+        // So does a full socket that drained: the PINGRESP may wait behind a backlog longer
+        // than Keep Alive on a slow uplink.
+        if peer_drained_socket(&self.links.blocked_progress, &mut self.ping_seen_progress) {
+            self.awaiting_pingresp = false;
+        }
+        // MQTT §3.1.2.10 SHOULD: no broker traffic within ~keep_alive after PINGREQ → close.
+        // Exception: full-handoff stall (self-induced unread) must not look like a dead peer.
+        if self.awaiting_pingresp && !self.links.handoff_stalled.is_stalled() {
+            return Err(WriteOutcome::Transport(TransportError::Unresponsive {
+                awaited: crate::error::Awaited::PingResp,
+                after: self.links.keep_alive,
+            }));
+        }
+        Ok(())
+    }
+
+    async fn on_ping_tick(&mut self, framed: &mut FramedWrite<W, V5Codec>) -> Result<(), Exit> {
+        // Belt-and-suspenders if notify fired in the same wake as this tick.
+        if self.links.stopping() {
+            return Ok(());
+        }
+        if let Err(outcome) = self.check_pingresp() {
+            return Err(self.finish_after_queued_acks(outcome));
+        }
+        send_packet(framed, Packet::PingRequest, self.flush_abort).await?;
+        self.publish_waiters.stats.ping_sent();
+        self.awaiting_pingresp = true;
+        release_idle_write_buffer(framed.write_buffer_mut());
+        Ok(())
+    }
+
+    /// Takes the control messages that are already queued too, and flushes: see
+    /// [`coalesce_ready_control_and_flush`]. `fed` PUBACKs already count toward its budget.
+    async fn coalesce_control(
+        &mut self,
+        framed: &mut FramedWrite<W, V5Codec>,
+        command_rx: &CommandReceiver,
+        fed: usize,
+    ) -> Result<(), WriteOutcome> {
+        coalesce_ready_control_and_flush(
+            &mut ControlCoalesceCtx {
+                framed,
+                control_rx: &mut self.control_rx,
+                command_rx,
+                waiters: &mut self.waiters,
+                publish_waiters: &mut self.publish_waiters,
+                inflight: &mut self.inflight,
+                subscription_registry: &self.links.registry,
+                generation: self.links.generation,
+                inbound_publish_ack_counter: self.links.inbound_publish_ack_counter.as_ref(),
+                pending_acks: self.links.shared.pending_acks(),
+                flush_abort: self.flush_abort,
+            },
+            fed,
+        )
+        .await
+    }
+
+    /// The read task found a protocol error and asks for a DISCONNECT with `reason`, which is
+    /// terminal ([MQTT-3.14.4-1/2]): nothing may follow it, also not the PUBACKs the read task
+    /// writes once the writer is released, nor a drain after a `shutdown()` that cuts its flush
+    /// short (see `graceful_disconnect`). A failed send leaves through the hot exit, with the
+    /// writer.
+    async fn on_protocol_disconnect(
+        &mut self,
+        mut framed: tokio::sync::MutexGuard<'l, FramedWrite<W, V5Codec>>,
+        reason: DisconnectReason,
+    ) -> Result<WriteOutcome, (tokio::sync::MutexGuard<'l, FramedWrite<W, V5Codec>>, WriteOutcome)> {
+        let pending_acks = self.links.shared.pending_acks();
+        if let Err(outcome) = io::send_protocol_disconnect(&mut framed, reason, self.flush_abort, pending_acks).await {
+            return Err((framed, outcome));
+        }
+        fail_waiters_for_outcome(
+            &mut self.waiters,
+            &mut self.publish_waiters,
+            &mut self.inflight,
+            &WriteOutcome::Cancelled,
+        );
+        // Close the Network Connection immediately ([MQTT-3.14.4-2]) before waiting for the
+        // supervisor's cancel (so the read task's typed ProtocolError still wins). Bounded: a TLS
+        // or WebSocket close waits for a peer that may have stopped reading, and the supervisor
+        // and `shutdown()` wait for this task.
+        let _ = tokio::time::timeout(io::PENDING_DISCONNECT_BUDGET, framed.close()).await;
+        drop(framed);
+        self.links.cancel.cancelled().await;
+        Ok(WriteOutcome::Cancelled)
+    }
+
+    /// A control message from the read task or the client, but a protocol DISCONNECT
+    /// ([`Self::on_protocol_disconnect`]).
+    async fn on_control(
+        &mut self,
+        framed: &mut FramedWrite<W, V5Codec>,
+        command_rx: &CommandReceiver,
+        control: ControlMessage,
+    ) -> Result<(), Exit> {
+        let generation = self.links.generation;
+        match control {
+            #[cfg(test)]
+            ControlMessage::StubExitWrite => return Err(Exit::Done(WriteOutcome::StubExit)),
+            #[cfg(test)]
+            ControlMessage::PingReq => {
+                if self.links.stopping() {
+                    return Ok(());
+                }
+                if let Err(outcome) = self.check_pingresp() {
+                    return Err(Exit::Done(self.finish(outcome)));
+                }
+                send_packet(framed, Packet::PingRequest, self.flush_abort).await?;
+                self.awaiting_pingresp = true;
+            }
+            #[cfg(test)]
+            ControlMessage::Disconnect => {
+                // DISCONNECT is terminal ([MQTT-3.14.4-1/2]) — do not process further control.
+                send_packet(
+                    framed,
+                    Packet::Disconnect(crate::codec::Disconnect::default()),
+                    self.flush_abort,
+                )
+                .await?;
+                return Err(Exit::Done(self.finish(WriteOutcome::Shutdown)));
+            }
+            ControlMessage::ProtocolDisconnect(_) => unreachable!("handled by the loop"),
+            ControlMessage::SubscribeAck {
+                ack,
+                generation: ack_generation,
+            } => complete_subscribe_ack(
+                &mut self.waiters,
+                &mut self.inflight,
+                &self.links.registry,
+                generation,
+                ack_generation,
+                ack,
+            )?,
+            ControlMessage::UnsubscribeAck {
+                ack,
+                generation: ack_generation,
+            } => complete_unsubscribe_ack(
+                &mut self.waiters,
+                &mut self.inflight,
+                &self.links.registry,
+                generation,
+                ack_generation,
+                ack,
+            )?,
+            ControlMessage::PublishAck {
+                ack,
+                generation: ack_generation,
+            } => {
+                complete_publish_ack(
+                    &mut self.publish_waiters,
+                    &mut self.inflight,
+                    generation,
+                    ack_generation,
+                    ack,
+                );
+                // Take the control messages that are already queued too, PUBACKs from
+                // concurrent publishers above all: one turn of this loop each cost a writer
+                // lock, a token poll and the timers per PUBACK. With publishes parked behind the
+                // broker's Receive Maximum, the slots they free also go out in one write instead
+                // of one each.
+                self.coalesce_control(framed, command_rx, 0).await?;
+            }
+            message @ (ControlMessage::AcksPending | ControlMessage::FlushWrites) => {
+                // FlushWrites: PUBACKs the read task fed into the buffer wait for a flush.
+                let mut fed = 0;
+                if matches!(message, ControlMessage::AcksPending) {
+                    let pending_acks = self.links.shared.pending_acks();
+                    match pending_acks.feed(framed, self.links.inbound_publish_ack_counter.as_ref()) {
+                        Ok(count) => fed = count,
+                        Err(outcome) => return Err(Exit::Done(self.finish(outcome))),
+                    }
+                }
+                // The queued PUBACKs just fed count toward the coalesce budget.
+                self.coalesce_control(framed, command_rx, fed).await?;
+            }
+            ControlMessage::Auth(auth) => send_packet(framed, Packet::Auth(*auth), self.flush_abort).await?,
+            #[cfg(test)]
+            ControlMessage::StubExitRead => {}
+        }
+        Ok(())
+    }
+
+    /// The ack watchdog's look: ends the connection when the broker left a request unanswered
+    /// for too long, with the waiters failed. Rearms `ack_look`, or disarms it when nothing is
+    /// outstanding.
+    fn on_ack_look(&mut self, ack_look: Pin<&mut tokio::time::Sleep>, armed: &mut bool) -> Option<WriteOutcome> {
+        let watch = self.ack_watch.as_mut()?;
+        if self.publish_waiters.by_id.is_empty() && self.waiters.is_empty() {
+            *armed = false;
+            return None;
+        }
+        ack_look.reset(crate::util::deadline_after(watch.interval()));
+        let held_up = watch.client_held_up(&self.links.handoff_stalled, &self.links.blocked_progress);
+        let head = self.publish_waiters.by_id.values().map(|publish| publish.seq).min();
+        let awaited = watch.look(held_up, head, self.waiters.watched())?;
+        if self.links.stopping() {
+            return None;
+        }
+        let after = watch.limit();
+        tracing::warn!(%awaited, ?after, "broker unresponsive: ending the connection");
+        let _ = self.apply_queued_acks();
+        Some(self.finish(WriteOutcome::Transport(TransportError::Unresponsive { awaited, after })))
+    }
+
+    async fn on_command(
+        &mut self,
+        framed: &mut FramedWrite<W, V5Codec>,
+        command_rx: &mut CommandReceiver,
+        command: Option<crate::connection::channels::ClientCommand>,
+    ) -> Result<(), Exit> {
+        let Some(command) = command else {
+            return Err(Exit::Done(self.finish(WriteOutcome::CommandChannelClosed)));
+        };
+        let dispatched = dispatch_client_command(
+            command,
+            &mut CommandDispatchCtx {
+                framed,
+                command_rx,
+                waiters: &mut self.waiters,
+                publish_waiters: &mut self.publish_waiters,
+                inflight: &mut self.inflight,
+                publish_limits: self.links.publish_limits,
+                flush_abort: self.flush_abort,
+                subscription_identifiers_available: self.links.subscription_identifiers_available,
+                filter_support: self.links.filter_support,
+            },
+            true, // primary recv path coalesces ready PUBLISHes
+        )
+        .await?;
+        match dispatched {
+            CommandDispatch::Continue => Ok(()),
+            #[cfg(test)]
+            CommandDispatch::GracefulShutdown => Err(Exit::Hot(WriteOutcome::Shutdown)),
+        }
+    }
+
+    /// Ends the task for a hot exit: see [`finish_hot_path_write_outcome`].
+    async fn finish_hot(
+        &mut self,
+        framed: &mut FramedWrite<W, V5Codec>,
+        command_rx: &mut CommandReceiver,
+        read_done: oneshot::Receiver<()>,
+        outcome: WriteOutcome,
+    ) -> WriteOutcome {
+        let links = self.links;
+        finish_hot_path_write_outcome(
+            framed,
+            GracefulDisconnectCtx {
+                control_rx: &mut self.control_rx,
+                waiters: &mut self.waiters,
+                publish_waiters: &mut self.publish_waiters,
+                inflight: &mut self.inflight,
+                flush_budget: links.graceful_disconnect_timeout,
+                command_rx,
+                publish_limits: links.publish_limits,
+                subscription_registry: &links.registry,
+                generation: links.generation,
+                read_stop: &links.read_stop,
+                pending_acks: links.shared.pending_acks(),
+                will_on_drop: links.will_on_drop.as_deref(),
+            },
+            read_done,
+            outcome,
+        )
+        .await
+    }
+}
+
 /// Runs the write task until cancelled, shut down, or signalled to exit.
 ///
 /// Control messages are prioritized over application commands.
@@ -728,79 +1154,99 @@ pub(crate) struct WriteSession {
 /// `command_rx` is the client's command channel, which outlives the session: commands still in
 /// it when the connection is lost go out on the next one.
 pub(crate) async fn run<W>(
-    mut control_rx: ControlReceiver,
+    control_rx: ControlReceiver,
     command_rx: &mut CommandReceiver,
     #[cfg(test)] mut stub_exit_rx: mpsc::Receiver<()>,
     shared: SharedWriter<W>,
     session: WriteSession,
-    mut inflight: InflightPots,
+    inflight: InflightPots,
     read_done: oneshot::Receiver<()>,
 ) -> WriteOutcome
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let subscription_registry = session.subscription_registry;
-    let cancel = session.cancel;
-    let shutdown_notify = session.shutdown_notify;
-    let graceful_disconnect_timeout = session.graceful_disconnect_timeout;
-    let mut waiters = SubUnsubWaiters::new();
+    let links = Links {
+        shared,
+        registry: session.subscription_registry,
+        cancel: session.cancel,
+        shutdown_notify: session.shutdown_notify,
+        graceful_disconnect_timeout: session.graceful_disconnect_timeout,
+        keep_alive: session.keep_alive,
+        handoff_stalled: session.handoff_stalled,
+        inbound_activity: session.inbound_activity,
+        inbound_publish_ack_counter: session.bench_inbound_publish_ack_counter,
+        read_stop: session.read_stop,
+        generation: session.generation,
+        publish_limits: BrokerPublishLimits {
+            max_qos: session.max_qos,
+            retain_available: session.retain_available,
+        },
+        subscription_identifiers_available: session.subscription_identifiers_available,
+        filter_support: session.filter_support,
+        socket_written: session.socket_written,
+        blocked_progress: AtomicU32::new(0),
+        will_on_drop: session.will_on_drop,
+    };
     let mut publish_waiters = PublishWaiters::with_carry(session.session_carry, session.resumable);
     publish_waiters.aliases = crate::connection::topic_alias::OutboundTopicAliases::new(session.outbound_topic_aliases);
     publish_waiters.stats = session.stats;
-    let mut ping_timer = keep_alive_ping_timer(session.keep_alive);
-    let keep_alive = session.keep_alive;
-    let handoff_stalled = session.handoff_stalled;
-    let inbound_activity = session.inbound_activity;
-    let inbound_publish_ack_counter = session.bench_inbound_publish_ack_counter;
-    let read_stop = session.read_stop;
-    let pending_acks = shared.pending_acks();
-    let subscription_identifiers_available = session.subscription_identifiers_available;
-    let filter_support = session.filter_support;
-    let mut restore = restore::Restore::new(
-        session.restore_ready,
-        session.ack_timeout,
-        filter_support,
-        subscription_identifiers_available,
-    );
-    let mut awaiting_pingresp = false;
-    let generation = session.generation;
-    let publish_limits = BrokerPublishLimits {
-        max_qos: session.max_qos,
-        retain_available: session.retain_available,
-    };
+    let ack_watch = ack_watch::AckWatch::new(session.ack_stall_timeout);
     // Hot-path flushes race both tokens so stuck poll_write cannot block cancel/shutdown, and
     // give up after 1.5 x Keep Alive, the span after which a broker gives up on a silent
     // client (§3.1.2.10).
-    let socket_written = session.socket_written;
-    let blocked_progress = AtomicU32::new(0);
-    // `blocked_progress` when the PINGRESP watchdog last looked.
-    let mut ping_seen_progress = 0;
-    let mut ack_watch = ack_watch::AckWatch::new(session.ack_stall_timeout);
-    let will_on_drop = session.will_on_drop;
     let flush_abort = FlushAbort::Hot {
-        cancel: &cancel,
-        shutdown_notify: &shutdown_notify,
+        cancel: &links.cancel,
+        shutdown_notify: &links.shutdown_notify,
         // Without Keep Alive the ack watchdog's timeout bounds a write nobody reads.
-        stall_limit: if keep_alive.is_zero() {
+        stall_limit: if links.keep_alive.is_zero() {
             ack_watch.as_ref().map(ack_watch::AckWatch::limit)
         } else {
-            Some(keep_alive * 3 / 2)
+            Some(links.keep_alive * 3 / 2)
         },
-        socket_written: socket_written.as_deref(),
-        blocked_progress: &blocked_progress,
+        socket_written: links.socket_written.as_deref(),
+        blocked_progress: &links.blocked_progress,
     };
+    let mut task = WriteTask {
+        links: &links,
+        flush_abort,
+        control_rx,
+        waiters: SubUnsubWaiters::new(),
+        publish_waiters,
+        inflight,
+        restore: restore::Restore::new(
+            session.restore_ready,
+            session.ack_timeout,
+            links.filter_support,
+            links.subscription_identifiers_available,
+        ),
+        ack_watch,
+        awaiting_pingresp: false,
+        ping_seen_progress: 0,
+    };
+    let mut ping_timer = keep_alive_ping_timer(links.keep_alive);
+
+    // One step of the loop: on its way out, a hot exit keeps the writer for the DISCONNECT.
+    macro_rules! step {
+        ($exit:lifetime, $framed:ident, $step:expr) => {
+            match $step {
+                Ok(()) => {}
+                Err(Exit::Hot(outcome)) => break $exit($framed, outcome),
+                Err(Exit::Done(outcome)) => return outcome,
+            }
+        };
+    }
 
     // Each step below takes the writer only while it writes, so that the read task can write
     // PUBACKs itself while this task waits (see `read::AcksOut`).
     let (mut framed, outcome) = 'exit: {
-        let mut framed = lock_writer(&shared).await;
+        let mut framed = lock_writer(&links.shared).await;
         // What the previous connection still owed: unacknowledged QoS-1 PUBLISHes first (resumed
         // session; original ids, DUP set, [MQTT-4.4.0-1]), then publishes it never sent.
         if let Err(outcome) = resend_carried(
             &mut framed,
-            &mut inflight,
-            &mut publish_waiters,
-            publish_limits,
+            &mut task.inflight,
+            &mut task.publish_waiters,
+            links.publish_limits,
             flush_abort,
         )
         .await
@@ -811,8 +1257,8 @@ where
         drop(framed);
 
         // Created once, not per iteration.
-        let shutdown_wait = shutdown_notify.cancelled();
-        let cancel_wait = cancel.cancelled();
+        let shutdown_wait = links.shutdown_notify.cancelled();
+        let cancel_wait = links.cancel.cancelled();
         // The ack watchdog's timer, created once and reset only when it is armed or looks, so a
         // publish costs it nothing (see `ack_watch`).
         let ack_look = tokio::time::sleep(Duration::ZERO);
@@ -825,50 +1271,33 @@ where
 
         loop {
             // A PUBACK handled in the previous iteration may have freed window slots.
-            if publish_waiters.waiting_for_window() > 0 && inflight.has_publish_capacity() {
-                let mut framed = lock_writer(&shared).await;
-                let sent =
-                    match send_parked_publishes(&mut framed, &mut inflight, &mut publish_waiters, flush_abort).await {
-                        Ok(()) => flush_writes(&mut framed, flush_abort).await,
-                        Err(outcome) => Err(outcome),
-                    };
-                if let Err(outcome) = sent {
-                    break 'exit (framed, outcome);
-                }
+            if task.publish_waiters.waiting_for_window() > 0 && task.inflight.has_publish_capacity() {
+                let mut framed = lock_writer(&links.shared).await;
+                step!('exit, framed, task.send_window(&mut framed).await);
             }
 
             // Whichever path took a request out of the waiters, the restore looks again: what it
             // held back may go now, and a refusal arms its retry.
-            if waiters.take_changed() && !shutdown_notify.is_cancelled() && !cancel.is_cancelled() {
-                let mut framed = lock_writer(&shared).await;
-                let io = restore::RestoreIo {
-                    framed: &mut framed,
-                    inflight: &mut inflight,
-                    waiters: &mut waiters,
-                    registry: &subscription_registry,
-                    flush_abort,
-                    handoff: &handoff_stalled,
-                    blocked_progress: &blocked_progress,
-                };
-                if let Err(outcome) = restore.on_change(io).await {
-                    break 'exit (framed, outcome);
-                }
+            if task.waiters.take_changed() && !links.stopping() {
+                let mut framed = lock_writer(&links.shared).await;
+                step!('exit, framed, task.on_restore_change(&mut framed).await);
             }
 
-            publish_waiters
-                .stats
-                .outbound_window(publish_waiters.by_id.len(), publish_waiters.waiting_for_window());
+            task.publish_waiters.stats.outbound_window(
+                task.publish_waiters.by_id.len(),
+                task.publish_waiters.waiting_for_window(),
+            );
 
             // Do not put `#[cfg(test)]` on a `tokio::select!` arm — the macro rejects it.
             #[cfg(test)]
             let stub_exit = stub_exit_rx.recv();
             #[cfg(not(test))]
             let stub_exit = std::future::pending::<Option<()>>();
-            let restore_wake = restore.wake_at();
+            let restore_wake = task.restore.wake_at();
             // Callers of parked publishes can give up after the gate below closed, and nothing else
             // may wake this loop (a broker withholding PUBACKs, Keep Alive off): look again now and
             // then, so the gate opens once the parked queue holds only publishes nobody waits for.
-            let gate_closed = publish_waiters.parked_full();
+            let gate_closed = task.publish_waiters.parked_full();
             if !gate_closed {
                 gate_recheck_armed = false;
             } else if !gate_recheck_armed {
@@ -876,8 +1305,8 @@ where
                 gate_recheck_armed = true;
             }
             if !ack_look_armed
-                && let Some(watch) = &ack_watch
-                && !(publish_waiters.by_id.is_empty() && waiters.is_empty())
+                && let Some(watch) = &task.ack_watch
+                && !(task.publish_waiters.by_id.is_empty() && task.waiters.is_empty())
             {
                 ack_look.as_mut().reset(crate::util::deadline_after(watch.interval()));
                 ack_look_armed = true;
@@ -888,286 +1317,33 @@ where
                 // App shutdown / session cancel before ping so the watchdog cannot turn a graceful
                 // teardown into `PINGRESP timed out` while read has already stopped marking activity.
                 () = &mut shutdown_wait => {
-                    let framed = lock_writer(&shared).await;
+                    let framed = lock_writer(&links.shared).await;
                     break 'exit (framed, WriteOutcome::Shutdown);
                 }
                 () = &mut cancel_wait => {
-                    let mut framed = lock_writer(&shared).await;
-                    // Peer close / supervisor cancel: outstanding QoS1 waiters must not hang
-                    // on connection loss. Acknowledgements the read task got before the end still
-                    // complete their requests: a resumed session would resend an acknowledged
-                    // publish, and a granted subscription would be missing from the registry.
-                    let pending_disconnect = match apply_queued_acks(
-                        &mut control_rx,
-                        &mut waiters,
-                        &mut publish_waiters,
-                        &mut inflight,
-                        &subscription_registry,
-                        generation,
-                    ) {
-                        Ok(reason) => reason,
-                        Err(outcome) => {
-                            return finish_write_outcome(&mut waiters, &mut publish_waiters, &mut inflight, outcome);
-                        }
-                    };
-                    // The read task ended on a packet it could not accept and queued a DISCONNECT
-                    // reason; the cancel can win the race against that message.
-                    if let Some(reason) = pending_disconnect {
-                        send_disconnect_best_effort(&mut framed, reason).await;
-                    }
-                    pending_acks.close();
-                    return finish_write_outcome(
-                        &mut waiters,
-                        &mut publish_waiters,
-                        &mut inflight,
-                        WriteOutcome::Cancelled,
-                    );
+                    let mut framed = lock_writer(&links.shared).await;
+                    return task.on_cancel(&mut framed).await;
                 }
-                ping_tick = async {
+                _ = async {
                     match ping_timer.as_mut() {
                         Some(timer) => timer.tick().await,
                         None => std::future::pending().await,
                     }
                 } => {
-                    let mut framed = lock_writer(&shared).await;
-                    let _ = ping_tick;
-                    // Belt-and-suspenders if notify fired in the same wake as this tick.
-                    if shutdown_notify.is_cancelled() || cancel.is_cancelled() {
-                        continue;
-                    }
-                    // Any inbound since the last tick proves broker liveness (not only PINGRESP).
-                    // AcqRel pairs with read-task Release stores — do not weaken to Relaxed
-                    // (delayed visibility can false-trigger PINGRESP timeout during handoff stall).
-                    if inbound_activity.swap(false, Ordering::AcqRel) {
-                        awaiting_pingresp = false;
-                    }
-                    // So does a full socket that drained: the PINGRESP may wait behind a backlog
-                    // longer than Keep Alive on a slow uplink.
-                    if peer_drained_socket(&blocked_progress, &mut ping_seen_progress) {
-                        awaiting_pingresp = false;
-                    }
-                    // MQTT §3.1.2.10 SHOULD: no broker traffic within ~keep_alive after PINGREQ → close.
-                    // Exception: full-handoff stall (self-induced unread) must not look like a dead peer.
-                    if awaiting_pingresp && !handoff_stalled.is_stalled() {
-                        let _ = apply_queued_acks(
-                            &mut control_rx,
-                            &mut waiters,
-                            &mut publish_waiters,
-                            &mut inflight,
-                            &subscription_registry,
-                            generation,
-                        );
-                        return finish_write_outcome(
-                            &mut waiters,
-                            &mut publish_waiters,
-                            &mut inflight,
-                            WriteOutcome::Transport(TransportError::Unresponsive {
-                                awaited: crate::error::Awaited::PingResp,
-                                after: keep_alive,
-                            }),
-                        );
-                    }
-                    if let Err(outcome) = send_packet(&mut framed, Packet::PingRequest, flush_abort).await {
-                        break 'exit (framed, outcome);
-                    }
-                    publish_waiters.stats.ping_sent();
-                    awaiting_pingresp = true;
-                    release_idle_write_buffer(framed.write_buffer_mut());
+                    let mut framed = lock_writer(&links.shared).await;
+                    step!('exit, framed, task.on_ping_tick(&mut framed).await);
                 }
-                control = control_rx.recv() => {
-                    let mut framed = lock_writer(&shared).await;
+                control = task.control_rx.recv() => {
+                    let mut framed = lock_writer(&links.shared).await;
                     match control {
-                        #[cfg(test)]
-                        Some(ControlMessage::StubExitWrite) => return WriteOutcome::StubExit,
-                        #[cfg(test)]
-                        Some(ControlMessage::PingReq) => {
-                            if shutdown_notify.is_cancelled() || cancel.is_cancelled() {
-                                continue;
-                            }
-                            if inbound_activity.swap(false, Ordering::AcqRel) {
-                                awaiting_pingresp = false;
-                            }
-                            if peer_drained_socket(&blocked_progress, &mut ping_seen_progress) {
-                                awaiting_pingresp = false;
-                            }
-                            if awaiting_pingresp && !handoff_stalled.is_stalled() {
-                                return finish_write_outcome(
-                                    &mut waiters,
-                                    &mut publish_waiters,
-                                    &mut inflight,
-                                    WriteOutcome::Transport(TransportError::Unresponsive {
-                                        awaited: crate::error::Awaited::PingResp,
-                                        after: keep_alive,
-                                    }),
-                                );
-                            }
-                            if let Err(outcome) =
-                                send_packet(&mut framed, Packet::PingRequest, flush_abort).await
-                            {
-                                break 'exit (framed, outcome);
-                            }
-                            awaiting_pingresp = true;
-                        }
-                        #[cfg(test)]
-                        Some(ControlMessage::Disconnect) => {
-                            // DISCONNECT is terminal ([MQTT-3.14.4-1/2]) — do not process further control.
-                            if let Err(outcome) = send_packet(
-                                &mut framed,
-                                Packet::Disconnect(crate::codec::Disconnect::default()),
-                                flush_abort,
-                            )
-                            .await
-                            {
-                                break 'exit (framed, outcome);
-                            }
-                            return finish_write_outcome(
-                                &mut waiters,
-                                &mut publish_waiters,
-                                &mut inflight,
-                                WriteOutcome::Shutdown,
-                            );
-                        }
                         Some(ControlMessage::ProtocolDisconnect(reason)) => {
-                            // DISCONNECT is terminal ([MQTT-3.14.4-1/2]) — do not process further control.
-                            // Nothing may follow it, also not the PUBACKs the read task writes once
-                            // the writer is dropped below, nor a drain after a `shutdown()` that cuts
-                            // its flush short (see `graceful_disconnect`).
-                            if let Err(outcome) =
-                                io::send_protocol_disconnect(&mut framed, reason, flush_abort, pending_acks).await
-                            {
-                                break 'exit (framed, outcome);
-                            }
-                            fail_waiters_for_outcome(
-                                &mut waiters,
-                                &mut publish_waiters,
-                                &mut inflight,
-                                &WriteOutcome::Cancelled,
-                            );
-                            // Close the Network Connection immediately ([MQTT-3.14.4-2]) before waiting
-                            // for supervisor cancel (so typed read ProtocolError still wins).
-                            // Bounded: a TLS or WebSocket close waits for a peer that may have stopped
-                            // reading, and the supervisor and `shutdown()` wait for this task.
-                            let _ = tokio::time::timeout(io::PENDING_DISCONNECT_BUDGET, framed.close()).await;
-                            drop(framed);
-                            cancel.cancelled().await;
-                            return WriteOutcome::Cancelled;
-                        }
-                        Some(ControlMessage::SubscribeAck {
-                            ack,
-                            generation: ack_generation,
-                        }) => {
-                            if let Err(outcome) = complete_subscribe_ack(
-                                &mut waiters,
-                                &mut inflight,
-                                &subscription_registry,
-                                generation,
-                                ack_generation,
-                                ack,
-                            ) {
-                                break 'exit (framed, outcome);
+                            match task.on_protocol_disconnect(framed, reason).await {
+                                Ok(outcome) => return outcome,
+                                Err((framed, outcome)) => break 'exit (framed, outcome),
                             }
                         }
-                        Some(ControlMessage::UnsubscribeAck {
-                            ack,
-                            generation: ack_generation,
-                        }) => {
-                            if let Err(outcome) = complete_unsubscribe_ack(
-                                &mut waiters,
-                                &mut inflight,
-                                &subscription_registry,
-                                generation,
-                                ack_generation,
-                                ack,
-                            ) {
-                                break 'exit (framed, outcome);
-                            }
-                        }
-                        Some(ControlMessage::PublishAck { ack, generation: ack_generation }) => {
-                            complete_publish_ack(
-                                &mut publish_waiters,
-                                &mut inflight,
-                                generation,
-                                ack_generation,
-                                ack,
-                            );
-                            // Take the control messages that are already queued too, PUBACKs from
-                            // concurrent publishers above all: one turn of this loop each cost a
-                            // writer lock, a token poll and the timers per PUBACK. With publishes
-                            // parked behind the broker's Receive Maximum, the slots they free also go
-                            // out in one write instead of one each.
-                            if let Err(outcome) = coalesce_ready_control_and_flush(
-                                &mut ControlCoalesceCtx {
-                                    framed: &mut framed,
-                                    control_rx: &mut control_rx,
-                                    command_rx,
-                                    waiters: &mut waiters,
-                                    publish_waiters: &mut publish_waiters,
-                                    inflight: &mut inflight,
-                                    subscription_registry: &subscription_registry,
-                                    generation,
-                                    inbound_publish_ack_counter: inbound_publish_ack_counter.as_ref(),
-                                    pending_acks,
-                                    flush_abort,
-                                },
-                                0,
-                            )
-                            .await
-                            {
-                                break 'exit (framed, outcome);
-                            }
-                        }
-                        Some(message @ (ControlMessage::AcksPending | ControlMessage::FlushWrites)) => {
-                            // FlushWrites: PUBACKs the read task fed into the buffer wait for a flush.
-                            let mut fed = 0;
-                            if matches!(message, ControlMessage::AcksPending) {
-                                match pending_acks.feed(&mut framed, inbound_publish_ack_counter.as_ref()) {
-                                    Ok(count) => fed = count,
-                                    Err(outcome) => {
-                                        return finish_write_outcome(
-                                            &mut waiters,
-                                            &mut publish_waiters,
-                                            &mut inflight,
-                                            outcome,
-                                        );
-                                    }
-                                }
-                            }
-                            if let Err(outcome) = coalesce_ready_control_and_flush(
-                                &mut ControlCoalesceCtx {
-                                    framed: &mut framed,
-                                    control_rx: &mut control_rx,
-                                    command_rx,
-                                    waiters: &mut waiters,
-                                    publish_waiters: &mut publish_waiters,
-                                    inflight: &mut inflight,
-                                    subscription_registry: &subscription_registry,
-                                    generation,
-                                    inbound_publish_ack_counter: inbound_publish_ack_counter.as_ref(),
-                                    pending_acks,
-                                    flush_abort,
-                                },
-                                fed, // the queued PUBACKs just fed, counted toward the coalesce budget
-                            )
-                            .await
-                            {
-                                break 'exit (framed, outcome);
-                            }
-                        }
-                        Some(ControlMessage::Auth(auth)) => {
-                            if let Err(outcome) = send_packet(&mut framed, Packet::Auth(*auth), flush_abort).await {
-                                break 'exit (framed, outcome);
-                            }
-                        }
-                        #[cfg(test)]
-                        Some(ControlMessage::StubExitRead) => {}
-                        None => {
-                            return finish_write_outcome(
-                                &mut waiters,
-                                &mut publish_waiters,
-                                &mut inflight,
-                                WriteOutcome::ControlChannelClosed,
-                            );
-                        }
+                        Some(control) => step!('exit, framed, task.on_control(&mut framed, command_rx, control).await),
+                        None => return task.finish(WriteOutcome::ControlChannelClosed),
                     }
                 }
                 () = async {
@@ -1176,138 +1352,32 @@ where
                         None => std::future::pending().await,
                     }
                 } => {
-                    let mut framed = lock_writer(&shared).await;
-                    if shutdown_notify.is_cancelled() || cancel.is_cancelled() {
-                        continue;
-                    }
-                    let io = restore::RestoreIo {
-                        framed: &mut framed,
-                        inflight: &mut inflight,
-                        waiters: &mut waiters,
-                        registry: &subscription_registry,
-                        flush_abort,
-                        handoff: &handoff_stalled,
-                        blocked_progress: &blocked_progress,
-                    };
-                    if let Err(outcome) = restore.on_wake(io).await {
-                        break 'exit (framed, outcome);
-                    }
+                    let mut framed = lock_writer(&links.shared).await;
+                    step!('exit, framed, task.on_restore_wake(&mut framed).await);
                 }
                 // After the control arm: acknowledgements already queued are applied first.
                 () = &mut ack_look, if ack_look_armed => {
-                    let Some(watch) = ack_watch.as_mut() else {
-                        continue;
-                    };
-                    if publish_waiters.by_id.is_empty() && waiters.is_empty() {
-                        ack_look_armed = false;
-                        continue;
-                    }
-                    ack_look.as_mut().reset(crate::util::deadline_after(watch.interval()));
-                    let held_up = watch.client_held_up(&handoff_stalled, &blocked_progress);
-                    let head = publish_waiters.by_id.values().map(|publish| publish.seq).min();
-                    if let Some(awaited) = watch.look(held_up, head, waiters.watched()) {
-                        if shutdown_notify.is_cancelled() || cancel.is_cancelled() {
-                            continue;
-                        }
-                        tracing::warn!(%awaited, after = ?watch.limit(), "broker unresponsive: ending the connection");
-                        let _ = apply_queued_acks(
-                            &mut control_rx,
-                            &mut waiters,
-                            &mut publish_waiters,
-                            &mut inflight,
-                            &subscription_registry,
-                            generation,
-                        );
-                        return finish_write_outcome(
-                            &mut waiters,
-                            &mut publish_waiters,
-                            &mut inflight,
-                            WriteOutcome::Transport(TransportError::Unresponsive {
-                                awaited,
-                                after: watch.limit(),
-                            }),
-                        );
+                    if let Some(outcome) = task.on_ack_look(ack_look.as_mut(), &mut ack_look_armed) {
+                        return outcome;
                     }
                 }
                 exit = stub_exit => {
+                    let _ = exit;
                     #[cfg(test)]
-                    {
-                        let _ = exit;
-                        return finish_write_outcome(
-                            &mut waiters,
-                            &mut publish_waiters,
-                            &mut inflight,
-                            WriteOutcome::StubExit,
-                        );
-                    }
+                    return task.finish(WriteOutcome::StubExit);
                     #[cfg(not(test))]
-                    {
-                        let _ = exit;
-                        unreachable!("stub_exit is pending in release builds");
-                    }
+                    unreachable!("stub_exit is pending in release builds");
                 }
                 () = &mut gate_recheck, if gate_closed => gate_recheck_armed = false,
                 // Full parked queue: leave commands in the bounded channel (backpressure).
                 command = command_rx.recv(), if !gate_closed => {
-                    let mut framed = lock_writer(&shared).await;
-                    let Some(cmd) = command else {
-                        return finish_write_outcome(
-                            &mut waiters,
-                            &mut publish_waiters,
-                            &mut inflight,
-                            WriteOutcome::CommandChannelClosed,
-                        );
-                    };
-                    match dispatch_client_command(
-                        cmd,
-                        &mut CommandDispatchCtx {
-                            framed: &mut framed,
-                            command_rx,
-                            waiters: &mut waiters,
-                            publish_waiters: &mut publish_waiters,
-                            inflight: &mut inflight,
-                            publish_limits,
-                            flush_abort,
-                            subscription_identifiers_available,
-                            filter_support,
-                        },
-                        true, // primary recv path coalesces ready PUBLISHes
-                    )
-                    .await
-                    {
-                        Ok(CommandDispatch::Continue) => {}
-                        #[cfg(test)]
-                        Ok(CommandDispatch::GracefulShutdown) => {
-                            break 'exit (framed, WriteOutcome::Shutdown);
-                        }
-                        Err(outcome) => {
-                            break 'exit (framed, outcome);
-                        }
-                    }
+                    let mut framed = lock_writer(&links.shared).await;
+                    step!('exit, framed, task.on_command(&mut framed, command_rx, command).await);
                 }
             }
         }
     };
-    finish_hot_path_write_outcome(
-        &mut framed,
-        GracefulDisconnectCtx {
-            control_rx: &mut control_rx,
-            waiters: &mut waiters,
-            publish_waiters: &mut publish_waiters,
-            inflight: &mut inflight,
-            flush_budget: graceful_disconnect_timeout,
-            command_rx,
-            publish_limits,
-            subscription_registry: &subscription_registry,
-            generation,
-            read_stop: &read_stop,
-            pending_acks,
-            will_on_drop: will_on_drop.as_deref(),
-        },
-        read_done,
-        outcome,
-    )
-    .await
+    task.finish_hot(&mut framed, command_rx, read_done, outcome).await
 }
 
 /// Fail waiters for `outcome` and return it (exit helper for the write loop).
