@@ -617,6 +617,8 @@ impl<H: InboundSink> Connection<H> {
                 {
                     self.assigned_client_id = None;
                 }
+                // Closed now, not held open (with whatever the broker sent) through the backoff.
+                drop((framed_read, framed_write));
                 return self.finish_session_or_redirect(outcome, false, progress.redirect).await;
             }
             None => {

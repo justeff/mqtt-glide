@@ -315,6 +315,47 @@ async fn refused_connack_invalidates_credentials_once() {
     join_peer(peer).await;
 }
 
+/// A refused CONNECT closes its socket at once, not after the reconnect backoff: the broker
+/// is not left holding a connection the client gave up on.
+#[tokio::test]
+async fn a_refused_connect_closes_its_socket_before_the_backoff() {
+    let closed = Arc::new(tokio::sync::Notify::new());
+    let (port, peer) = spawn_peer_broker({
+        let closed = Arc::clone(&closed);
+        move |broker| async move {
+            let mut session = broker.accept_session().await;
+            session.expect_connect().await;
+            session
+                .send_connack(ConnectAck {
+                    reason_code: ConnectAckReason::ServerUnavailable,
+                    ..Default::default()
+                })
+                .await;
+            // Anything but EOF would be the client still holding the connection.
+            if let Some(frame) = session.read.next().await {
+                panic!("expected EOF, got {frame:?}");
+            }
+            closed.notify_one();
+        }
+    })
+    .await;
+
+    let policy = StandardReconnectPolicy::backoff(Duration::from_secs(10), Duration::from_secs(10));
+    let (tx, _rx) = mpsc::channel::<InboundMessage>(4);
+    let started = TestClient::spawn(
+        local_options(port, "refused-closes"),
+        mqtt_glide::StaticCredentials::new("u", "p"),
+        policy,
+        tx,
+    );
+
+    timeout(Duration::from_secs(2), closed.notified())
+        .await
+        .expect("the socket closed during the backoff");
+    started.shutdown().await;
+    join_peer(peer).await;
+}
+
 /// [MQTT-3.2.2-2]: Clean Start = 1 with Session Present = 1 stops the driver (no reconnect loop).
 /// Peer observes Protocol Error DISCONNECT before TCP close.
 #[tokio::test]
