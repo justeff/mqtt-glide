@@ -233,9 +233,7 @@ mod tests {
 
     struct Echo(&'static str);
 
-    struct EchoExchange {
-        rounds: u8,
-    }
+    struct EchoExchange;
 
     impl Authenticator for Echo {
         type Exchange = EchoExchange;
@@ -245,13 +243,12 @@ mod tests {
         }
 
         async fn start(&self) -> Result<(EchoExchange, Option<Bytes>), AuthError> {
-            Ok((EchoExchange { rounds: 0 }, Some(Bytes::from_static(b"first"))))
+            Ok((EchoExchange, Some(Bytes::from_static(b"first"))))
         }
     }
 
     impl AuthExchange for EchoExchange {
         async fn respond(&mut self, challenge: Option<Bytes>) -> Result<Option<Bytes>, AuthError> {
-            self.rounds += 1;
             Ok(challenge)
         }
     }
@@ -277,7 +274,7 @@ mod tests {
             .validate()
             .expect("valid");
         for method in ["", "a\0b"] {
-            let shared = SharedAuthenticator::new(Echo(Box::leak(method.to_owned().into_boxed_str())));
+            let shared = SharedAuthenticator::new(Echo(method));
             assert!(shared.validate().is_err(), "{method:?}");
         }
         let long: &'static str = Box::leak("m".repeat(65_536).into_boxed_str());

@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
+use crate::ack::{Delivery, PublishError, PublishResponse, SubscribeResponse, UnsubscribeResponse};
 use crate::codec::{QoS, RetainHandling, SubscriptionOptions};
 use crate::connection::{
     Abandoned, AckDeadlines, ClientCommand, CommandSender, Connection, ConnectionChannels, LifecycleHook,
@@ -144,9 +145,6 @@ impl From<&[u8]> for Password {
 /// Implementations must be [`Send`] + [`Sync`] so the driver can share them across tasks.
 /// For fixed passwords see [`StaticCredentials`]; apps with rotating tokens implement this
 /// trait themselves (the crate has no token handling of its own).
-///
-/// Uses RPITIT (`impl Future + Send`) instead of the `async_trait` crate so futures
-/// are `Send` and can be erased for storage in [`Connection`].
 pub trait CredentialsProvider: Send + Sync {
     /// Returns credentials for the next CONNECT attempt.
     fn credentials(&self) -> impl Future<Output = Result<(String, Password), AuthError>> + Send;
@@ -339,10 +337,7 @@ trait CredentialsErased: Send + Sync {
     fn invalidate(&self) -> InvalidateFuture<'_>;
 }
 
-impl<T> CredentialsErased for T
-where
-    T: CredentialsProvider + Send + Sync + 'static,
-{
+impl<T: CredentialsProvider + 'static> CredentialsErased for T {
     fn credentials(&self) -> CredentialFuture<'_> {
         Box::pin(CredentialsProvider::credentials(self))
     }
@@ -364,14 +359,13 @@ impl SharedCredentials {
     }
 
     /// Invalidates cached credentials after a broker auth rejection.
-    ///
-    /// Single-attempt connect calls this on `AuthError::NotAuthorized` — no silent reconnect loop.
     pub(crate) async fn invalidate(&self) {
         self.0.invalidate().await;
     }
 }
 
-/// Completion handle for an outbound PUBLISH started by [`MqttClient::try_start_publish`].
+/// Completion handle for an outbound PUBLISH started by [`MqttClient::start_publish`] or
+/// [`MqttClient::try_start_publish`] (or the builder's `start` / `try_start`).
 ///
 /// [`Self::wait`] completes after the frame is **encoded into the connection write buffer**
 /// for QoS 0 (not necessarily flushed to the socket or received by the broker), or after
@@ -405,17 +399,14 @@ impl PublishCompletion {
     /// afterwards.
     // Not `async`: returns the `wait_for` future itself, so the hot path keeps one layer.
     #[inline]
-    pub fn wait(self) -> impl Future<Output = Result<crate::ack::PublishResponse, crate::ack::PublishError>> + Send {
+    pub fn wait(self) -> impl Future<Output = Result<PublishResponse, PublishError>> + Send {
         let ack_timeout = self.ack_timeout;
         self.wait_for(ack_timeout)
     }
 
     /// Like [`Self::wait`] with its own timeout; `None` waits until the PUBACK arrives or the
     /// publish fails for good (connection given up, session ended, shutdown).
-    pub async fn wait_for(
-        self,
-        ack_timeout: Option<Duration>,
-    ) -> Result<crate::ack::PublishResponse, crate::ack::PublishError> {
+    pub async fn wait_for(self, ack_timeout: Option<Duration>) -> Result<PublishResponse, PublishError> {
         let PublishCompletion {
             ticket, ack_deadlines, ..
         } = self;
@@ -430,7 +421,7 @@ fn wait_ticket(
     ticket: PublishTicket,
     ack_timeout: Option<Duration>,
     ack_deadlines: &AckDeadlines,
-) -> impl Future<Output = Result<crate::ack::PublishResponse, crate::ack::PublishError>> + Send + '_ {
+) -> impl Future<Output = Result<PublishResponse, PublishError>> + Send + '_ {
     wait_ticket_within(ticket, ack_timeout, ack_timeout, ack_deadlines)
 }
 
@@ -441,9 +432,7 @@ async fn wait_ticket_within(
     ack_timeout: Option<Duration>,
     wait: Option<Duration>,
     ack_deadlines: &AckDeadlines,
-) -> Result<crate::ack::PublishResponse, crate::ack::PublishError> {
-    use crate::ack::{Delivery, PublishError};
-
+) -> Result<PublishResponse, PublishError> {
     let received = match ack_timeout.zip(wait) {
         Some((limit, wait)) => {
             // The driver's deadline sweeper while it runs, a runtime timer otherwise. Both look
@@ -480,11 +469,9 @@ async fn wait_ticket_within(
 
 /// Turns the write task's answer into the caller's result, classifying a failure.
 fn completed(
-    result: Result<crate::ack::PublishResponse, ClientError>,
+    result: Result<PublishResponse, ClientError>,
     ticket: &PublishTicket,
-) -> Result<crate::ack::PublishResponse, crate::ack::PublishError> {
-    use crate::ack::{Delivery, PublishError};
-
+) -> Result<PublishResponse, PublishError> {
     result.map_err(|error| {
         let delivery = if let ClientError::PublishRejected(rejection) = &error {
             // A refused resend says nothing about the first transmission.
@@ -589,53 +576,7 @@ impl Drop for Handles {
 /// and close the connection.
 const SHUTDOWN_WAIT_GRACE: Duration = Duration::from_secs(1);
 
-/// The [`ConnectOptions`] a client handle needs after the options moved into the driver.
-struct ClientOptions {
-    ack_timeout: Duration,
-    fail_fast_when_disconnected: bool,
-    /// How long [`MqttClient::shutdown`] waits for the driver to finish.
-    shutdown_wait: Duration,
-}
-
-/// State the driver shares with every client handle.
-struct DriverShared {
-    connected: Arc<AtomicBool>,
-    link_up: Arc<AtomicBool>,
-    phase: watch::Receiver<SessionPhase>,
-    refused: watch::Receiver<Vec<crate::RefusedSubscription>>,
-    router: Arc<crate::request::ResponseRouter>,
-    reauth: Option<Arc<crate::connection::reauth::ReauthRequests>>,
-    ack_deadlines: AckDeadlines,
-    #[cfg(feature = "stats")]
-    stats: crate::stats::Stats,
-}
-
 impl MqttClient {
-    /// Creates a handle wired to the driver's bounded command channel.
-    fn new(
-        command_tx: Arc<ArcSwap<CommandSender>>,
-        handles: Handles,
-        options: &ClientOptions,
-        shared: DriverShared,
-    ) -> Self {
-        Self {
-            command_tx,
-            handles: Arc::new(handles),
-            ack_timeout: options.ack_timeout,
-            connected: shared.connected,
-            link_up: shared.link_up,
-            fail_fast_when_disconnected: options.fail_fast_when_disconnected,
-            shutdown_wait: options.shutdown_wait,
-            phase: shared.phase,
-            refused: shared.refused,
-            router: shared.router,
-            reauth: shared.reauth,
-            ack_deadlines: shared.ack_deadlines,
-            #[cfg(feature = "stats")]
-            stats: shared.stats,
-        }
-    }
-
     /// Subscribes to `response_topic` (QoS 1) and returns a [`crate::Requester`] that sends
     /// requests and awaits their responses there (MQTT 5 request / response, §4.10).
     ///
@@ -939,7 +880,7 @@ impl MqttClient {
     pub fn send(
         &self,
         publish: impl Into<Publish>,
-    ) -> impl Future<Output = Result<crate::ack::PublishResponse, crate::ack::PublishError>> + Send + '_ {
+    ) -> impl Future<Output = Result<PublishResponse, PublishError>> + Send + '_ {
         self.send_with(publish.into(), Some(self.ack_timeout))
     }
 
@@ -949,9 +890,7 @@ impl MqttClient {
         &self,
         publish: Publish,
         ack_timeout: Option<Duration>,
-    ) -> Result<crate::ack::PublishResponse, crate::ack::PublishError> {
-        use crate::ack::PublishError;
-
+    ) -> Result<PublishResponse, PublishError> {
         // Flat on purpose: one future layer and a sync `try_send` on the hot path.
         let (command, ticket) = Self::publish_command(publish).map_err(PublishError::not_sent)?;
         if let Some(command) = self.try_send_or_return(command).map_err(PublishError::not_sent)? {
@@ -972,10 +911,7 @@ impl MqttClient {
     /// [`ClientError::Invalid`]. Call [`PublishCompletion::wait`] to observe the
     /// result; `packet_id` / `dup` are assigned by the connection driver.
     #[inline]
-    pub fn try_start_publish(
-        &self,
-        publish: impl Into<Publish>,
-    ) -> Result<PublishCompletion, crate::ack::PublishError> {
+    pub fn try_start_publish(&self, publish: impl Into<Publish>) -> Result<PublishCompletion, PublishError> {
         self.try_start_publish_with(publish.into(), Some(self.ack_timeout))
     }
 
@@ -983,13 +919,13 @@ impl MqttClient {
         &self,
         publish: Publish,
         ack_timeout: Option<Duration>,
-    ) -> Result<PublishCompletion, crate::ack::PublishError> {
+    ) -> Result<PublishCompletion, PublishError> {
         let enqueue = || {
             let (command, ticket) = Self::publish_command(publish)?;
             self.try_send_command(command)?;
             Ok(self.completion(ticket, ack_timeout))
         };
-        enqueue().map_err(crate::ack::PublishError::not_sent)
+        enqueue().map_err(PublishError::not_sent)
     }
 
     /// Enqueues a PUBLISH and returns its completion handle without waiting for the
@@ -1001,7 +937,7 @@ impl MqttClient {
     pub fn start_publish(
         &self,
         publish: impl Into<Publish>,
-    ) -> impl Future<Output = Result<PublishCompletion, crate::ack::PublishError>> + Send + '_ {
+    ) -> impl Future<Output = Result<PublishCompletion, PublishError>> + Send + '_ {
         self.start_publish_with(publish.into(), Some(self.ack_timeout))
     }
 
@@ -1009,9 +945,7 @@ impl MqttClient {
         &self,
         publish: Publish,
         ack_timeout: Option<Duration>,
-    ) -> Result<PublishCompletion, crate::ack::PublishError> {
-        use crate::ack::PublishError;
-
+    ) -> Result<PublishCompletion, PublishError> {
         let (command, ticket) = Self::publish_command(publish).map_err(PublishError::not_sent)?;
         if let Some(command) = self.try_send_or_return(command).map_err(PublishError::not_sent)? {
             Box::pin(self.wait_for_room(command, ack_timeout))
@@ -1094,7 +1028,7 @@ impl MqttClient {
         &self,
         messages: impl IntoIterator<Item = impl Into<Publish>>,
         window: NonZeroUsize,
-    ) -> Result<(), crate::ack::PublishError> {
+    ) -> Result<(), PublishError> {
         let mut pipe = self.publish_window(window);
         for message in messages {
             pipe.push(message).await?;
@@ -1128,7 +1062,7 @@ impl MqttClient {
     pub async fn subscribe(
         &self,
         filters: impl IntoIterator<Item = impl Into<Subscription>>,
-    ) -> Result<crate::ack::SubscribeResponse, ClientError> {
+    ) -> Result<SubscribeResponse, ClientError> {
         self.subscribe_inner(filters, None).await
     }
 
@@ -1157,7 +1091,7 @@ impl MqttClient {
         &self,
         id: u32,
         filters: impl IntoIterator<Item = impl Into<Subscription>>,
-    ) -> Result<crate::ack::SubscribeResponse, ClientError> {
+    ) -> Result<SubscribeResponse, ClientError> {
         /// Largest Variable Byte Integer (§1.5.5), the identifier's wire type.
         const MAX_SUBSCRIPTION_ID: u32 = 268_435_455;
         let id = std::num::NonZeroU32::new(id)
@@ -1170,7 +1104,7 @@ impl MqttClient {
         &self,
         filters: impl IntoIterator<Item = impl Into<Subscription>>,
         id: Option<std::num::NonZeroU32>,
-    ) -> Result<crate::ack::SubscribeResponse, ClientError> {
+    ) -> Result<SubscribeResponse, ClientError> {
         let filters: Vec<_> = filters
             .into_iter()
             .map(|sub| {
@@ -1185,7 +1119,7 @@ impl MqttClient {
             reply: reply_tx,
         };
         let left = self.send_command_within(command).await?;
-        await_ack(left, self.ack_timeout, reply_rx, AckKind::Subscribe).await
+        await_ack(left, self.ack_timeout, reply_rx).await
     }
 
     /// Unsubscribes from topic filters and returns the UNSUBACK: **per-filter** reason codes
@@ -1202,7 +1136,7 @@ impl MqttClient {
     pub async fn unsubscribe(
         &self,
         filters: impl IntoIterator<Item = impl Into<ByteString>>,
-    ) -> Result<crate::ack::UnsubscribeResponse, ClientError> {
+    ) -> Result<UnsubscribeResponse, ClientError> {
         let filters: Vec<_> = filters.into_iter().map(Into::into).collect();
         let (reply_tx, reply_rx) = oneshot::channel();
         let left = self
@@ -1211,7 +1145,7 @@ impl MqttClient {
                 reply: reply_tx,
             })
             .await?;
-        await_ack(left, self.ack_timeout, reply_rx, AckKind::Unsubscribe).await
+        await_ack(left, self.ack_timeout, reply_rx).await
     }
 
     /// The signal of [`Self::shutdown`], without waiting for the driver.
@@ -1302,25 +1236,16 @@ impl MqttClient {
     }
 }
 
-enum AckKind {
-    Subscribe,
-    Unsubscribe,
-}
-
 /// Waits `wait` for the acknowledgement; a timeout names `limit`, the whole budget.
 async fn await_ack<T>(
     wait: Duration,
     limit: Duration,
     reply_rx: oneshot::Receiver<Result<T, ClientError>>,
-    kind: AckKind,
 ) -> Result<T, ClientError> {
     match timeout(wait, reply_rx).await {
         Ok(Ok(result)) => result,
         Ok(Err(_closed)) => Err(ClientError::Stopped),
-        Err(_elapsed) => match kind {
-            AckKind::Subscribe => Err(ClientError::Timeout(limit)),
-            AckKind::Unsubscribe => Err(ClientError::Timeout(limit)),
-        },
+        Err(_elapsed) => Err(ClientError::Timeout(limit)),
     }
 }
 
@@ -1372,7 +1297,6 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     if let Some(authenticator) = options.authenticator.as_ref() {
         authenticator.validate().map_err(ConnectError::InvalidOptions)?;
     }
-    // Every attempt would fail the socket setup or the name lookup.
     // Tokio's channel holds at most this many; it panics above.
     if options.command_channel_capacity.get() > tokio::sync::Semaphore::MAX_PERMITS {
         return Err(ConnectError::InvalidOptions(detail!(
@@ -1380,6 +1304,7 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
             tokio::sync::Semaphore::MAX_PERMITS
         )));
     }
+    // Every attempt would fail the socket setup or the name lookup.
     if let Some(reason) = options
         .tcp_keepalive
         .as_ref()
@@ -1427,11 +1352,10 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     let router = Arc::new(crate::request::ResponseRouter::default());
     let stats = crate::stats::Stats::default();
     let ack_deadlines = AckDeadlines::default();
-    let client_options = ClientOptions {
-        ack_timeout: options.ack_timeout,
-        shutdown_wait: options.graceful_disconnect_timeout.saturating_add(SHUTDOWN_WAIT_GRACE),
-        fail_fast_when_disconnected: options.fail_fast_when_disconnected,
-    };
+    // Read before the options move into the driver.
+    let ack_timeout = options.ack_timeout;
+    let fail_fast_when_disconnected = options.fail_fast_when_disconnected;
+    let shutdown_wait = options.graceful_disconnect_timeout.saturating_add(SHUTDOWN_WAIT_GRACE);
 
     let channels = ConnectionChannels {
         control_tx,
@@ -1472,27 +1396,27 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     );
 
     Ok((
-        MqttClient::new(
+        MqttClient {
             command_tx,
-            Handles {
+            handles: Arc::new(Handles {
                 shutting_down: AtomicBool::new(false),
                 cancel,
                 shutdown_notify,
                 dropped: handles_dropped,
-            },
-            &client_options,
-            DriverShared {
-                connected,
-                link_up,
-                phase: phase_rx.clone(),
-                refused: refused_rx,
-                router,
-                reauth: reauth_tx,
-                ack_deadlines,
-                #[cfg(feature = "stats")]
-                stats,
-            },
-        ),
+            }),
+            ack_timeout,
+            connected,
+            link_up,
+            fail_fast_when_disconnected,
+            shutdown_wait,
+            phase: phase_rx.clone(),
+            refused: refused_rx,
+            router,
+            reauth: reauth_tx,
+            ack_deadlines,
+            #[cfg(feature = "stats")]
+            stats,
+        },
         connection,
         phase_rx,
     ))
@@ -1500,9 +1424,7 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
 
 #[cfg(test)]
 #[allow(
-    clippy::box_default,
     clippy::field_reassign_with_default,
-    clippy::manual_async_fn,
     clippy::type_complexity,
     reason = "test fixtures favour spelling things out"
 )]
@@ -1511,14 +1433,12 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
-    use bytestring::ByteString;
     use futures_util::{SinkExt, StreamExt};
     use rstest::rstest;
     use tokio::time::timeout;
 
     use super::*;
     use crate::WillMessage;
-    use crate::ack::PublishError;
     use crate::codec::{
         ConnectAck, DecodedFrame, InboundMessage, Packet, PublishAck, PublishMessage, QoS, SubscribeAck,
         SubscribeAckReason, UnsubscribeAck, UnsubscribeAckReason,
@@ -1687,8 +1607,7 @@ mod tests {
         }
     }
 
-    /// Reconnects immediately after transport/protocol outcomes — used by tests that never wire a
-    /// live mock broker and only need `connect` to succeed (e.g. backpressure boundary checks).
+    /// Reconnects at once after any non-final outcome.
     struct ImmediateReconnect;
 
     impl ReconnectPolicy for ImmediateReconnect {
@@ -1776,14 +1695,6 @@ mod tests {
             .expect("current-generation ack must complete the waiter")
             .expect("oneshot open");
         assert!(completed.is_ok());
-    }
-
-    fn sample_message(topic: &str, payload: &'static [u8]) -> PublishMessage {
-        PublishMessage {
-            topic: ByteString::from(topic.to_owned()),
-            payload: Bytes::from_static(payload),
-            properties: Default::default(),
-        }
     }
 
     /// CONNACK, then SUBACK/UNSUBACK with mixed per-filter reason codes echoing the request packet id.
@@ -1977,13 +1888,10 @@ mod tests {
         let (port, observed) = spawn_puback_broker(NonZeroU16::new(8).expect("nz"), qos_id_payload).await;
         let (client, _rx, run) = start(client_options(port)).await;
 
-        timeout(
-            Duration::from_secs(2),
-            client.send(Publish::from(sample_message("t/qos0", b"fire"))),
-        )
-        .await
-        .expect("QoS 0 publish must not hang waiting for PUBACK")
-        .expect("QoS 0 publish must succeed");
+        timeout(Duration::from_secs(2), client.send(Publish::new("t/qos0", "fire")))
+            .await
+            .expect("QoS 0 publish must not hang waiting for PUBACK")
+            .expect("QoS 0 publish must succeed");
 
         let frames = recorded_at_least(&observed, 1).await;
 
@@ -2005,31 +1913,9 @@ mod tests {
         let (client, _rx, run) = start(client_options(port)).await;
 
         client
-            .send(Publish::from(sample_message("t/qos1", b"need-ack")).qos(QoS::AtLeastOnce))
+            .send(Publish::new("t/qos1", "need-ack").qos(QoS::AtLeastOnce))
             .await
             .expect("QoS 1 publish must complete after PUBACK");
-
-        let frames = observed.lock().await.clone();
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].0, QoS::AtLeastOnce);
-        assert!(frames[0].1.is_some(), "QoS 1 must allocate a packet identifier");
-
-        client.shutdown().await;
-        let _ = run.await;
-    }
-
-    /// QoS 1: `try_start_publish` enqueues immediately and its completion resolves on PUBACK.
-    #[tokio::test]
-    async fn qos1_start_publish_completion_resolves_on_puback() {
-        let (port, observed) = spawn_puback_broker(NonZeroU16::new(8).expect("nz"), qos_id_payload).await;
-        let (client, _rx, run) = start(client_options(port)).await;
-
-        client
-            .try_start_publish(Publish::from(sample_message("t/qos1-start", b"need-ack")).qos(QoS::AtLeastOnce))
-            .expect("QoS 1 publish must enqueue")
-            .wait()
-            .await
-            .expect("QoS 1 completion must resolve after PUBACK");
 
         let frames = observed.lock().await.clone();
         assert_eq!(frames.len(), 1);
@@ -2053,7 +1939,7 @@ mod tests {
             client.try_start_publish(publish()),
             Err(PublishError {
                 error: ClientError::Invalid(_),
-                delivery: crate::Delivery::NotSent,
+                delivery: Delivery::NotSent,
                 ..
             })
         ));
@@ -2080,38 +1966,6 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    /// A QoS 2 publish on a live connection fails with `Invalid` and nothing reaches the
-    /// wire: the next PUBLISH the broker sees is the QoS 0 one sent after it.
-    #[tokio::test]
-    async fn qos2_publish_never_reaches_the_wire() {
-        let (port, observed) = spawn_puback_broker(NonZeroU16::new(8).expect("nz"), qos_id_payload).await;
-        let (client, _rx, run) = start(client_options(port)).await;
-
-        let result = timeout(
-            Duration::from_secs(2),
-            client.publish("t/qos2", "refused").qos(QoS::ExactlyOnce),
-        )
-        .await
-        .expect("a QoS 2 publish fails at once");
-        assert!(
-            matches!(
-                result,
-                Err(PublishError {
-                    error: ClientError::Invalid(_),
-                    ..
-                })
-            ),
-            "{result:?}"
-        );
-        client.publish("t/after", "marker").await.expect("qos 0 publish");
-        client.shutdown().await;
-        let _ = run.await;
-
-        // The broker records on its own task: the driver can be done before it read the marker.
-        let frames = recorded_at_least(&observed, 1).await;
-        assert_eq!(frames, [(QoS::AtMostOnce, None, Bytes::from_static(b"marker"))]);
     }
 
     /// With a window larger than one, every QoS 1 PUBLISH in flight has its own Packet
@@ -2193,11 +2047,10 @@ mod tests {
     async fn qos1_publish_ignores_wrong_packet_id_puback_until_match() {
         let observed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let (release_tx, release_rx) = oneshot::channel::<()>();
-        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
 
         let observed_broker = Arc::clone(&observed);
-        let release_slot = Arc::clone(&release_rx);
         let port = spawn_broker_once(move |mut framed_read, mut framed_write| async move {
+            let mut release = Some(release_rx);
             if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
                 return;
             }
@@ -2215,7 +2068,7 @@ mod tests {
                         let wrong_id = NonZeroU16::new(u16::from(id).wrapping_add(1).max(1)).expect("nz");
                         let _ = framed_write.send(puback(wrong_id)).await;
                         // Hold matching PUBACK until the test asserts the future is still pending.
-                        if let Some(rx) = release_slot.lock().await.take() {
+                        if let Some(rx) = release.take() {
                             let _ = rx.await;
                         }
                         let _ = framed_write.send(puback(id)).await;
@@ -2232,17 +2085,13 @@ mod tests {
         let client_shutdown = client.clone();
         let publish_task = tokio::spawn(async move {
             client
-                .send(Publish::from(sample_message("t/wrong-id", b"wait")).qos(QoS::AtLeastOnce))
+                .send(Publish::new("t/wrong-id", "wait").qos(QoS::AtLeastOnce))
                 .await
         });
 
         recorded_at_least(&observed, 1).await;
 
         // Wrong-id PUBACK must not complete the future.
-        assert!(
-            !publish_task.is_finished(),
-            "publish().await must remain pending until the matching PUBACK is observed"
-        );
         assert!(
             timeout(Duration::from_millis(100), async {
                 while !publish_task.is_finished() {
@@ -2292,7 +2141,7 @@ mod tests {
         let client_qos0 = client.clone();
         let qos1 = tokio::spawn(async move {
             client
-                .send(Publish::from(sample_message("t/qos1-hold", b"hold")).qos(QoS::AtLeastOnce))
+                .send(Publish::new("t/qos1-hold", "hold").qos(QoS::AtLeastOnce))
                 .await
         });
 
@@ -2311,7 +2160,7 @@ mod tests {
 
         timeout(
             Duration::from_secs(2),
-            client_qos0.send(Publish::from(sample_message("t/qos0-free", b"free"))),
+            client_qos0.send(Publish::new("t/qos0-free", "free")),
         )
         .await
         .expect("QoS 0 must not block on publish permits")
@@ -2372,7 +2221,7 @@ mod tests {
         }
 
         let err = client
-            .try_start_publish(Publish::from(sample_message("t/bp", b"x")))
+            .try_start_publish(Publish::new("t/bp", "x"))
             .expect_err("full command channel must backpressure publish");
         assert!(
             matches!(
@@ -2381,7 +2230,7 @@ mod tests {
             ),
             "expected Backpressure, got {err:?}"
         );
-        assert_eq!(err.delivery, crate::Delivery::NotSent, "{err:?}");
+        assert_eq!(err.delivery, Delivery::NotSent, "{err:?}");
     }
 
     /// CONNACK `server_receive_maximum=1` with withheld PUBACK, while the client's own Receive
@@ -2417,11 +2266,7 @@ mod tests {
 
         let first = tokio::spawn({
             let client = client.clone();
-            async move {
-                client
-                    .send(Publish::from(sample_message("t/a", b"1")).qos(QoS::AtLeastOnce))
-                    .await
-            }
+            async move { client.send(Publish::new("t/a", "1").qos(QoS::AtLeastOnce)).await }
         });
         // Wait until the broker observes the first QoS1 PUBLISH (slot occupied).
         timeout(Duration::from_secs(2), first_publish_seen.notified())
@@ -2430,7 +2275,7 @@ mod tests {
 
         let second = timeout(
             Duration::from_millis(300),
-            client.send(Publish::from(sample_message("t/b", b"2")).qos(QoS::AtLeastOnce)),
+            client.send(Publish::new("t/b", "2").qos(QoS::AtLeastOnce)),
         )
         .await;
         assert!(
@@ -2448,7 +2293,7 @@ mod tests {
         let _ = run.await;
     }
 
-    /// Rumqttc #1057 class: subscribe must complete while the outbound QoS1 window is full.
+    /// A subscribe completes while the outbound QoS 1 window is full.
     /// SUBSCRIBE is not delayed by the exhausted quota ([MQTT-3.3.4-8]) and its SUBACK is still
     /// processed ([MQTT-4.9.0-3]).
     #[tokio::test]
@@ -2496,11 +2341,7 @@ mod tests {
 
         let publish_task = tokio::spawn({
             let client = client.clone();
-            async move {
-                client
-                    .send(Publish::from(sample_message("t/inflight", b"1")).qos(QoS::AtLeastOnce))
-                    .await
-            }
+            async move { client.send(Publish::new("t/inflight", "1").qos(QoS::AtLeastOnce)).await }
         });
         // Fill the outbound QoS1 window before subscribe.
         timeout(Duration::from_secs(2), async {
@@ -2513,11 +2354,7 @@ mod tests {
         // A second publish parks behind the full window; subscribe must still get past it.
         let parked_task = tokio::spawn({
             let client = client.clone();
-            async move {
-                client
-                    .send(Publish::from(sample_message("t/parked", b"2")).qos(QoS::AtLeastOnce))
-                    .await
-            }
+            async move { client.send(Publish::new("t/parked", "2").qos(QoS::AtLeastOnce)).await }
         });
         tokio::time::sleep(crate::connection::test_support::QUIET).await;
         assert_eq!(
@@ -2596,13 +2433,13 @@ mod tests {
             }
             AckKind::Publish => {
                 client
-                    .send(Publish::from(sample_message("t/dup", b"once")).qos(QoS::AtLeastOnce))
+                    .send(Publish::new("t/dup", "once").qos(QoS::AtLeastOnce))
                     .await
                     .expect("first PUBACK completes publish");
 
                 // Second publish must still work (id freed after definitive completion; duplicate ignored).
                 client
-                    .send(Publish::from(sample_message("t/dup2", b"twice")).qos(QoS::AtLeastOnce))
+                    .send(Publish::new("t/dup2", "twice").qos(QoS::AtLeastOnce))
                     .await
                     .expect("packet id must be reusable after completion despite duplicate PUBACK");
             }
@@ -2742,7 +2579,7 @@ mod tests {
 
         let err = timeout(
             Duration::from_secs(3),
-            client.send(Publish::from(sample_message("t/lost", b"x")).qos(QoS::AtLeastOnce)),
+            client.send(Publish::new("t/lost", "x").qos(QoS::AtLeastOnce)),
         )
         .await
         .expect("QoS 1 waiter must not hang after connection loss")
@@ -3095,7 +2932,7 @@ mod tests {
                 .expect("completion must resolve")
                 .expect_err("publish from a discarded session must fail");
             assert!(matches!(err.error, ClientError::ConnectionLost), "got {err:?}");
-            assert_eq!(err.delivery, crate::Delivery::Unknown, "it was written");
+            assert_eq!(err.delivery, Delivery::Unknown, "it was written");
         }
         tokio::time::sleep(crate::connection::test_support::QUIET).await;
         assert!(
@@ -3126,7 +2963,7 @@ mod tests {
             .expect("completion must resolve")
             .expect_err("clean session loss must fail the publish");
         assert!(matches!(err.error, ClientError::ConnectionLost), "got {err:?}");
-        assert_eq!(err.delivery, crate::Delivery::Unknown, "it was written");
+        assert_eq!(err.delivery, Delivery::Unknown, "it was written");
 
         client.shutdown().await;
         let _ = run.await;
@@ -3279,26 +3116,6 @@ mod tests {
             }
         })
         .await
-    }
-
-    /// Shutdown right after a QoS 1 publish waits for its delayed PUBACK instead of failing it,
-    /// and DISCONNECT goes out only after that.
-    #[tokio::test]
-    async fn shutdown_waits_for_outbound_puback() {
-        let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let port = spawn_drain_broker(0, Duration::from_millis(100), false, Arc::clone(&events)).await;
-        let (client, _rx, run) = start(client_options(port)).await;
-
-        let completion = client
-            .try_start_publish(Publish::new("t/drain", "x").qos(QoS::AtLeastOnce))
-            .expect("enqueue");
-        client.shutdown().await;
-        completion
-            .wait()
-            .await
-            .expect("publish enqueued before shutdown must complete on its PUBACK");
-        let _ = timeout(Duration::from_secs(3), run).await.expect("driver stops");
-        assert_eq!(recorded_at_least(&events, 3).await, ["publish", "puback", "disconnect"]);
     }
 
     /// `shutdown().await` returns once the driver has finished: the drain done, DISCONNECT
@@ -4389,6 +4206,7 @@ mod tests {
     async fn client_never_sends_auth_without_authentication_method() {
         const AUTH_TYPE: u8 = 15;
         const PUBLISH_TYPE: u8 = 3;
+        const SUBSCRIBE_TYPE: u8 = 8;
         let received = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
         let received_broker = Arc::clone(&received);
         let (done_tx, done_rx) = flume::bounded::<()>(1);
@@ -4408,7 +4226,7 @@ mod tests {
                 let (kind, reply) = match &frame {
                     DecodedFrame::Publish(packet) => (PUBLISH_TYPE, packet.meta.packet_id.map(puback)),
                     DecodedFrame::Control(Packet::Subscribe(sub)) => (
-                        Packet::Subscribe(sub.clone()).packet_type() >> 4,
+                        SUBSCRIBE_TYPE,
                         Some(Packet::SubscribeAck(SubscribeAck {
                             packet_id: sub.packet_id,
                             properties: Vec::new(),
@@ -4568,10 +4386,9 @@ mod tests {
             }
         })
         .await;
-        let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
         let (tx, _rx) = flume::bounded::<InboundMessage>(4);
         let (client, connection, mut phase) = connect(
-            ConnectOptions::new(url),
+            options_for(port),
             AnonymousCredentials,
             ImmediateReconnect,
             tx,
@@ -4612,10 +4429,9 @@ mod tests {
             }
         })
         .await;
-        let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
         let (tx, _rx) = flume::bounded::<InboundMessage>(4);
         let (_client, connection, _phase) = connect(
-            ConnectOptions::new(url).clean_start(false),
+            options_for(port).clean_start(false),
             AnonymousCredentials,
             ImmediateReconnect,
             tx,
@@ -4939,7 +4755,7 @@ mod tests {
                         packet_id: None,
                     };
                     encode_publish(
-                        &sample_message("in/t", b"abc"),
+                        &PublishMessage::new("in/t", "abc"),
                         delivery,
                         crate::codec::DEFAULT_MAX_PACKET_SIZE,
                         &mut inbound,

@@ -98,6 +98,11 @@ mod tls;
 mod util;
 
 // The byte types in this API (`Bytes` payloads, `ByteString` topics), at the versions it uses.
+pub use ack::{
+    Delivery, PublishError, PublishRejection, PublishResponse, RefusedSubscription, SubscribeResponse,
+    UnsubscribeResponse,
+};
+pub use auth::{AuthExchange, Authenticator};
 pub use bytes;
 pub use bytestring;
 pub use client::{
@@ -105,13 +110,6 @@ pub use client::{
     PublishBuilder, PublishCompletion, PublishWindow, ReconnectContext, ReconnectPolicy, StaticCredentials,
     Subscription, connect,
 };
-// Application-facing message and option types. Wire-level packet types, the codec and the
-// encode helpers stay internal.
-pub use ack::{
-    Delivery, PublishError, PublishRejection, PublishResponse, RefusedSubscription, SubscribeResponse,
-    UnsubscribeResponse,
-};
-pub use auth::{AuthExchange, Authenticator};
 pub use codec::{
     ConnectAckReason, DisconnectReason, InboundMessage, Properties, PublishAckReason, PublishMessage,
     PublishProperties, QoS, RetainHandling, SubscribeAckReason, SubscriptionOptions, UnknownCode, UnsubscribeAckReason,

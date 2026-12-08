@@ -251,27 +251,20 @@ impl Requester {
         // drops this future mid-way (a timeout around it): the topic would stay routed for
         // good, its messages swallowed, and the count one too high for `close`.
         router.add_topic(response_topic.clone());
+        // Dropped before `_changes` on every return, so the route goes while the lock is held.
         let mut route = RouteGuard {
             router: &router,
-            topic: Some(&response_topic),
+            topic: Some(response_topic.clone()),
         };
-        let subscribed = client.subscribe([(response_topic.clone(), QoS::AtLeastOnce)]).await;
-        let refused = match &subscribed {
-            Ok(response) => response.iter().find(|reason| !reason.is_success()).copied(),
-            Err(_) => None,
-        };
-        if subscribed.is_ok() && refused.is_none() {
-            route.topic = None;
-        }
-        drop(route);
-        let response = subscribed?;
-        if let Some(reason) = refused {
+        let response = client.subscribe([(response_topic.clone(), QoS::AtLeastOnce)]).await?;
+        if let Some(&reason) = response.iter().find(|reason| !reason.is_success()) {
             return Err(ClientError::SubscribeRefused(Box::new(crate::RefusedSubscription {
                 filter: response_topic,
                 reason,
                 reason_string: response.reason_string,
             })));
         }
+        route.topic = None;
         Ok(Self {
             inner: Arc::new(RequesterInner {
                 client: client.clone(),
@@ -342,12 +335,12 @@ impl Requester {
 /// Takes a response topic's route back when dropped, unless `topic` was cleared.
 struct RouteGuard<'a> {
     router: &'a ResponseRouter,
-    topic: Option<&'a ByteString>,
+    topic: Option<ByteString>,
 }
 
 impl Drop for RouteGuard<'_> {
     fn drop(&mut self) {
-        if let Some(topic) = self.topic {
+        if let Some(topic) = &self.topic {
             self.router.remove_topic(topic);
         }
     }
@@ -456,22 +449,11 @@ impl<'a> IntoFuture for RequestBuilder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{PublishProperties, QoS};
 
     fn response(topic: &'static str, correlation: Option<&'static [u8]>) -> InboundMessage {
-        InboundMessage {
-            topic: topic.into(),
-            payload: Bytes::from_static(b"r"),
-            properties: PublishProperties {
-                correlation_data: correlation.map(Bytes::from_static),
-                ..PublishProperties::default()
-            }
-            .into(),
-            qos: QoS::AtMostOnce,
-            retain: false,
-            dup: false,
-            subscription_ids: Vec::new(),
-        }
+        let mut message = InboundMessage::new(topic, "r");
+        message.properties.correlation_data = correlation.map(Bytes::from_static);
+        message
     }
 
     #[test]

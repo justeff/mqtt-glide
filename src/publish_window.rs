@@ -131,7 +131,6 @@ impl<'a> PublishWindow<'a> {
 }
 
 #[cfg(test)]
-#[allow(clippy::field_reassign_with_default, reason = "tests change one option at a time")]
 mod tests {
     use std::num::{NonZeroU16, NonZeroUsize};
 
@@ -174,8 +173,10 @@ mod tests {
     #[tokio::test]
     async fn publish_window_wider_than_server_receive_maximum() {
         let port = spawn_broker_once(move |mut framed_read, mut framed_write| async move {
-            let mut ack = ConnectAck::default();
-            ack.receive_max = NonZeroU16::new(2).expect("nz");
+            let ack = ConnectAck {
+                receive_max: NonZeroU16::new(2).expect("nz"),
+                ..ConnectAck::default()
+            };
             if !accept_connect_send_connack_with(&mut framed_read, &mut framed_write, ack).await {
                 return;
             }
@@ -219,9 +220,7 @@ mod tests {
         let (client, _rx, run) = start(options_for(port)).await;
 
         let mut pipe = client.publish_window(NonZeroUsize::new(2).expect("nz"));
-        pipe.push(Publish::new("t/raw", Bytes::from_static(b"a")))
-            .await
-            .expect("push");
+        pipe.push(crate::PublishMessage::new("t/raw", "a")).await.expect("push");
         assert_eq!(pipe.len(), 1);
         assert!(!pipe.is_empty());
         pipe.drain().await.expect("drain");

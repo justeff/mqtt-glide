@@ -184,9 +184,7 @@ impl Publish {
     pub fn into_parts(self) -> (PublishMessage, QoS, bool) {
         (self.message, self.qos, self.retain)
     }
-}
 
-impl Publish {
     /// The response to a request (§4.10): published to the request's Response Topic, with its
     /// Correlation Data copied, QoS 0 unless set. `None` when `request` carries no Response
     /// Topic (it does not expect an answer).

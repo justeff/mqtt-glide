@@ -1,4 +1,4 @@
-//! Ergonomic [`ClientBuilder`] over the `connect_with_shared` driver entry.
+//! Ergonomic [`ClientBuilder`] over [`connect`](crate::connect).
 //!
 //! # Publish sink (type-state)
 //!
@@ -335,10 +335,6 @@ async fn supervise_driver(handle: tokio::task::JoinHandle<Result<(), ConnectionO
     }
 }
 
-fn internal(detail: crate::ErrorDetail) -> ConnectError {
-    ConnectError::Failed(ConnectionOutcome::Fatal(crate::FatalError::Internal(detail)))
-}
-
 async fn wait_until_connected(
     phase: &mut tokio::sync::watch::Receiver<SessionPhase>,
     deadline: Duration,
@@ -347,13 +343,12 @@ async fn wait_until_connected(
 
     match timeout(deadline, wait).await {
         Ok(Ok(guard)) => match &*guard {
-            SessionPhase::Connected { .. } => Ok(()),
             SessionPhase::Disconnected(outcome) => Err(ConnectError::from(outcome.clone())),
-            other => Err(internal(detail!(
-                "unexpected session phase while waiting for Connected: {other:?}"
-            ))),
+            _ => Ok(()),
         },
-        Ok(Err(_)) => Err(internal("session phase watch closed before Connected".into())),
+        Ok(Err(_)) => Err(ConnectError::Failed(ConnectionOutcome::Fatal(
+            crate::FatalError::Internal("session phase watch closed before Connected".into()),
+        ))),
         Err(_elapsed) => Err(ConnectError::Failed(ConnectionOutcome::Transport(
             TransportError::Connection(crate::error::ErrorDetail::timed_out("timed out waiting for Connected")),
         ))),
@@ -361,7 +356,6 @@ async fn wait_until_connected(
 }
 
 #[cfg(test)]
-#[allow(clippy::field_reassign_with_default, reason = "tests change one option at a time")]
 mod tests {
     use std::num::NonZeroU16;
     use std::sync::Arc;

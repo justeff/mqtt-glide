@@ -1,17 +1,4 @@
-//! Injectable inbound PUBLISH sink (enqueue-before-ack).
-//!
-//! The read task delivers each inbound [`InboundMessage`] through a [`InboundSink`]
-//! **before** QoS 1 PUBACK. Built-ins: [`tokio::sync::mpsc::Sender`], [`OnInboundSink`]
-//! (inline handler via [`crate::ClientBuilder::on_inbound`]) and, with the `flume` or
-//! `async-channel` feature, `flume::Sender` or `async_channel::Sender`.
-//!
-//! # Cancel safety
-//!
-//! On shutdown/session cancel the read task may drop a pending [`InboundSink::send`]
-//! future. That **MUST** mean the message was **not** accepted into the sink (so the
-//! client correctly skips PUBACK). Tokio `mpsc::Sender::send`, flume `send_async`,
-//! async-channel `send`, and [`OnInboundSink`] satisfy this. Custom sinks **MUST** uphold the same contract: do
-//! not deliver to the consumer before the `send` future completes with `Ok(())`.
+//! Injectable inbound PUBLISH sink (enqueue-before-ack); see [`InboundSink`].
 
 use std::future::Future;
 use std::sync::Arc;
@@ -27,12 +14,7 @@ pub struct InboundSinkClosed;
 ///
 /// Carries the message by value (same shape as flume / Tokio `TrySendError`) so the
 /// full-buffer path can await [`InboundSink::send`] without an extra heap allocation.
-/// Clippy `result_large_err` is allowed: `Ok(())` is the hot path; `Err` is stall/close.
 #[derive(Debug, thiserror::Error)]
-#[allow(
-    clippy::result_large_err,
-    reason = "the message round-trips by value on Full and Closed"
-)]
 pub enum InboundTrySendError {
     /// Channel is at capacity; message is returned for a blocking [`InboundSink::send`].
     #[error("inbound sink full")]
@@ -220,22 +202,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-    use bytestring::ByteString;
 
     use super::*;
-    use crate::codec::QoS;
 
     fn sample(payload: &'static [u8]) -> InboundMessage {
-        InboundMessage {
-            topic: ByteString::from("t"),
-            payload: Bytes::from_static(payload),
-            properties: Default::default(),
-            qos: QoS::AtMostOnce,
-            retain: false,
-            dup: false,
-            subscription_ids: Vec::new(),
-        }
+        InboundMessage::new("t", payload)
     }
 
     #[test]
@@ -263,6 +234,7 @@ mod tests {
             async move { InboundSink::send(&tx, sample(b"next")).await }
         });
         tokio::task::yield_now().await;
+        assert!(!push.is_finished(), "send waits while the sink is full");
         assert_eq!(&*rx.recv_async().await.expect("drain").payload, b"fill");
         push.await.expect("join").expect("send");
         assert_eq!(&*rx.recv_async().await.expect("next").payload, b"next");
@@ -293,6 +265,7 @@ mod tests {
             async move { InboundSink::send(&tx, sample(b"next")).await }
         });
         tokio::task::yield_now().await;
+        assert!(!push.is_finished(), "send waits while the sink is full");
         assert_eq!(&*rx.recv().await.expect("drain").payload, b"fill");
         push.await.expect("join").expect("send");
         assert_eq!(&*rx.recv().await.expect("next").payload, b"next");
@@ -323,6 +296,7 @@ mod tests {
             async move { InboundSink::send(&tx, sample(b"next")).await }
         });
         tokio::task::yield_now().await;
+        assert!(!push.is_finished(), "send waits while the sink is full");
         assert_eq!(&*rx.recv().await.expect("drain").payload, b"fill");
         push.await.expect("join").expect("send");
         assert_eq!(&*rx.recv().await.expect("next").payload, b"next");
