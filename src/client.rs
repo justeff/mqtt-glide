@@ -2436,7 +2436,13 @@ mod tests {
             }
         });
         // Fill the outbound QoS1 window before subscribe.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        timeout(Duration::from_secs(2), async {
+            while observed.lock().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("first publish on the wire");
         // A second publish parks behind the full window; subscribe must still get past it.
         let parked_task = tokio::spawn({
             let client = client.clone();
@@ -2446,7 +2452,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(crate::connection::test_support::QUIET).await;
         assert_eq!(
             observed.lock().await.iter().filter(|(kind, _)| *kind == 1).count(),
             1,
@@ -3024,7 +3030,7 @@ mod tests {
             assert!(matches!(err.error, AppError::ConnectionLost), "got {err:?}");
             assert_eq!(err.delivery, crate::Delivery::Unknown, "it was written");
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(crate::connection::test_support::QUIET).await;
         assert!(
             seen.lock().await.iter().all(|f| f.0 == 0),
             "nothing may be resent into a fresh session"
@@ -3132,7 +3138,7 @@ mod tests {
         .await
         .expect("marker acknowledged")
         .expect("marker accepted");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(crate::connection::test_support::QUIET).await;
 
         let frames = seen.lock().await.clone();
         assert_eq!(frames.iter().filter(|f| f.0 == 0).count(), 1, "one first transmission");
@@ -3343,8 +3349,8 @@ mod tests {
                         .await
                         .push((index, id, packet.meta.dup, packet.message.payload.clone()));
                     if index == 0 {
-                        // Let the client park / queue the rest, then drop with no PUBACK.
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        // The write task took the rest from the channel before it sent this
+                        // one, and parked it: drop with no PUBACK.
                         return;
                     }
                     let _ = framed_write.send(puback(id)).await;
@@ -3410,8 +3416,8 @@ mod tests {
             }
             while let Some(Ok(frame)) = framed_read.next().await {
                 if matches!(frame, (DecodedFrame::Publish(_), _)) {
-                    // Let the client park the rest behind the window, then drop with no PUBACK.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    // The write task parked the rest behind the window before it sent this
+                    // one: drop with no PUBACK.
                     return;
                 }
             }
@@ -3553,18 +3559,16 @@ mod tests {
         let _queued = client
             .try_start_publish(Publish::new("t/w", "fills the channel"))
             .expect("first fits");
-        let waiter = tokio::spawn({
-            let client = client.clone();
-            async move { client.publish("t/w", "waits for room").await }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!waiter.is_finished(), "second publish must be waiting for room");
+        let mut waiter = std::pin::pin!(client.publish("t/w", "waits for room").into_future());
+        assert!(
+            futures_util::poll!(waiter.as_mut()).is_pending(),
+            "second publish must be waiting for room"
+        );
 
         client.shutdown().await.expect("shutdown");
         let result = timeout(Duration::from_secs(2), waiter)
             .await
-            .expect("waiter released promptly")
-            .expect("join");
+            .expect("waiter released promptly");
         assert!(
             matches!(
                 result,

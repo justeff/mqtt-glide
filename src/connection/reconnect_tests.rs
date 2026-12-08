@@ -39,16 +39,20 @@ async fn ack_publishes(framed_read: &mut MockFramedRead, framed_write: &mut Mock
 #[tokio::test]
 async fn queued_publish_survives_a_failed_reconnect_attempt() {
     let connections = Arc::new(AtomicUsize::new(0));
+    // The first session ends once the test has seen it up.
+    let seen = Arc::new(tokio::sync::Notify::new());
     let port = spawn_broker_loop({
         let connections = Arc::clone(&connections);
+        let seen = Arc::clone(&seen);
         move |mut framed_read, mut framed_write| {
             let connections = Arc::clone(&connections);
+            let seen = Arc::clone(&seen);
             async move {
                 match connections.fetch_add(1, Ordering::SeqCst) {
                     // Session, then the connection drops.
                     0 => {
                         let _ = accept_connect_send_connack(&mut framed_read, &mut framed_write).await;
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        seen.notified().await;
                     }
                     // Reconnect attempt that dies before CONNACK.
                     1 => {
@@ -75,6 +79,7 @@ async fn queued_publish_survives_a_failed_reconnect_attempt() {
         connect(options, static_test_credentials(), reconnect, tx, NoopLifecycle).expect("wiring");
     let run = tokio::spawn(connection.run());
     await_connected(&mut phase).await;
+    seen.notify_one();
     await_disconnected(&mut phase).await;
 
     let published = client
@@ -105,8 +110,8 @@ async fn broker_that_stops_reading_ends_the_session(#[case] keep_alive: Duration
         if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
             return;
         }
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        drop((framed_read, framed_write));
+        let _held = (framed_read, framed_write);
+        std::future::pending::<()>().await;
     })
     .await;
     let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");

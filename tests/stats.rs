@@ -117,8 +117,20 @@ async fn counts_reconnects_and_failed_attempts() {
     let stats = stats_until(&app, |stats| stats.connection.connects == 3).await;
     assert_eq!(stats.connection.connection_losses, 2);
 
+    let mut phase = app.session_phase();
     app.shutdown().await.expect("shutdown");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        phase.wait_for(|phase| {
+            matches!(
+                phase,
+                mqtt_glide::SessionPhase::Disconnected(mqtt_glide::ConnectionOutcome::Shutdown(_))
+            )
+        }),
+    )
+    .await
+    .expect("session ends")
+    .expect("phase");
     assert_eq!(app.stats().connection, stats.connection, "a shutdown is not a loss");
 }
 

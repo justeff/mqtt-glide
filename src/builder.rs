@@ -406,7 +406,6 @@ mod tests {
         assert!(id.starts_with("glide-"), "default client_id prefix glide, got {id}");
 
         client.shutdown().await.expect("shutdown");
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     /// Explicit stable client ID is sent on CONNECT unchanged.
@@ -436,7 +435,6 @@ mod tests {
         assert_eq!(id, "stable-edge-01");
 
         client.shutdown().await.expect("shutdown");
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     /// Explicit handoff + `publish` QoS 1 roundtrip through the builder, with a User Property
@@ -611,8 +609,8 @@ mod tests {
     async fn connect_timeout_names_the_step_that_ran_out() {
         let port = spawn_broker_once(|mut framed_read, framed_write| async move {
             let _connect = framed_read.next().await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            drop((framed_read, framed_write));
+            let _held = (framed_read, framed_write);
+            std::future::pending::<()>().await;
         })
         .await;
         let error = ClientBuilder::new(format!("mqtt://127.0.0.1:{port}"))
@@ -666,7 +664,7 @@ mod tests {
 
         let after_err = connect_count.load(Ordering::SeqCst);
         assert!(after_err >= 1, "at least one CONNECT before connect Err");
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(crate::connection::test_support::QUIET).await;
         let later = connect_count.load(Ordering::SeqCst);
         assert_eq!(
             after_err, later,
@@ -678,9 +676,11 @@ mod tests {
     /// Disconnected when the broker drops the connection.
     #[tokio::test]
     async fn builder_client_exposes_session_phase() {
-        let port = spawn_broker_once(|mut framed_read, mut framed_write| async move {
+        // The broker drops the connection once the test has seen it up.
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let port = spawn_broker_once(move |mut framed_read, mut framed_write| async move {
             if accept_connect_send_connack_with(&mut framed_read, &mut framed_write, ConnectAck::default()).await {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = seen_rx.await;
             }
         })
         .await;
@@ -695,6 +695,7 @@ mod tests {
         let mut phase = client.session_phase();
         assert!(matches!(*phase.borrow(), SessionPhase::Connected { .. }));
         assert!(client.is_connected());
+        let _ = seen_tx.send(());
         timeout(
             Duration::from_secs(2),
             phase.wait_for(|p| matches!(p, SessionPhase::Disconnected(_))),

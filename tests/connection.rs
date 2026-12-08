@@ -1091,15 +1091,18 @@ async fn dropping_the_driver_ends_the_session() {
     use tokio::io::AsyncReadExt;
 
     let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let (published_tx, published_rx) = tokio::sync::oneshot::channel();
     let (port, peer) = spawn_peer_broker(move |broker| async move {
         let session = broker.accept_connected().await;
-        // Never acknowledges; reports when the client closes the socket.
+        // Never acknowledges; reports the PUBLISH, then when the client closes the socket.
         let mut raw = session.read.into_inner();
         let mut buf = vec![0u8; 4096];
+        let mut published = Some(published_tx);
         while let Ok(read) = raw.read(&mut buf).await {
             if read == 0 {
                 break;
             }
+            let _ = published.take().map(|tx| tx.send(()));
         }
         let _ = closed_tx.send(());
         drop(session.write);
@@ -1125,7 +1128,10 @@ async fn dropping_the_driver_ends_the_session() {
                 .await
         }
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    timeout(Duration::from_secs(3), published_rx)
+        .await
+        .expect("publish on the wire")
+        .expect("peer alive");
     started.run.abort();
     let _ = started.run.await;
 

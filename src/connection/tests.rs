@@ -121,7 +121,7 @@ async fn commands_queued_in_the_backoff_fail_when_shutdown_stops_the_driver() {
     drop(refused);
     let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
-    let (client, connection, _phase) = connect(
+    let (client, connection, mut phase) = connect(
         ConnectOptions::new(url),
         static_test_credentials(),
         SlowReconnect,
@@ -130,14 +130,21 @@ async fn commands_queued_in_the_backoff_fail_when_shutdown_stops_the_driver() {
     )
     .expect("connect wiring");
     let run = tokio::spawn(connection.run());
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The dial was refused: the driver waits out its backoff.
+    timeout(
+        Duration::from_secs(5),
+        phase.wait_for(|p| matches!(p, SessionPhase::Disconnected(_))),
+    )
+    .await
+    .expect("dial refused")
+    .expect("watch");
 
     let publish = client
         .try_start_publish(Publish::new("t/queued", "x").qos(crate::QoS::AtLeastOnce))
         .expect("queued");
-    let subscriber = client.clone();
-    let subscribe = tokio::spawn(async move { subscriber.subscribe([("t/queued", crate::QoS::AtLeastOnce)]).await });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Polled once, the subscribe is in the command channel and waits for an answer.
+    let mut subscribe = std::pin::pin!(client.subscribe([("t/queued", crate::QoS::AtLeastOnce)]));
+    assert!(futures_util::poll!(subscribe.as_mut()).is_pending());
     client.shutdown().await.expect("shutdown");
 
     let result = timeout(Duration::from_secs(5), run)
@@ -156,10 +163,7 @@ async fn commands_queued_in_the_backoff_fail_when_shutdown_stops_the_driver() {
         ),
         "{publish:?}"
     );
-    let subscribe = timeout(Duration::from_secs(1), subscribe)
-        .await
-        .expect("answered")
-        .expect("join");
+    let subscribe = timeout(Duration::from_secs(1), subscribe).await.expect("answered");
     assert!(matches!(subscribe, Err(AppError::ShuttingDown)), "{subscribe:?}");
 }
 
@@ -173,13 +177,13 @@ async fn commands_queued_in_the_backoff_fail_when_shutdown_stops_the_driver() {
 async fn run_returns_ok_after_shutdown_in_every_phase(#[case] drop_client: bool) {
     async fn run_until_shutdown(
         port: u16,
-        before_shutdown: impl Future<Output = ()>,
+        before_shutdown: impl AsyncFnOnce(&mut watch::Receiver<SessionPhase>),
         early: bool,
         drop_client: bool,
     ) -> SessionPhase {
         let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("valid url");
         let (tx, _rx) = flume::bounded::<InboundMessage>(4);
-        let (client, connection, phase) = connect(
+        let (client, connection, mut phase) = connect(
             ConnectOptions::new(url),
             static_test_credentials(),
             SlowReconnect,
@@ -199,7 +203,9 @@ async fn run_returns_ok_after_shutdown_in_every_phase(#[case] drop_client: bool)
             stop(client.take().expect("client")).await;
         }
         let run = tokio::spawn(connection.run());
-        before_shutdown.await;
+        timeout(Duration::from_secs(5), before_shutdown(&mut phase))
+            .await
+            .expect("phase reached");
         if let Some(client) = client {
             stop(client).await;
         }
@@ -212,17 +218,28 @@ async fn run_returns_ok_after_shutdown_in_every_phase(#[case] drop_client: bool)
     }
 
     // Before the first dial.
-    run_until_shutdown(1, async {}, true, drop_client).await;
+    run_until_shutdown(1, async |_| {}, true, drop_client).await;
 
     // CONNECT sent, CONNACK never comes.
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = silent.local_addr().expect("addr").port();
+    let (connect_seen_tx, connect_seen) = tokio::sync::oneshot::channel();
     let held = tokio::spawn(async move {
-        let (stream, _) = silent.accept().await.expect("accept");
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        drop(stream);
+        use tokio::io::AsyncReadExt;
+        let (mut stream, _) = silent.accept().await.expect("accept");
+        let _ = stream.read(&mut [0; 64]).await;
+        let _ = connect_seen_tx.send(());
+        std::future::pending::<()>().await;
     });
-    let phase = run_until_shutdown(port, tokio::time::sleep(Duration::from_millis(100)), false, drop_client).await;
+    let phase = run_until_shutdown(
+        port,
+        async move |_| {
+            let _ = connect_seen.await;
+        },
+        false,
+        drop_client,
+    )
+    .await;
     let expected = if drop_client {
         ShutdownError::ClientDropped
     } else {
@@ -235,7 +252,15 @@ async fn run_returns_ok_after_shutdown_in_every_phase(#[case] drop_client: bool)
     let refused = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = refused.local_addr().expect("addr").port();
     drop(refused);
-    run_until_shutdown(port, tokio::time::sleep(Duration::from_millis(100)), false, drop_client).await;
+    run_until_shutdown(
+        port,
+        async |phase| {
+            let _ = phase.wait_for(|p| matches!(p, SessionPhase::Disconnected(_))).await;
+        },
+        false,
+        drop_client,
+    )
+    .await;
 }
 
 /// Only a redirect that ends a long session starts a new streak: a redirecting CONNACK still
@@ -894,7 +919,7 @@ async fn inbound_qos1_does_not_puback_before_handoff_accept() {
 
     // Accepted/unacked invariant before handoff accept: nothing in handoff, no PUBACK on wire.
     // Do not call try_recv here — with capacity 0 that would complete the rendezvous.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(QUIET).await;
     assert!(
         handoff_rx.is_empty(),
         "handoff must not show an accepted message while send_async is still blocked (capacity 0)"
@@ -1123,7 +1148,7 @@ async fn full_handoff_defers_pubacks_within_client_receive_maximum() {
     .await
     .expect("first inbound publish must be accepted into the handoff");
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(QUIET).await;
     let acked_while_stalled = puback_ids.lock().await.len();
     let accepted_count = accepted.load(Ordering::SeqCst);
     assert_eq!(accepted_count, 1, "exactly one message accepted while consumer blocked");
@@ -1144,12 +1169,22 @@ async fn full_handoff_defers_pubacks_within_client_receive_maximum() {
     // Drain one → another accept can complete → PUBACK count may advance by one, still ≤ RM.
     let _ = handoff_rx.recv_async().await;
     accepted.fetch_add(1, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let acked = puback_ids.lock().await.len();
+            if acked > acked_while_stalled {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("draining handoff must allow further PUBACKs (enqueue-before-ack); before={acked_while_stalled}")
+    });
+    // An acknowledgement ahead of its accept would follow within this window.
+    tokio::time::sleep(QUIET).await;
     let after_drain = puback_ids.lock().await.len();
-    assert!(
-        after_drain > acked_while_stalled,
-        "draining handoff must allow further PUBACKs (enqueue-before-ack); before={acked_while_stalled} after={after_drain}"
-    );
     assert!(
         after_drain <= 2,
         "still capped by client_receive_maximum; saw {after_drain}"
@@ -1378,9 +1413,7 @@ async fn resubscribe_aborts_on_cancel() {
                             }
                             holding_flag.store(true, Ordering::SeqCst);
                             // Never SUBACK — resubscribe must be aborted by cancel.
-                            loop {
-                                tokio::time::sleep(Duration::from_secs(60)).await;
-                            }
+                            std::future::pending::<()>().await;
                         }
                         Some(Ok(_)) => {}
                         Some(Err(_)) | None => return,
@@ -2520,11 +2553,15 @@ async fn publishes_flow_while_subscriptions_are_restored(#[case] fail_fast: bool
 
     let sessions = Arc::new(AtomicU32::new(0));
     let suback_sent = Arc::new(AtomicBool::new(false));
+    // The restore SUBACK waits until the test has seen the publish complete before it.
+    let publish_seen = Arc::new(tokio::sync::Notify::new());
     let port = spawn_broker_loop({
         let suback_sent = Arc::clone(&suback_sent);
+        let publish_seen = Arc::clone(&publish_seen);
         move |mut framed_read, mut framed_write| {
             let session = sessions.fetch_add(1, Ordering::SeqCst) + 1;
             let suback_sent = Arc::clone(&suback_sent);
+            let publish_seen = Arc::clone(&publish_seen);
             async move {
                 if !accept_connect_send_connack(&mut framed_read, &mut framed_write).await {
                     return;
@@ -2551,7 +2588,7 @@ async fn publishes_flow_while_subscriptions_are_restored(#[case] fail_fast: bool
                             let Some(sub) = restore.take() else {
                                 continue;
                             };
-                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            publish_seen.notified().await;
                             suback_sent.store(true, Ordering::SeqCst);
                             let _ = framed_write
                                 .send(Packet::SubscribeAck(SubscribeAck {
@@ -2606,6 +2643,7 @@ async fn publishes_flow_while_subscriptions_are_restored(#[case] fail_fast: bool
         .await
         .expect("the publish completes during the restore");
     assert!(!client.is_connected(), "not Connected before the restore is answered");
+    publish_seen.notify_one();
     await_connected(&mut phase).await;
     assert!(suback_sent.load(Ordering::SeqCst), "Connected only after the SUBACK");
 

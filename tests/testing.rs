@@ -11,6 +11,8 @@ use mqtt_glide::{ConnectAckReason, PublishAckReason, SubscribeAckReason, Transpo
 use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(2);
+/// How long a test watches for something that must not happen; it proves nothing beyond it.
+const QUIET: Duration = Duration::from_millis(300);
 
 async fn client(url: &str, id: &str) -> (MqttClient, mpsc::Receiver<InboundMessage>) {
     let (tx, rx) = mpsc::channel(64);
@@ -254,7 +256,7 @@ async fn dropping_the_last_handle_ends_the_connection_with_the_will() {
     let requester = device.requester("reply/device").await.expect("requester");
 
     drop(device);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(QUIET).await;
     assert_eq!(
         broker.connected_clients(),
         ["device", "observer"],
@@ -280,8 +282,15 @@ async fn dropping_the_last_handle_ends_the_connection_with_the_will() {
         ended,
         SessionPhase::Disconnected(ConnectionOutcome::Shutdown(ShutdownError::ClientDropped))
     );
+    tokio::time::timeout(WAIT, async {
+        while broker.connected_clients() != ["observer"] {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the broker saw the device go");
     let connects = broker.connect_count();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(QUIET).await;
     assert_eq!(broker.connected_clients(), ["observer"]);
     assert_eq!(broker.connect_count(), connects, "no reconnect");
 }
@@ -480,7 +489,7 @@ async fn a_client_whose_session_was_taken_over_does_not_take_it_back() {
     );
 
     // Without the long delay the first client is back within 20 ms and takes the session.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(QUIET).await;
     assert_eq!(broker.connect_count(), 2, "no immediate reconnect");
     assert!(second.is_connected());
 }
@@ -954,13 +963,19 @@ async fn a_publish_left_unanswered_on_three_connections_is_given_up() {
 /// not end the connection over it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_blocking_inline_handler_is_not_blamed_on_the_broker() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let broker = TestBroker::start().await.expect("broker");
+    let handling = Arc::new(AtomicBool::new(false));
+    let handler_flag = Arc::clone(&handling);
     let client = ClientBuilder::new(broker.url())
         .expect("url")
         .client_id("inline")
         .expect("client id")
-        .on_inbound(|message: InboundMessage| {
+        .on_inbound(move |message: InboundMessage| {
             if &*message.topic == "slow/work" {
+                handler_flag.store(true, Ordering::Release);
                 std::thread::sleep(Duration::from_millis(2_600));
             }
         })
@@ -978,7 +993,14 @@ async fn a_blocking_inline_handler_is_not_blamed_on_the_broker() {
         .expect("subscribe");
 
     broker.publish(Publish::new("slow/work", "x"));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The read task is in the handler now (another worker polls this).
+    tokio::time::timeout(WAIT, async {
+        while !handling.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("handler entered");
     let answered = client.publish("out", "y").qos(QoS::AtLeastOnce).ack_timeout(None).await;
     assert!(answered.is_ok(), "{answered:?}");
     assert_eq!(broker.connect_count(), 1, "the connection stayed");

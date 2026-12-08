@@ -142,7 +142,7 @@ async fn only_auth_goes_out_before_the_connack() {
                 .await
                 .map_err(|_| "send")?;
             // Room for a queued PUBLISH to sneak out before the answer.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(super::test_support::QUIET).await;
             match next(&mut read).await {
                 Some(Packet::Auth(answer))
                     if answer.reason_code == AuthReasonCode::ContinueAuth
@@ -484,12 +484,12 @@ async fn reauthenticate_calls_that_gave_up_leave_room() {
             crate::codec::encode_publish(&message, delivery, 0, write.write_buffer_mut()).expect("encode");
         }
         let _ = write.flush().await;
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        std::future::pending::<()>().await;
     })
     .await;
     let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{port}")).expect("url");
     let options = ConnectOptions::new(url).authenticator(Scripted::default());
-    let (tx, _rx) = flume::bounded::<InboundMessage>(1);
+    let (tx, rx) = flume::bounded::<InboundMessage>(1);
     let (client, connection, _phase) =
         connect(options, static_test_credentials(), NoReconnect, tx, NoopLifecycle).expect("wiring");
     let driver = tokio::spawn(connection.run());
@@ -498,7 +498,14 @@ async fn reauthenticate_calls_that_gave_up_leave_room() {
         .await
         .expect("connected")
         .expect("watch");
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The sink holds the first message, so the read task waits with the next.
+    timeout(WAIT, async {
+        while !rx.is_full() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("sink filled");
 
     for _ in 0..8 {
         let gave_up = timeout(Duration::from_millis(20), client.reauthenticate()).await;

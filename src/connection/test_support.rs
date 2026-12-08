@@ -24,6 +24,10 @@ pub(crate) type MockFramedWrite = FramedWrite<tokio::net::tcp::OwnedWriteHalf, V
 /// Framed read half used by mock brokers in unit tests.
 pub(crate) type MockFramedRead = FramedRead<tokio::net::tcp::OwnedReadHalf, V5Codec>;
 
+/// How long a test watches for something that must not happen (a packet, a reconnect, a
+/// waiter that finishes): it proves nothing beyond this window.
+pub(crate) const QUIET: Duration = Duration::from_millis(200);
+
 /// Default mock-broker username/password (`user` / `pass`).
 pub(crate) fn static_test_credentials() -> StaticCredentials {
     StaticCredentials::new("user", "pass")

@@ -313,7 +313,7 @@ mod tests {
         let port = server(Some("mqtt"), |mut ws| {
             Box::pin(async move {
                 ws.send(Message::Text("nope".into())).await.expect("send");
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                std::future::pending::<()>().await;
             })
         })
         .await;

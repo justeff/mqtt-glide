@@ -856,7 +856,7 @@ mod tests {
         // Accept + hold the socket open without sending CONNACK.
         let server = tokio::spawn(async move {
             let (_stream, _) = listener.accept().await.expect("accept");
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            std::future::pending::<()>().await;
         });
 
         let url = BrokerUrl::parse(&format!("mqtt://127.0.0.1:{}", addr.port())).expect("valid");

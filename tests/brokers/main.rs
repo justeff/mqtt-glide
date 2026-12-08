@@ -412,8 +412,12 @@ async fn mosquitto_handoff_full_keep_alive_no_spurious_reconnect() {
     // First publish fills the handoff; leave capacity full so the next inbound stalls Read.
     publish_qos0_via_raw_session(port, "keepalive-pub1", topic, b"fill").await;
     // Do not drain — leave the one slot occupied.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(c.inbound.len() == 1, "handoff must be full after first inbound publish");
+    common::wait_until(
+        Duration::from_secs(5),
+        || c.inbound.len() == 1,
+        "the first publish in the handoff",
+    )
+    .await;
 
     // Second publish parks Read on handoff push while Write must keep PINGing.
     publish_qos0_via_raw_session(port, "keepalive-pub2", topic, b"stall").await;
