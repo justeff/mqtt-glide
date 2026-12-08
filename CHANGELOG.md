@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Subscriptions are restored after a reconnect by the running session: inbound messages, publishes and requests flow while the SUBSCRIBEs wait for their answers, and `Connected` follows once the broker answered all of them. Before, everything waited for the restore, and an application that took the next message only after its own publish completed stalled it until the reconnect. A session that ends before the restore was answered counts as a failed connect, as before. `fail_fast_when_disconnected` takes commands from the CONNACK on, also while `is_connected()` is still `false` during the restore
 - Restore SUBSCRIBEs are split to the broker's Maximum Packet Size in linear time, without encoding each part again per filter
 - A publish's `ack_timeout` may end up to about 20 ms late instead of about one millisecond: the deadline task takes in new deadlines every 10 ms and reads the clock once per batch instead of once per publish, which takes up to a fifth off the CPU time per QoS 1 publish with two runtime workers on the mock broker
+- The read task hands the PUBACKs it reads in one go to the write task as one message instead of one each, which takes a tenth off the CPU time per QoS 1 publish on the mock broker
 
 ### Removed
 

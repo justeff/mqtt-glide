@@ -1036,6 +1036,21 @@ where
                 // of one each.
                 self.coalesce_control(framed, command_rx, 0).await?;
             }
+            ControlMessage::PublishAcks {
+                acks,
+                generation: ack_generation,
+            } => {
+                for ack in acks {
+                    complete_publish_ack(
+                        &mut self.publish_waiters,
+                        &mut self.inflight,
+                        generation,
+                        ack_generation,
+                        ack,
+                    );
+                }
+                self.coalesce_control(framed, command_rx, 0).await?;
+            }
             message @ (ControlMessage::AcksPending | ControlMessage::FlushWrites) => {
                 // FlushWrites: PUBACKs the read task fed into the buffer wait for a flush.
                 let mut fed = 0;

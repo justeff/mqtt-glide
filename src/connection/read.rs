@@ -10,7 +10,9 @@ use tokio::sync::mpsc;
 use tokio_util::codec::FramedRead;
 
 use crate::codec::v5::ToReasonCode;
-use crate::codec::{DecodeError, DecodedFrame, DisconnectReason, InboundMessage, Packet, PublishPacket, V5Codec};
+use crate::codec::{
+    DecodeError, DecodedFrame, DisconnectReason, InboundMessage, Packet, PublishAck, PublishPacket, V5Codec,
+};
 use crate::connection::reauth::{self, Reauth};
 use crate::connection::write::{SharedWriter, feed_inbound_publish_ack};
 use crate::connection::{ControlMessage, Generation, StopSignal, inbound_publish_policy, io_batch};
@@ -180,6 +182,8 @@ where
     tokio::pin!(cancel_wait, stop_wait);
     // A frame read ahead of a re-authentication timeout, handled before anything else.
     let mut read_ahead = None;
+    // PUBACKs of the current burst, handed over together.
+    let mut publish_acks = Vec::new();
 
     loop {
         // Do not put `#[cfg(test)]` on a `tokio::select!` arm — the macro rejects it.
@@ -226,6 +230,20 @@ where
                 handoff_stalled.reading();
                 let mut pending = frame;
                 for burst_idx in 0..read_burst {
+                    // Anything else may wait or end the session: the PUBACKs before it go first.
+                    if !publish_acks.is_empty()
+                        && !matches!(pending, Some(Ok((DecodedFrame::Control(Packet::PublishAck(_)), _))))
+                        && let Some(outcome) = send_publish_acks(control_tx, &mut publish_acks, generation).await
+                    {
+                        // The write task is gone, but a DISCONNECT the broker sent behind the
+                        // PUBACKs still says why the connection ended (a takeover, a redirect).
+                        if let Some(Ok((DecodedFrame::Control(packet @ Packet::Disconnect(_)), _))) = pending {
+                            return dispatch_control(packet, generation, control_tx, &mut publish_acks)
+                                .await
+                                .unwrap_or(outcome);
+                        }
+                        return outcome;
+                    }
                     match pending {
                         None => return ReadOutcome::PeerClosed,
                         Some(Err(error)) => return decode_error_disconnect(control_tx, error).await,
@@ -271,13 +289,14 @@ where
                         }
                         Some(Ok((DecodedFrame::Control(packet), _wire_len))) => {
                             inbound_activity.store(true, Ordering::Release);
-                            if let Some(outcome) = dispatch_control(packet, generation, control_tx).await {
+                            if let Some(outcome) = dispatch_control(packet, generation, control_tx, &mut publish_acks).await {
                                 return outcome;
                             }
                         }
                     }
 
                     if cancel.is_cancelled() || stop.is_cancelled() {
+                        let _ = send_publish_acks(control_tx, &mut publish_acks, generation).await;
                         return ReadOutcome::Cancelled;
                     }
                     if burst_idx + 1 == read_burst {
@@ -294,6 +313,9 @@ where
                 }
                 // Only now: nothing more is buffered, so a broker that waits for these PUBACKs
                 // before it sends more (its window is full) gets them without delay.
+                if let Some(outcome) = send_publish_acks(control_tx, &mut publish_acks, generation).await {
+                    return outcome;
+                }
                 if acks.send(control_tx).await.is_err() {
                     return ReadOutcome::PeerClosed;
                 }
@@ -731,10 +753,32 @@ async fn send_ack(control_tx: &mpsc::Sender<ControlMessage>, message: ControlMes
     (!sent).then_some(ReadOutcome::PeerClosed)
 }
 
+/// Hands the PUBACKs read so far to the write task: one message for the burst, not one each.
+async fn send_publish_acks(
+    control_tx: &mpsc::Sender<ControlMessage>,
+    acks: &mut Vec<PublishAck>,
+    generation: Generation,
+) -> Option<ReadOutcome> {
+    let message = match acks.len() {
+        0 => return None,
+        1 => ControlMessage::PublishAck {
+            ack: acks.pop()?,
+            generation,
+        },
+        _ => ControlMessage::PublishAcks {
+            // The next burst starts with room for as many.
+            acks: std::mem::replace(acks, Vec::with_capacity(acks.len())),
+            generation,
+        },
+    };
+    send_ack(control_tx, message).await
+}
+
 async fn dispatch_control(
     packet: Packet,
     generation: Generation,
     control_tx: &mpsc::Sender<ControlMessage>,
+    publish_acks: &mut Vec<PublishAck>,
 ) -> Option<ReadOutcome> {
     match packet {
         Packet::PingResponse => None,
@@ -748,7 +792,11 @@ async fn dispatch_control(
         }
         Packet::SubscribeAck(ack) => send_ack(control_tx, ControlMessage::SubscribeAck { ack, generation }).await,
         Packet::UnsubscribeAck(ack) => send_ack(control_tx, ControlMessage::UnsubscribeAck { ack, generation }).await,
-        Packet::PublishAck(ack) => send_ack(control_tx, ControlMessage::PublishAck { ack, generation }).await,
+        // Handed over with the rest of the burst: see `send_publish_acks`.
+        Packet::PublishAck(ack) => {
+            publish_acks.push(ack);
+            None
+        }
         // QoS 2 handshake packets are out of scope: this client never sends or grants QoS 2,
         // so they are a protocol violation, answered with DISCONNECT 0x82 like any other.
         Packet::PublishReceived(_) | Packet::PublishRelease(_) | Packet::PublishComplete(_) => Some(

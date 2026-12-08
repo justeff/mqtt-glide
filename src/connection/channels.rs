@@ -81,6 +81,13 @@ pub(crate) enum ControlMessage {
         /// Connection generation of the read task that received this PUBACK.
         generation: Generation,
     },
+    /// Broker PUBACKs read in one burst, in order — [`Self::PublishAck`] for each.
+    PublishAcks {
+        /// Decoded PUBACK packets.
+        acks: Vec<PublishAck>,
+        /// Connection generation of the read task that received them.
+        generation: Generation,
+    },
     /// Client → broker AUTH of a re-authentication (§4.12.1), queued by the read task, which
     /// runs the exchange.
     Auth(Box<Auth>),

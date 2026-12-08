@@ -2554,6 +2554,57 @@ async fn a_puback_queued_by_the_exited_read_task_completes_its_publish() {
     assert_eq!(reason, DisconnectReason::NormalDisconnection);
 }
 
+/// PUBACKs the read task handed over together each complete their publish.
+#[tokio::test]
+async fn pubacks_handed_over_together_complete_each_publish() {
+    let (control_tx, control_rx) = mpsc::channel(8);
+    let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
+    let mut acks = Vec::new();
+    let mut tickets = Vec::new();
+    for _ in 0..3 {
+        let packet_id = parts.inflight.alloc_publish().expect("alloc publish");
+        let (reply, ticket) = publish_reply(true);
+        parts.publish_waiters.insert(packet_id, reply);
+        let ControlMessage::PublishAck { ack, .. } = publish_ack(packet_id) else {
+            unreachable!()
+        };
+        acks.push(ack);
+        tickets.push(ticket);
+    }
+    control_tx
+        .try_send(ControlMessage::PublishAcks {
+            acks,
+            generation: Generation(1),
+        })
+        .expect("pubacks");
+    let (mut framed, _peer) = duplex_framed_write();
+    let mut targets = io::AckTargets {
+        waiters: &mut parts.waiters,
+        publish_waiters: &mut parts.publish_waiters,
+        inflight: &mut parts.inflight,
+        subscription_registry: &parts.registry,
+        generation: Generation(1),
+    };
+    let mut reason = DisconnectReason::NormalDisconnection;
+
+    io::drain_inbound_publish_acks_until_read_done(
+        &mut framed,
+        &mut parts.control_rx,
+        &parts.pending_acks,
+        &mut targets,
+        None,
+        FlushAbort::Graceful,
+        &mut reason,
+    )
+    .await
+    .expect("drain");
+    for ticket in tickets {
+        let mut reply = ticket.rx;
+        assert!(matches!(reply.try_recv(), Ok(Ok(_))), "a PUBACK was dropped");
+    }
+    assert_eq!(reason, DisconnectReason::NormalDisconnection);
+}
+
 /// When the shutdown budget runs out, a PUBACK already queued still completes its publish.
 #[tokio::test]
 async fn a_queued_puback_completes_its_publish_when_the_budget_runs_out() {

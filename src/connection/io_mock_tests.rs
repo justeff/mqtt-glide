@@ -760,6 +760,62 @@ async fn read_task_cut_off_by_shutdown_does_not_puback_unaccepted_publish() {
     );
 }
 
+/// PUBACKs read together reach the write task as one message, in order with the frames
+/// around them.
+#[tokio::test]
+async fn read_task_hands_over_a_burst_of_pubacks_at_once() {
+    let puback = |id: u8| [0x40, 0x02, 0x00, id];
+    let mut wire = Vec::new();
+    for id in 1..=5 {
+        wire.extend(puback(id));
+    }
+    // SUBACK for packet 9, QoS 0 granted.
+    wire.extend([0x90, 0x04, 0x00, 0x09, 0x00, 0x00]);
+    wire.extend(puback(6));
+    let (task_end, mut peer) = tokio::io::duplex(256);
+    let mut harness = spawn_read_task(FramedRead::new(task_end, V5Codec::with_max_packet_size(0)));
+
+    peer.write_all(&wire).await.expect("write");
+    let mut next = async || {
+        timeout(Duration::from_secs(2), harness.control_rx.recv())
+            .await
+            .expect("control timeout")
+            .expect("control")
+    };
+    match next().await {
+        ControlMessage::PublishAcks { acks, generation } => {
+            let ids: Vec<u16> = acks.iter().map(|ack| ack.packet_id.get()).collect();
+            assert_eq!(ids, [1, 2, 3, 4, 5]);
+            assert_eq!(generation, Generation(1));
+        }
+        other => panic!("expected the five PUBACKs in one message, got {other:?}"),
+    }
+    assert!(matches!(next().await, ControlMessage::SubscribeAck { ack, .. } if ack.packet_id.get() == 9));
+    assert!(matches!(next().await, ControlMessage::PublishAck { ack, .. } if ack.packet_id.get() == 6));
+    harness.cancel.cancel();
+}
+
+/// The write task is gone (its write failed on the closing socket) when the read task hands
+/// over PUBACKs: the broker's DISCONNECT read behind them still decides the outcome.
+#[tokio::test(start_paused = true)]
+async fn a_broker_disconnect_behind_pubacks_survives_a_gone_write_task() {
+    let mut wire = vec![0x40, 0x02, 0x00, 0x01];
+    wire.extend([0xE0, 0x01, 0x8E]); // DISCONNECT 0x8E Session taken over
+    let (task_end, mut peer) = tokio::io::duplex(256);
+    let harness = spawn_read_task(FramedRead::new(task_end, V5Codec::with_max_packet_size(0)));
+    drop(harness.control_rx);
+
+    peer.write_all(&wire).await.expect("write");
+    let outcome = timeout(Duration::from_secs(2), harness.join)
+        .await
+        .expect("read task ends")
+        .expect("join");
+    assert!(
+        matches!(&outcome, ReadOutcome::BrokerDisconnect(d) if d.reason_code == DisconnectReason::SessionTakenOver),
+        "{outcome:?}"
+    );
+}
+
 /// With the shared writer free, the read task writes the PUBACK itself: it reaches the wire
 /// and the write task (the control channel) never hears of it. The clock is paused and never
 /// advanced, so the PUBACK must not wait for a timer: a broker that keeps fewer deliveries in

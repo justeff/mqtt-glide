@@ -153,6 +153,13 @@ where
                         super::commands::send_parked_publishes(framed, inflight, publish_waiters, flush_abort).await?;
                         flush_writes(framed, flush_abort).await?;
                     }
+                    Some(ControlMessage::PublishAcks { acks, generation: ack_generation }) => {
+                        for ack in acks {
+                            complete_publish_ack(publish_waiters, inflight, generation, ack_generation, ack);
+                        }
+                        super::commands::send_parked_publishes(framed, inflight, publish_waiters, flush_abort).await?;
+                        flush_writes(framed, flush_abort).await?;
+                    }
                     Some(ControlMessage::AcksPending) => {
                         pending_acks.feed(framed, None)?;
                         flush_writes(framed, flush_abort).await?;
@@ -403,6 +410,20 @@ impl AckTargets<'_> {
                 ack_generation,
                 ack,
             ),
+            ControlMessage::PublishAcks {
+                acks,
+                generation: ack_generation,
+            } => {
+                for ack in acks {
+                    complete_publish_ack(
+                        self.publish_waiters,
+                        self.inflight,
+                        self.generation,
+                        ack_generation,
+                        ack,
+                    );
+                }
+            }
             ControlMessage::SubscribeAck {
                 ack,
                 generation: ack_generation,
@@ -536,6 +557,14 @@ where
             }) => {
                 complete_publish_ack(ctx.publish_waiters, ctx.inflight, ctx.generation, ack_generation, ack);
             }
+            Ok(ControlMessage::PublishAcks {
+                acks,
+                generation: ack_generation,
+            }) => {
+                for ack in acks {
+                    complete_publish_ack(ctx.publish_waiters, ctx.inflight, ctx.generation, ack_generation, ack);
+                }
+            }
             // The flush after this drain covers it.
             Ok(ControlMessage::FlushWrites) => {}
             Ok(ControlMessage::SubscribeAck {
@@ -656,7 +685,8 @@ where
         // Coalesce already completed these ACKs; deferred path is a defensive vacuum.
         ControlMessage::SubscribeAck { .. }
         | ControlMessage::UnsubscribeAck { .. }
-        | ControlMessage::PublishAck { .. } => None,
+        | ControlMessage::PublishAck { .. }
+        | ControlMessage::PublishAcks { .. } => None,
         #[cfg(test)]
         ControlMessage::StubExitRead => None,
     }
