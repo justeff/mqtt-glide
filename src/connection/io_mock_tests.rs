@@ -324,7 +324,8 @@ async fn wait_until(flag: &AtomicBool, want: bool, label: &str) {
             if flag.load(Ordering::Acquire) == want {
                 return;
             }
-            tokio::task::yield_now().await;
+            // A sleep, not a yield: on the paused clock time moves only while every task waits.
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -338,7 +339,7 @@ async fn wait_until(flag: &AtomicBool, want: bool, label: &str) {
 #[case::split_mid_topic(7)]
 #[case::split_mid_frame(8)]
 #[case::split_mid_payload(19)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn read_task_partial_frame_over_duplex(#[case] split_at: usize) {
     let wire = sample_qos0_publish_wire();
     assert!(
@@ -389,7 +390,7 @@ async fn read_task_partial_frame_over_duplex(#[case] split_at: usize) {
 }
 
 /// Reset mid-frame: peer closes after a partial write — transport / peer-closed style outcome.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn read_task_reset_mid_frame_over_duplex() {
     let wire = sample_qos0_publish_wire();
     let split_at = 1;
@@ -421,7 +422,7 @@ async fn read_task_reset_mid_frame_over_duplex() {
 }
 
 /// Write task over duplex (no `TcpListener`): PINGREQ reaches the peer as wire bytes.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn write_task_pingreq_over_duplex() {
     let (task_end, peer) = tokio::io::duplex(256);
     let framed = FramedWrite::new(task_end, V5Codec::with_max_packet_size(0));
@@ -449,7 +450,7 @@ async fn write_task_pingreq_over_duplex() {
 }
 
 /// Hanging write: `poll_write` stays `Pending` until the stall is released.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn write_task_hanging_poll_write_stalls_until_released() {
     let mut stall = StallWriteHarness::new();
     let framed = FramedWrite::new(stall.take_io(), V5Codec::with_max_packet_size(0));
@@ -491,7 +492,7 @@ async fn write_task_hanging_poll_write_stalls_until_released() {
 #[rstest]
 #[case::fail_first_write(FailOn::Write(1))]
 #[case::fail_first_flush(FailOn::Flush(1))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn write_task_io_error_on_nth_poll(#[case] fail_on: FailOn) {
     let framed = FramedWrite::new(FailWrite::new(fail_on), V5Codec::with_max_packet_size(0));
     let harness = spawn_write_task(framed);
@@ -520,7 +521,7 @@ async fn write_task_io_error_on_nth_poll(#[case] fail_on: FailOn) {
 // [MQTT-3.14.1-1] DISCONNECT with a reserved fixed-header bit set.
 #[case::disconnect_reserved_bit(&[0xE1, 0x00], Some(DisconnectReason::MalformedPacket))]
 #[case::truncated_then_eof(&[0x30, 0x80], None)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn read_task_malformed_or_truncated_inbound(#[case] bytes: &[u8], #[case] disconnect: Option<DisconnectReason>) {
     let (task_end, mut peer) = tokio::io::duplex(256);
     let framed = FramedRead::new(task_end, V5Codec::with_max_packet_size(0));
@@ -564,7 +565,7 @@ async fn read_task_malformed_or_truncated_inbound(#[case] bytes: &[u8], #[case] 
 #[rstest]
 #[case::session_cancel(false)]
 #[case::shutdown_notify(true)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn write_task_cancel_while_poll_write_pending(#[case] use_shutdown_notify: bool) {
     let mut stall = StallWriteHarness::new();
     let written = Arc::clone(&stall.written);
@@ -603,7 +604,7 @@ async fn write_task_cancel_while_poll_write_pending(#[case] use_shutdown_notify:
 }
 
 /// Stuck hot flush aborted by shutdown, then stall released so graceful DISCONNECT can flush.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn write_task_stuck_flush_shutdown_then_disconnect() {
     let mut stall = StallWriteHarness::new();
     let written = Arc::clone(&stall.written);
@@ -642,7 +643,7 @@ async fn write_task_stuck_flush_shutdown_then_disconnect() {
 }
 
 /// Handoff full then drain: second publish stalls until recv frees capacity (table #4).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn read_task_handoff_full_then_drain() {
     let wire = sample_qos0_publish_wire();
     let (task_end, mut peer) = tokio::io::duplex(512);
@@ -656,7 +657,8 @@ async fn read_task_handoff_full_then_drain() {
             if harness.handoff_rx.len() == 1 {
                 break;
             }
-            tokio::task::yield_now().await;
+            // A sleep, not a yield: on the paused clock time moves only while every task waits.
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -704,7 +706,7 @@ async fn read_task_handoff_full_then_drain() {
 /// A QoS 1 PUBLISH still waiting for room in a full inbound sink when shutdown cuts the read
 /// task off was never accepted, so it is not acknowledged: the PUBACK follows accepting
 /// ownership of the message ([MQTT-4.3.2-4]).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn read_task_cut_off_by_shutdown_does_not_puback_unaccepted_publish() {
     let wire_for = |packet_id: u16| {
         let delivery = PublishDelivery {
@@ -762,7 +764,7 @@ async fn read_task_cut_off_by_shutdown_does_not_puback_unaccepted_publish() {
 
 /// PUBACKs read together reach the write task as one message, in order with the frames
 /// around them.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn read_task_hands_over_a_burst_of_pubacks_at_once() {
     let puback = |id: u8| [0x40, 0x02, 0x00, id];
     let mut wire = Vec::new();

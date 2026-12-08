@@ -2230,7 +2230,8 @@ async fn inbound_pubacks_keep_publish_order_while_publishing() {
 /// The broker ends the connection with a DISCONNECT the read task decoded, and the write task
 /// fails on the closing socket first: the broker's reason decides the outcome (here a session
 /// takeover, which backs off longer), not the write error it caused.
-#[tokio::test]
+// On the paused clock the read task's 20 ms always land inside the 100 ms read grace.
+#[tokio::test(start_paused = true)]
 async fn a_broker_disconnect_wins_over_the_write_error_it_caused() {
     use crate::codec::{Disconnect, DisconnectReason};
 

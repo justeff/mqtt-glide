@@ -189,7 +189,7 @@ fn late_ack_from_stale_generation_is_discarded() {
 
 /// [MQTT-2.2.1-3]: app timeout / cancel after SUBSCRIBE is sent must not drop the waiter —
 /// late SUBACK still updates the registry and frees the packet id.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timed_out_subscribe_keeps_waiter_until_suback() {
     use crate::codec::{DecodedFrame, Packet, SubscribeAck, SubscribeAckReason};
 
@@ -308,7 +308,7 @@ fn app_error_from_write_outcome_mapping() {
 
 /// Transport loss fails waiting QoS1 publishes as ConnectionLost (same as a read-side loss),
 /// never as channel-closed.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fail_waiters_for_outcome_maps_transport_not_command_channel_closed() {
     let mut waiters = SubUnsubWaiters::new();
     let mut publish_waiters = PublishWaiters::new();
@@ -333,7 +333,7 @@ async fn fail_waiters_for_outcome_maps_transport_not_command_channel_closed() {
 /// Shutdown fails every waiter with the shutdown error: subscribes (the application's and the
 /// driver's own restore retry, which has no reply), unsubscribes and publishes all leave
 /// their tables and give their Packet Identifiers back.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shutdown_fail_all_waiters_releases_subscribe_unsubscribe_and_publish() {
     let mut waiters = SubUnsubWaiters::new();
     let mut publish_waiters = PublishWaiters::new();
@@ -552,7 +552,7 @@ fn finish_publish_encode_error_maps_bad_topic_to_invalid_request(#[case] topic: 
 /// [MQTT-3.14.4-1/2]: protocol-error DISCONNECT is last frame; write half closes (peer EOF)
 /// before the write task waits for supervisor cancel. The DISCONNECT carries a defined Reason
 /// Code, Protocol Error ([MQTT-3.14.2-1]).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn protocol_disconnect_is_terminal_no_frames_after() {
     use crate::codec::{DecodedFrame, Packet};
 
@@ -632,7 +632,7 @@ async fn protocol_disconnect_is_terminal_no_frames_after() {
 /// `shutdown()` while a protocol DISCONNECT is fed but its flush waits for a full socket: the
 /// DISCONNECT stays the last packet, no PUBACK or second DISCONNECT from the graceful drain
 /// follows it ([MQTT-3.14.4-1]).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shutdown_during_a_blocked_protocol_disconnect_sends_nothing_after_it() {
     use crate::codec::{DecodedFrame, Packet};
 
@@ -783,7 +783,7 @@ async fn a_restore_slow_to_leave_gets_its_whole_ack_timeout() {
 
 /// `shutdown()` while the restore SUBSCRIBEs wait for a full socket: once the broker reads
 /// again it gets them and one Normal DISCONNECT, the last packet; `Connected` never fires.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shutdown_while_the_restore_waits_for_the_socket_sends_one_disconnect_last() {
     use crate::codec::{DecodedFrame, Packet};
 
@@ -830,7 +830,7 @@ async fn shutdown_while_the_restore_waits_for_the_socket_sends_one_disconnect_la
 
 /// A broker that stops reading while the restore SUBSCRIBEs wait for the socket: the write
 /// stall ends the connection as unresponsive, and `Connected` never fires.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_restore_stuck_on_a_full_socket_ends_the_connection() {
     let (framed, _peer_end) = duplex_framed_write();
     let (ready_tx, mut ready_rx) = oneshot::channel();
@@ -863,7 +863,7 @@ async fn a_restore_stuck_on_a_full_socket_ends_the_connection() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn complete_publish_ack_ignores_stale_generation_without_releasing_waiter() {
     let mut waiters = PublishWaiters::new();
     let mut inflight = InflightPots::new(nonzero!(4u16));
@@ -912,7 +912,7 @@ async fn complete_publish_ack_ignores_stale_generation_without_releasing_waiter(
     assert!(matches!(rx.await, Ok(Ok(_))));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn complete_publish_ack_maps_failure_reason_to_publish_rejected() {
     let mut waiters = PublishWaiters::new();
     let mut inflight = InflightPots::new(nonzero!(4u16));
@@ -946,7 +946,7 @@ async fn complete_publish_ack_maps_failure_reason_to_publish_rejected() {
 /// [MQTT-2.2.1-3]: after QoS1 PUBLISH is on the wire, dropping the caller oneshot must not
 /// free the packet id — a second publish at capacity waits (parked) until that PUBACK
 /// ([MQTT-4.3.2-1]: only unused identifiers are assigned).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancelled_qos1_publish_keeps_packet_id_until_puback() {
     use crate::codec::{DecodedFrame, Packet, PublishAck, PublishAckReason};
 
@@ -1052,7 +1052,7 @@ async fn cancelled_qos1_publish_keeps_packet_id_until_puback() {
 }
 
 /// Pre-encode cancel: closed oneshot skips alloc so capacity stays available.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn closed_publish_reply_before_encode_skips_packet_id_alloc() {
     use crate::codec::{DecodedFrame, Packet};
 
@@ -1135,7 +1135,7 @@ async fn closed_publish_reply_before_encode_skips_packet_id_alloc() {
 ///
 /// Uses a test gate so `AckInboundPublish` arrives while Shutdown is already entered;
 /// shutdown must flush pending inbound PUBACKs before DISCONNECT is sent.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shutdown_flushes_pending_inbound_publish_acks_before_disconnect() {
     use crate::codec::{DecodedFrame, Packet};
 
@@ -1246,7 +1246,7 @@ async fn shutdown_flushes_pending_inbound_publish_acks_before_disconnect() {
     false,
     "QoS 2 publish is not supported"
 )]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn handle_publish_rejects_without_wire_publish(
     #[case] max_qos: QoS,
     #[case] retain_available: bool,
@@ -1320,7 +1320,7 @@ async fn handle_publish_rejects_without_wire_publish(
 /// With the broker's Receive Maximum window full, the write task parks at most
 /// [`MAX_PARKED_PUBLISHES`] publishes and then stops reading commands, so the application
 /// meets a full command channel instead of an ever-growing queue.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn full_parked_queue_leaves_commands_in_the_channel() {
     let (framed, peer_end) = duplex_framed_write();
     // Swallow what is written; the window never opens (no PUBACK).
@@ -1427,7 +1427,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for StalledClose<W> {
 
 /// Closing the transport after a protocol DISCONNECT is bounded: a close that never completes
 /// must not keep the write task (and with it the supervisor and `shutdown()`) waiting.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn protocol_disconnect_does_not_wait_for_a_stalled_close() {
     let (task_end, mut peer_end) = tokio::io::duplex(DUPLEX_BUFFER);
     let framed = FramedWrite::new(StalledClose(task_end), V5Codec::with_max_packet_size(0));
@@ -1464,7 +1464,7 @@ async fn protocol_disconnect_does_not_wait_for_a_stalled_close() {
 
 /// PUBACKs that are already queued are all taken before the publishes parked behind the
 /// broker's Receive Maximum go out, so the freed slots share one write instead of one each.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn queued_pubacks_send_the_parked_publishes_in_one_write() {
     use crate::codec::{DecodedFrame, PublishAck};
 
@@ -1722,7 +1722,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for LargestWrite<W> {
 
 /// A large window freed at once does not put all of its parked publishes into one buffer:
 /// they are flushed at the hard limit, as a burst of commands is.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_freed_window_of_large_publishes_is_flushed_at_the_hard_limit() {
     use crate::codec::{DecodedFrame, PublishAck};
 
@@ -1842,7 +1842,7 @@ where
 /// shutdown (coalesced with inbound PUBACKs, followed by a flush that waits for room). The
 /// publish parked behind it must still go out on the graceful path: no further PUBACK is
 /// coming to send it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn graceful_disconnect_sends_publishes_parked_behind_a_freed_window() {
     use crate::codec::{DecodedFrame, Packet};
 
@@ -1876,7 +1876,7 @@ async fn graceful_disconnect_sends_publishes_parked_behind_a_freed_window() {
 
 /// A connection reset while `shutdown()` drains still ends as a shutdown, not as a lost
 /// connection.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn graceful_disconnect_into_a_reset_connection_is_still_a_shutdown() {
     let (mut framed, peer_end) = duplex_framed_write();
     drop(peer_end);
@@ -1886,7 +1886,7 @@ async fn graceful_disconnect_into_a_reset_connection_is_still_a_shutdown() {
 
 /// Inbound PUBACKs queued together are coalesced into one write, and a protocol DISCONNECT
 /// queued behind them still ends the connection with its reason ([MQTT-3.14.4-1]).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn coalesced_inbound_acks_keep_a_queued_protocol_disconnect() {
     use crate::codec::{DecodedFrame, Packet};
 
@@ -1932,7 +1932,7 @@ async fn coalesced_inbound_acks_keep_a_queued_protocol_disconnect() {
 
 /// Large publishes queued together share a write: the 16 KiB soft-flush threshold alone used to
 /// flush after every 16 KiB publish, one write each.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn large_publishes_of_one_burst_share_a_write() {
     use crate::codec::DecodedFrame;
 
@@ -2061,7 +2061,7 @@ fn abandoned_parked_publishes_do_not_hold_the_gate() {
 /// Callers of parked publishes that give up after the command gate closed open it again
 /// without any other event: a broker withholding PUBACKs would otherwise keep a QoS 0
 /// publish out until the next keep-alive tick, or for good with Keep Alive off.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn gate_reopens_when_parked_callers_give_up_later() {
     let (framed, peer_end) = duplex_framed_write();
     let peer = tokio::spawn(async move {
@@ -2151,7 +2151,7 @@ fn publish_that_only_fits_without_a_new_alias_is_sent_without_one() {
 /// A connection that fails while the resumed session's publishes are being resent leaves the
 /// ones not resent yet, and the never-sent ones, in the carry for the next connection
 /// ([MQTT-4.4.0-1]) instead of dropping them.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resend_cut_off_by_a_lost_connection_keeps_the_rest() {
     let (framed, _peer_end) = duplex_framed_write(); // peer never reads
     let carry: SessionCarry = Arc::new(std::sync::Mutex::new(Carry::default()));
@@ -2218,7 +2218,7 @@ async fn resend_cut_off_by_a_lost_connection_keeps_the_rest() {
 /// A control packet queued behind bytes the read task could not flush (its PUBACKs, with a
 /// large Receive Maximum) still obeys the cancel: `feed` alone would flush them inside
 /// `poll_ready`, where nothing ends a flush to a broker that stopped reading.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn control_packet_behind_a_full_buffer_still_obeys_the_cancel() {
     let (task_end, _peer_end) = tokio::io::duplex(64); // the broker stopped reading
     let mut framed = FramedWrite::new(task_end, V5Codec::with_max_packet_size(0));
@@ -2252,7 +2252,7 @@ async fn control_packet_behind_a_full_buffer_still_obeys_the_cancel() {
 /// A slow uplink: the broker drains the full socket a little at a time, and its PINGRESP
 /// would wait behind the backlog for longer than Keep Alive. A full socket that drains
 /// proves the broker alive, so the watchdog does not end the connection.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_full_socket_the_broker_keeps_draining_is_no_dead_broker() {
     use tokio::io::AsyncReadExt;
 
@@ -2418,7 +2418,7 @@ type SubscribeResult = Result<crate::ack::SubscribeResponse, AppError>;
 
 /// `shutdown()` waits for the SUBACK of a SUBSCRIBE already sent whose caller still waits,
 /// before it stops the read task and sends DISCONNECT.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shutdown_waits_for_the_suback_of_a_subscribe_already_sent() {
     let (control_tx, control_rx) = mpsc::channel(8);
     let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
@@ -2447,7 +2447,7 @@ async fn shutdown_waits_for_the_suback_of_a_subscribe_already_sent() {
 
 /// The same for an UNSUBSCRIBE: `shutdown()` waits for its UNSUBACK, which completes the
 /// caller and takes the filter out of the registry.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shutdown_waits_for_the_unsuback_of_an_unsubscribe_already_sent() {
     let (control_tx, control_rx) = mpsc::channel(8);
     let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
@@ -2498,7 +2498,7 @@ async fn shutdown_waits_for_the_unsuback_of_an_unsubscribe_already_sent() {
 
 /// A SUBACK the read task forwarded after the shutdown stopped it still updates the
 /// subscription registry, though nobody waits for it any more.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_suback_met_while_draining_is_applied() {
     let (control_tx, control_rx) = mpsc::channel(8);
     let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
@@ -2520,7 +2520,7 @@ async fn a_suback_met_while_draining_is_applied() {
 
 /// A PUBACK the read task queued just before it exited completes its publish instead of
 /// failing it as lost.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_puback_queued_by_the_exited_read_task_completes_its_publish() {
     let (control_tx, control_rx) = mpsc::channel(8);
     let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
@@ -2556,7 +2556,7 @@ async fn a_puback_queued_by_the_exited_read_task_completes_its_publish() {
 }
 
 /// PUBACKs the read task handed over together each complete their publish.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pubacks_handed_over_together_complete_each_publish() {
     let (control_tx, control_rx) = mpsc::channel(8);
     let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
@@ -2607,7 +2607,7 @@ async fn pubacks_handed_over_together_complete_each_publish() {
 }
 
 /// When the shutdown budget runs out, a PUBACK already queued still completes its publish.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_queued_puback_completes_its_publish_when_the_budget_runs_out() {
     let (control_tx, control_rx) = mpsc::channel(8);
     let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
@@ -2681,7 +2681,7 @@ fn disconnects_in(bytes: &[u8]) -> Vec<DisconnectReason> {
 
 /// The graceful budget runs out while the drain's DISCONNECT waits for the socket: the last
 /// attempt does not add a second one once the socket moves ([MQTT-3.14.4-1]).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_budget_that_runs_out_behind_the_disconnect_sends_no_second_one() {
     let (_control_tx, control_rx) = mpsc::channel(8);
     let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
@@ -2698,7 +2698,7 @@ async fn a_budget_that_runs_out_behind_the_disconnect_sends_no_second_one() {
         .disconnect(&mut framed, Duration::from_millis(100), read_done)
         .await;
     assert_eq!(outcome, WriteOutcome::Shutdown);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Waits for the writer to open, then shows everything the shutdown left behind.
     let _ = SinkExt::<Packet>::flush(&mut framed).await;
     assert_eq!(
         disconnects_in(&written.lock().expect("written")),
@@ -2709,7 +2709,7 @@ async fn a_budget_that_runs_out_behind_the_disconnect_sends_no_second_one() {
 /// `shutdown()` while the flush in front of a protocol DISCONNECT, coalesced behind inbound
 /// PUBACKs, waits for a full socket: the drain sends that DISCONNECT with its reason, so the
 /// broker still publishes the Will, and no Normal Disconnection instead.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shutdown_during_the_flush_before_a_protocol_disconnect_keeps_its_reason() {
     use crate::codec::{DecodedFrame, Packet};
 
@@ -2775,7 +2775,7 @@ async fn shutdown_during_the_flush_before_a_protocol_disconnect_keeps_its_reason
 
 /// The budget runs out while a protocol DISCONNECT the write task owes waits behind buffered
 /// bytes: the last attempt sends it with its reason, not a Normal Disconnection.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_budget_that_runs_out_before_an_owed_disconnect_keeps_its_reason() {
     let (_control_tx, control_rx) = mpsc::channel(8);
     let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
@@ -2794,7 +2794,7 @@ async fn a_budget_that_runs_out_before_an_owed_disconnect_keeps_its_reason() {
         .disconnect(&mut framed, Duration::from_millis(100), read_done)
         .await;
     assert_eq!(outcome, WriteOutcome::Shutdown);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Waits for the writer to open, then shows everything the shutdown left behind.
     let _ = SinkExt::<Packet>::flush(&mut framed).await;
     assert_eq!(
         disconnects_in(&written.lock().expect("written")),

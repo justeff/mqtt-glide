@@ -82,7 +82,7 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancel_wakes_the_waiting_task() {
         let stop = StopSignal::new();
         let waiter = tokio::spawn({
@@ -99,7 +99,7 @@ mod tests {
         assert!(stop.is_cancelled());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancel_before_await_resolves_at_once() {
         let stop = StopSignal::new();
         stop.cancel();

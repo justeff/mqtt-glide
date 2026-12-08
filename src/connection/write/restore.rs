@@ -500,7 +500,7 @@ mod tests {
 
     /// The first retry waits for the backoff; one in flight is not asked for a second time
     /// before its ack timeout.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn retry_in_flight_keeps_until_its_ack_timeout() {
         let mut harness = Harness::new(&["restore/acl"], Duration::from_secs(30));
         harness.change().await.expect("start");
@@ -513,7 +513,7 @@ mod tests {
     }
 
     /// The next attempt is armed when the broker refused the last one, after the backoff.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn answered_retry_waits_for_the_backoff() {
         let mut harness = Harness::new(&["restore/acl"], Duration::from_millis(1));
         harness.change().await.expect("start");
@@ -538,7 +538,7 @@ mod tests {
     /// A refused filter this connection's broker does not accept at all (a wildcard filter, no
     /// Wildcard Subscription Available) is not asked for again on it: the broker would end the
     /// connection over it. The retries stop until the next connection.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn filter_the_broker_does_not_accept_is_not_retried() {
         let support = FilterSupport {
             wildcard: false,
@@ -562,7 +562,7 @@ mod tests {
 
     /// `Duration::MAX` as `ack_timeout` (no timeout) does not panic when a refused
     /// subscription is asked for again.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unbounded_ack_timeout_does_not_panic_on_retry() {
         let mut harness = Harness::new(&["restore/acl"], Duration::MAX);
         harness.change().await.expect("start");
@@ -570,7 +570,7 @@ mod tests {
     }
 
     /// Many refused SUBSCRIBEs go out a window at a time, the next ones as answers come.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn retries_go_out_a_window_at_a_time() {
         let names: Vec<String> = (0..25).map(|n| format!("restore/{n}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -590,7 +590,7 @@ mod tests {
     /// A refused filter the application is unsubscribing is not asked for behind its
     /// UNSUBSCRIBE: the broker would end up subscribed. If the UNSUBSCRIBE is refused, the
     /// filter is asked for once it is answered.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn no_retry_behind_an_unsubscribe_of_the_filter() {
         let mut harness = Harness::new(&["restore/acl", "restore/other"], Duration::from_secs(30));
         harness.change().await.expect("start");
@@ -614,7 +614,7 @@ mod tests {
 
     /// An application SUBSCRIBE of the same filter in flight holds the retry back too: sent
     /// behind it, the old options would replace the application's.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn no_retry_behind_an_application_subscribe_of_the_filter() {
         let mut harness = Harness::new(&["restore/acl"], Duration::from_secs(30));
         harness.change().await.expect("start");
@@ -638,7 +638,7 @@ mod tests {
 
     /// The broker gets the ack timeout again when the client held its answer up meanwhile
     /// (a full inbound handoff), and the connection ends when it did not.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_answer_the_client_held_up_gets_the_time_again() {
         let mut harness = Harness::new(&["restore/acl"], Duration::from_millis(50));
         harness.change().await.expect("start");
@@ -659,7 +659,7 @@ mod tests {
 
     /// An application request answered meanwhile does not give a lost restore SUBSCRIBE more
     /// time: with the ack watchdog off, regular application traffic would keep it waiting forever.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_application_answer_does_not_restart_the_restore_wait() {
         let mut harness = Harness::new(&["restore/acl"], Duration::from_millis(200));
         harness.change().await.expect("start");
@@ -683,7 +683,7 @@ mod tests {
 
     /// The last restore SUBACK refusing a filter arms the retry, though the restore itself is
     /// done; `ready` fires when everything was answered, refused or not.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_refusal_in_the_restore_arms_the_retry() {
         let mut harness = Harness::new(&[], Duration::from_secs(30));
         {
@@ -708,7 +708,7 @@ mod tests {
 
     /// A filter held back behind an application UNSUBSCRIBE holds `ready` back too; the UNSUBACK
     /// takes it out of the registry, and the restore ends without asking for it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_filter_held_behind_an_unsubscribe_holds_ready_back_until_the_unsuback() {
         let mut harness = Harness::new(&[], Duration::from_secs(30));
         {
