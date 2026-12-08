@@ -1295,7 +1295,7 @@ fn route(shared: &Shared, from: Option<u64>, delivery: Delivery) {
     if !groups.is_empty() {
         state.shared_cursor += 1;
     }
-    // Forwarded as a live message: RETAIN only for Retain As Published ([MQTT-3.3.1-12/13]).
+    // Forwarded as a live message: RETAIN only for Retain As Published ([MQTT-3.3.1-12], [MQTT-3.3.1-13]).
     let forward = |qos: QoS, rap: bool| Delivery {
         qos: delivery.qos.min(qos),
         retain: delivery.retain && rap,

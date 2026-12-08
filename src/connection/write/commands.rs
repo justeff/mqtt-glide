@@ -689,7 +689,7 @@ where
 }
 
 /// Validates subscribe filters before SUBSCRIBE encode
-/// ([MQTT-3.8.3-4], [MQTT-4.7.1-1/2], [MQTT-4.7.3-1/2], [MQTT-4.8.2-1/2]).
+/// ([MQTT-3.8.3-4], [MQTT-4.7.1-1], [MQTT-4.7.1-2], [MQTT-4.7.3-1], [MQTT-4.7.3-2], [MQTT-4.8.2-1], [MQTT-4.8.2-2]).
 pub(super) fn validate_subscribe_request(filters: &[(ByteString, SubscriptionOptions)]) -> Result<(), ClientError> {
     if filters.is_empty() {
         return Err(ClientError::Invalid("subscribe requires at least one filter".into()));
@@ -730,7 +730,7 @@ pub(super) fn validate_subscribe_request(filters: &[(ByteString, SubscriptionOpt
 }
 
 /// Validates unsubscribe filters before UNSUBSCRIBE encode
-/// ([MQTT-4.7.1-1/2], [MQTT-4.7.3-1/2]).
+/// ([MQTT-4.7.1-1], [MQTT-4.7.1-2], [MQTT-4.7.3-1], [MQTT-4.7.3-2]).
 pub(super) fn validate_unsubscribe_request(filters: &[ByteString]) -> Result<(), ClientError> {
     if filters.is_empty() {
         return Err(ClientError::Invalid("unsubscribe requires at least one filter".into()));

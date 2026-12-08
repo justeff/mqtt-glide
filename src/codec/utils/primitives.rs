@@ -187,7 +187,7 @@ fn topic_name_bytes_forbidden_simd(bytes: &[u8]) -> bool {
     memchr::memchr3(0, b'+', b'#', bytes).is_some()
 }
 
-/// True when Topic Filter bytes violate `NUL` ([MQTT-4.7.3-2]) or `+`/`#` placement ([MQTT-4.7.1-1/2]).
+/// True when Topic Filter bytes violate `NUL` ([MQTT-4.7.3-2]) or `+`/`#` placement ([MQTT-4.7.1-1], [MQTT-4.7.1-2]).
 ///
 /// Empty filters are rejected by callers ([MQTT-4.7.3-1]).
 #[inline]

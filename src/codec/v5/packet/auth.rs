@@ -207,4 +207,23 @@ mod tests {
         expected.encode_body(&mut wire, body_len).unwrap();
         assert_eq!(Auth::decode(&mut wire.freeze()).unwrap(), expected);
     }
+
+    /// Reason String and User Property are dropped rather than push an AUTH over the
+    /// receiver's Maximum Packet Size ([MQTT-3.15.2-2], [MQTT-3.15.2-3]).
+    #[test]
+    fn auth_encode_omits_reason_string_and_user_property_beyond_max_packet_size() {
+        let auth = Auth {
+            reason_code: AuthReasonCode::ContinueAuth,
+            auth_method: Some(ByteString::from_static("m")),
+            auth_data: None,
+            reason_string: Some(ByteString::from_static("does not fit")),
+            user_properties: vec![("k", "does not fit either").into()],
+        };
+        // Reason Code, Property Length and the Authentication Method only.
+        let budget = 6;
+        assert_eq!(auth.encoded_body_len(budget).unwrap(), 6);
+        let mut buf = BytesMut::new();
+        auth.encode_body(&mut buf, budget).unwrap();
+        assert_eq!(buf.as_ref(), &[0x18, 0x04, 0x15, 0x00, 0x01, b'm']);
+    }
 }

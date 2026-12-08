@@ -315,8 +315,8 @@ async fn refused_connack_invalidates_credentials_once() {
     join_peer(peer).await;
 }
 
-/// A refused CONNECT closes its socket at once, not after the reconnect backoff: the broker
-/// is not left holding a connection the client gave up on.
+/// A refused CONNECT closes its socket at once ([MQTT-4.13.2-1]), not after the reconnect
+/// backoff: the broker is not left holding a connection the client gave up on.
 #[tokio::test]
 async fn a_refused_connect_closes_its_socket_before_the_backoff() {
     let closed = Arc::new(tokio::sync::Notify::new());
@@ -791,7 +791,8 @@ async fn slow_but_progressing_inbound_publish_keeps_the_connection() {
 
 /// A broker DISCONNECT while the client restores its subscriptions ends the connection as it
 /// would a running session: its reason reaches the reconnect policy (a session taken over is
-/// no client protocol error) and the client closes without sending anything back.
+/// no client protocol error) and the client closes without sending anything back
+/// ([MQTT-4.13.2-1]).
 #[tokio::test]
 async fn broker_disconnect_during_resubscribe_keeps_its_reason() {
     let (sent_back_tx, sent_back_rx) = tokio::sync::oneshot::channel();

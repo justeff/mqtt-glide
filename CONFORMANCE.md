@@ -71,7 +71,7 @@ covered by the statement that binds the client.
 | **[MQTT-3.1.2-15]** If the Will Flag is set to 1 and Will Retain is set to 1, the Server MUST publish the Will Message as a retained message. | — server obligation |  |
 | **[MQTT-3.1.2-16]** If the User Name Flag is set to 0, a User Name MUST NOT be present in the Payload. | ✅ tested | `connect_decode_rejects_invalid_flags` (src/codec/v5/packet/connect.rs)<br>`connect_encode_sets_username_password_flags_with_payload` (src/codec/v5/packet/connect.rs) |
 | **[MQTT-3.1.2-17]** If the User Name Flag is set to 1, a User Name MUST be present in the Payload. | ✅ tested | `test_encode_connect_packets` (src/codec/v5/encode.rs)<br>`connect_decode_rejects_invalid_flags` (src/codec/v5/packet/connect.rs)<br>`connect_encode_sets_username_password_flags_with_payload` (src/codec/v5/packet/connect.rs) |
-| **[MQTT-3.1.2-18]** If the Password Flag is set to 0, a Password MUST NOT be present in the Payload. | ✅ tested | `test_encode_connect_packets` (src/codec/v5/encode.rs)<br>`connect_decode_rejects_invalid_flags` (src/codec/v5/packet/connect.rs) |
+| **[MQTT-3.1.2-18]** If the Password Flag is set to 0, a Password MUST NOT be present in the Payload. | ✅ tested | `test_encode_connect_packets` (src/codec/v5/encode.rs)<br>`connect_decode_rejects_invalid_flags` (src/codec/v5/packet/connect.rs)<br>`connect_encode_sets_username_password_flags_with_payload` (src/codec/v5/packet/connect.rs) |
 | **[MQTT-3.1.2-19]** If the Password Flag is set to 1, a Password MUST be present in the Payload. | ✅ tested | `test_encode_connect_packets` (src/codec/v5/encode.rs)<br>`connect_decode_rejects_invalid_flags` (src/codec/v5/packet/connect.rs)<br>`connect_encode_sets_username_password_flags_with_payload` (src/codec/v5/packet/connect.rs) |
 | **[MQTT-3.1.2-20]** If Keep Alive is non-zero and in the absence of sending any other MQTT Control Packets, the Client MUST send a PINGREQ packet. | ✅ tested | `keep_alive_survives_handoff_stall_without_spurious_reconnect` (src/connection/tests.rs)<br>`server_keep_alive_from_connack_drives_pingreq_interval` (src/connection/tests.rs) |
 | **[MQTT-3.1.2-21]** If the Server returns a Server Keep Alive on the CONNACK packet, the Client MUST use that value instead of the value it sent as the Keep Alive. | ✅ tested | `server_keep_alive_from_connack_drives_pingreq_interval` (src/connection/tests.rs) |
@@ -95,7 +95,7 @@ covered by the statement that binds the client.
 | **[MQTT-3.1.3-9]** If a new Network Connection to this Session is made before the Will Delay Interval has passed, the Server MUST NOT send the Will Message. | — server obligation | `a_will_delay_holds_the_will_back_until_the_client_returns` (tests/testing.rs) |
 | **[MQTT-3.1.3-10]** The Server MUST maintain the order of User Properties when forwarding the Application Message. | — server obligation |  |
 | **[MQTT-3.1.3-11]** The Will Topic MUST be a UTF-8 Encoded String. | ✅ tested | `connect_encode_rejects_invalid_will_topics` (src/codec/v5/packet/connect.rs) |
-| **[MQTT-3.1.3-12]** If the User Name Flag is set to 1, the User Name is the next field in the Payload. The User Name MUST be a UTF-8 Encoded String. | ✅ tested | `connect_decode_rejects_invalid_flags` (src/codec/v5/packet/connect.rs) |
+| **[MQTT-3.1.3-12]** If the User Name Flag is set to 1, the User Name is the next field in the Payload. The User Name MUST be a UTF-8 Encoded String. | ✅ tested | `connect_decode_rejects_invalid_flags` (src/codec/v5/packet/connect.rs)<br>`connect_encode_sets_username_password_flags_with_payload` (src/codec/v5/packet/connect.rs) |
 | **[MQTT-3.1.4-1]** The Server MUST validate that the CONNECT packet matches the format described in section 3.1 and close the Network Connection if it does not match. | — server obligation |  |
 | **[MQTT-3.1.4-2]** The Server MAY check that the contents of the CONNECT packet meet any further restrictions and SHOULD perform authentication and authorization checks. If any of these checks fail, it MUST close the Network Connection. | — server obligation |  |
 | **[MQTT-3.1.4-3]** If the ClientID represents a Client already connected to the Server, the Server sends a DISCONNECT packet to the existing Client with Reason Code of 0x8E (Session taken over) as described in section 4.13 and MUST close the Network Connection of the existing Client. | — server obligation |  |
@@ -219,7 +219,7 @@ covered by the statement that binds the client.
 |---|---|---|
 | **[MQTT-3.8.1-1]** Bits 3,2,1 and 0 of the Fixed Header of the SUBSCRIBE packet are reserved and MUST be set to 0,0,1 and 0 respectively. The Server MUST treat any other value as malformed and close the Network Connection | ✅ tested | `test_encode_subscribe_packets` (src/codec/v5/encode.rs) |
 | **[MQTT-3.8.3-1]** The Topic Filters MUST be a UTF-8 Encoded String. | ✅ tested | `subscribe_family_decode_rejects_malformed_packet` (src/codec/v5/packet/subscribe.rs)<br>`validate_subscribe_request_rejects_invalid_share_name` (src/connection/write/tests.rs) |
-| **[MQTT-3.8.3-2]** The Payload MUST contain at least one Topic Filter and Subscription Options pair. | ✅ tested | `subscribe_family_decode_rejects_malformed_packet` (src/codec/v5/packet/subscribe.rs) |
+| **[MQTT-3.8.3-2]** The Payload MUST contain at least one Topic Filter and Subscription Options pair. | ✅ tested | `subscribe_family_decode_rejects_malformed_packet` (src/codec/v5/packet/subscribe.rs)<br>`validate_request_rejects_empty_lists_and_invalid_unsubscribe_filters` (src/connection/write/tests.rs) |
 | **[MQTT-3.8.3-3]** Bit 2 of the Subscription Options represents the No Local option. If the value is 1, Application Messages MUST NOT be forwarded to a connection with a ClientID equal to the ClientID of the publishing connection. | — server obligation | src/client.rs |
 | **[MQTT-3.8.3-4]** It is a Protocol Error to set the No Local bit to 1 on a Shared Subscription. | ✅ tested | `validate_subscribe_request_rejects_no_local_on_shared_filter` (src/connection/write/tests.rs) |
 | **[MQTT-3.8.3-5]** The Server MUST treat a SUBSCRIBE packet as malformed if any of Reserved bits in the Payload are non-zero. | — server obligation | src/codec/v5/packet/subscribe.rs |
@@ -246,8 +246,8 @@ covered by the statement that binds the client.
 | Statement | Status | Evidence |
 |---|---|---|
 | **[MQTT-3.10.1-1]** Bits 3,2,1 and 0 of the Fixed Header of the UNSUBSCRIBE packet are reserved and MUST be set to 0,0,1 and 0 respectively. The Server MUST treat any other value as malformed and close the Network Connection | ✅ tested | `test_decode_rejects_malformed_fixed_headers` (src/codec/v5/decode.rs)<br>`test_encode_subscribe_packets` (src/codec/v5/encode.rs) |
-| **[MQTT-3.10.3-1]** The Topic Filters in an UNSUBSCRIBE packet MUST be UTF-8 Encoded Strings. | ✅ tested | `subscribe_family_decode_rejects_malformed_packet` (src/codec/v5/packet/subscribe.rs) |
-| **[MQTT-3.10.3-2]** The Payload of an UNSUBSCRIBE packet MUST contain at least one Topic Filter. | ✅ tested | `subscribe_family_decode_rejects_malformed_packet` (src/codec/v5/packet/subscribe.rs) |
+| **[MQTT-3.10.3-1]** The Topic Filters in an UNSUBSCRIBE packet MUST be UTF-8 Encoded Strings. | ✅ tested | `subscribe_family_decode_rejects_malformed_packet` (src/codec/v5/packet/subscribe.rs)<br>`validate_request_rejects_empty_lists_and_invalid_unsubscribe_filters` (src/connection/write/tests.rs) |
+| **[MQTT-3.10.3-2]** The Payload of an UNSUBSCRIBE packet MUST contain at least one Topic Filter. | ✅ tested | `subscribe_family_decode_rejects_malformed_packet` (src/codec/v5/packet/subscribe.rs)<br>`validate_request_rejects_empty_lists_and_invalid_unsubscribe_filters` (src/connection/write/tests.rs) |
 | **[MQTT-3.10.4-1]** The Topic Filters (whether they contain wildcards or not) supplied in an UNSUBSCRIBE packet MUST be compared character-by-character with the current set of Topic Filters held by the Server for the Client. If any filter matches exactly then its owning Subscription MUST be deleted. | — server obligation |  |
 | **[MQTT-3.10.4-2]** When a Server receives UNSUBSCRIBE It MUST stop adding any new messages which match the Topic Filters, for delivery to the Client. | — server obligation |  |
 | **[MQTT-3.10.4-3]** When a Server receives UNSUBSCRIBE It MUST complete the delivery of any QoS 1 or QoS 2 messages which match the Topic Filters and it has started to send to the Client. | — server obligation |  |
@@ -290,8 +290,8 @@ covered by the statement that binds the client.
 |---|---|---|
 | **[MQTT-3.15.1-1]** Bits 3,2,1 and 0 of the Fixed Header of the AUTH packet are reserved and MUST all be set to 0. The Client or Server MUST treat any other value as malformed and close the Network Connection. | ✅ tested | `test_decode_rejects_malformed_fixed_headers` (src/codec/v5/decode.rs) |
 | **[MQTT-3.15.2-1]** The sender of the AUTH Packet MUST use one of the Authenticate Reason Codes. | ✅ tested | `reauthentication_runs_the_exchange` (src/connection/reauth.rs) |
-| **[MQTT-3.15.2-2]** The sender MUST NOT send this property if it would increase the size of the AUTH packet beyond the Maximum Packet Size specified by the receiver | ✅ tested | `reauthentication_runs_the_exchange` (src/connection/reauth.rs) |
-| **[MQTT-3.15.2-3]** The sender MUST NOT send this property if it would increase the size of the AUTH packet beyond the Maximum Packet Size specified by the receiver. | ✅ tested | `reauthentication_runs_the_exchange` (src/connection/reauth.rs) |
+| **[MQTT-3.15.2-2]** The sender MUST NOT send this property if it would increase the size of the AUTH packet beyond the Maximum Packet Size specified by the receiver | ✅ tested | `auth_encode_omits_reason_string_and_user_property_beyond_max_packet_size` (src/codec/v5/packet/auth.rs)<br>`reauthentication_runs_the_exchange` (src/connection/reauth.rs) |
+| **[MQTT-3.15.2-3]** The sender MUST NOT send this property if it would increase the size of the AUTH packet beyond the Maximum Packet Size specified by the receiver. | ✅ tested | `auth_encode_omits_reason_string_and_user_property_beyond_max_packet_size` (src/codec/v5/packet/auth.rs)<br>`reauthentication_runs_the_exchange` (src/connection/reauth.rs) |
 
 ## 4.1
 
@@ -406,7 +406,7 @@ covered by the statement that binds the client.
 | Statement | Status | Evidence |
 |---|---|---|
 | **[MQTT-4.13.1-1]** When a Server detects a Malformed Packet or Protocol Error, and a Reason Code is given in the specification, it MUST close the Network Connection. | — server obligation |  |
-| **[MQTT-4.13.2-1]** The CONNACK and DISCONNECT packets allow a Reason Code of 0x80 or greater to indicate that the Network Connection will be closed. If a Reason Code of 0x80 or greater is specified, then the Network Connection MUST be closed whether or not the CONNACK or DISCONNECT is sent. | ✅ tested | `connack_refusal_keeps_its_reason_code` (src/connection/handshake.rs)<br>`map_broker_disconnect_classifies_error_reason_codes` (src/connection/tests.rs) |
+| **[MQTT-4.13.2-1]** The CONNACK and DISCONNECT packets allow a Reason Code of 0x80 or greater to indicate that the Network Connection will be closed. If a Reason Code of 0x80 or greater is specified, then the Network Connection MUST be closed whether or not the CONNACK or DISCONNECT is sent. | ✅ tested | `connack_refusal_keeps_its_reason_code` (src/connection/handshake.rs)<br>`map_broker_disconnect_classifies_error_reason_codes` (src/connection/tests.rs)<br>`a_refused_connect_closes_its_socket_before_the_backoff` (tests/connection.rs)<br>+1 more |
 
 ## 6.0
 

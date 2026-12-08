@@ -606,25 +606,37 @@ mod tests {
         assert_eq!(result.map_err(|e| e.to_string()), Err(expected.to_string()));
     }
 
-    /// Encoding sets the User Name / Password flags and writes both fields
-    /// ([MQTT-3.1.2-17], [MQTT-3.1.2-19]).
+    /// Encoding sets the User Name / Password flags exactly when the fields are present
+    /// ([MQTT-3.1.2-16], [MQTT-3.1.2-17], [MQTT-3.1.2-18], [MQTT-3.1.2-19]) and writes the
+    /// User Name as a UTF-8 Encoded String ([MQTT-3.1.3-12]).
     #[test]
     fn connect_encode_sets_username_password_flags_with_payload() {
-        // [MQTT-3.1.2-16..19] encode: flags match username/password presence
-        let connect = Connect {
+        let encode = |connect: &Connect| {
+            let mut buf = BytesMut::new();
+            let body_len = connect.encoded_body_len(u32::MAX).unwrap() as u32;
+            connect.encode_body(&mut buf, body_len).unwrap();
+            buf
+        };
+        let with = Connect {
             client_id: ByteString::from_static("id"),
             username: Some(ByteString::from_static("user")),
             password: Some(Bytes::from_static(b"pass")),
             ..Default::default()
         };
-        let mut buf = BytesMut::new();
-        let body_len = connect.encoded_body_len(u32::MAX).unwrap() as u32;
-        connect.encode_body(&mut buf, body_len).unwrap();
-        let flags = buf[7];
-        assert_eq!(flags & 0xC0, 0xC0, "USERNAME and PASSWORD flags must be set");
+        let buf = encode(&with);
+        assert_eq!(buf[7] & 0xC0, 0xC0, "USERNAME and PASSWORD flags must be set");
         let decoded = Connect::decode(&mut buf.freeze()).unwrap();
         assert_eq!(decoded.username.as_ref().map(|u| u.as_ref()), Some("user"));
         assert_eq!(decoded.password.as_deref(), Some(b"pass".as_ref()));
+
+        let without = Connect {
+            client_id: ByteString::from_static("id"),
+            ..Default::default()
+        };
+        let buf = encode(&without);
+        assert_eq!(buf[7] & 0xC0, 0, "no flags without the fields");
+        let decoded = Connect::decode(&mut buf.freeze()).unwrap();
+        assert!(decoded.username.is_none() && decoded.password.is_none());
     }
 
     #[test]

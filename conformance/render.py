@@ -23,6 +23,8 @@ SPEC_URL = "https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html"
 
 REF = re.compile(r"MQTT-(\d+(?:\.\d+)*-\d+)")
 FN = re.compile(r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)")
+# `[MQTT-4.7.1-1/2]` or `[MQTT-3.1.2-16..19]` would credit only the first statement.
+RANGE = re.compile(r"MQTT-\d+(?:\.\d+)*-\d+(?:/|\.\.)\d+")
 TEST_ATTR = re.compile(r"^\s*#\[(?:tokio::)?test\b|^\s*#\[rstest\b")
 
 
@@ -69,19 +71,20 @@ def test_spans(lines):
 
 
 def scan():
-    tests, code = defaultdict(set), defaultdict(set)
+    tests, code, ranges = defaultdict(set), defaultdict(set), []
     for path in sorted([*ROOT.glob("src/**/*.rs"), *ROOT.glob("tests/**/*.rs")]):
         rel = path.relative_to(ROOT).as_posix()
         lines = path.read_text().splitlines()
         spans = test_spans(lines)
         for i, line in enumerate(lines):
+            ranges.extend(f"{rel}:{i + 1}" for _ in RANGE.findall(line))
             for sid in REF.findall(line):
                 owner = next((name for start, end, name in spans if start <= i <= end), None)
                 if owner:
                     tests[sid].add(f"{rel}::{owner}")
                 else:
                     code[sid].add(rel)
-    return tests, code
+    return tests, code, ranges
 
 
 def status(row, tests, code):
@@ -172,7 +175,7 @@ def render(rows, tests, code):
 
 def main():
     rows = load_statements()
-    tests, code = scan()
+    tests, code, ranges = scan()
     known = {row["id"] for row in rows}
     unknown = sorted((set(tests) | set(code)) - known)
     text = render(rows, tests, code)
@@ -180,6 +183,8 @@ def main():
         problems = []
         if unknown:
             problems.append(f"references to statements that do not exist in MQTT 5.0: {', '.join(unknown)}")
+        if ranges:
+            problems.append(f"name each statement, not a range: {', '.join(ranges)}")
         if not OUTPUT.exists() or OUTPUT.read_text() != text:
             problems.append("CONFORMANCE.md is stale; run `python3 conformance/render.py`")
         for problem in problems:

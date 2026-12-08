@@ -461,6 +461,18 @@ fn validate_request_rejects_empty_filter_string(#[case] op: FilterOp) {
     assert!(matches!(err, ClientError::Invalid(_)));
 }
 
+/// SUBSCRIBE and UNSUBSCRIBE carry at least one Topic Filter ([MQTT-3.8.3-2], [MQTT-3.10.3-2]);
+/// an UNSUBSCRIBE filter is a valid UTF-8 Encoded String, without U+0000 ([MQTT-3.10.3-1]).
+#[test]
+fn validate_request_rejects_empty_lists_and_invalid_unsubscribe_filters() {
+    let err = validate_subscribe_request(&[]).expect_err("no filters");
+    assert!(matches!(err, ClientError::Invalid(_)), "{err:?}");
+    let err = validate_unsubscribe_request(&[]).expect_err("no filters");
+    assert!(matches!(err, ClientError::Invalid(_)), "{err:?}");
+    let err = validate_unsubscribe_request(&[ByteString::from_static("a\0b")]).expect_err("NUL");
+    assert!(matches!(err, ClientError::Invalid(_)), "{err:?}");
+}
+
 #[derive(Clone, Copy)]
 enum FilterOp {
     Subscribe,
@@ -553,7 +565,7 @@ fn finish_publish_encode_error_maps_bad_topic_to_invalid_request(#[case] topic: 
     }
 }
 
-/// [MQTT-3.14.4-1/2]: protocol-error DISCONNECT is last frame; write half closes (peer EOF)
+/// [MQTT-3.14.4-1], [MQTT-3.14.4-2]: protocol-error DISCONNECT is last frame; write half closes (peer EOF)
 /// before the write task waits for supervisor cancel. The DISCONNECT carries a defined Reason
 /// Code, Protocol Error ([MQTT-3.14.2-1]).
 #[tokio::test(start_paused = true)]

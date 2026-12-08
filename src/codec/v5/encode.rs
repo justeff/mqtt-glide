@@ -170,14 +170,14 @@ fn publish_wire_plan(
     if (delivery.qos == QoS::AtLeastOnce || delivery.qos == QoS::ExactlyOnce) && delivery.packet_id.is_none() {
         return Err(EncodeError::PacketIdRequired);
     }
-    // Topic Name rules before any wire bytes ([MQTT-3.3.2-2], [MQTT-4.7.0-1], [MQTT-4.7.3-1/2]).
+    // Topic Name rules before any wire bytes ([MQTT-3.3.2-2], [MQTT-4.7.0-1], [MQTT-4.7.3-1], [MQTT-4.7.3-2]).
     if message.topic.is_empty()
         || topic_name_bytes_forbidden(message.topic.as_bytes())
         || utf8_disallowed(&message.topic)
     {
         return Err(EncodeError::MalformedPacket);
     }
-    // Response Topic follows Topic Name rules ([MQTT-3.3.2-13/14]), as the topic above.
+    // Response Topic follows Topic Name rules ([MQTT-3.3.2-13], [MQTT-3.3.2-14]), as the topic above.
     // U+0000, control characters and non-characters in the remaining UTF-8 properties are
     // rejected inside `canonical_props_len` ([MQTT-1.5.4-2], §1.5.4), within its plan-time walk
     // over the properties.

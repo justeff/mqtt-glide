@@ -935,7 +935,7 @@ where
     }
 
     /// The read task found a protocol error and asks for a DISCONNECT with `reason`, which is
-    /// terminal ([MQTT-3.14.4-1/2]): nothing may follow it, also not the PUBACKs the read task
+    /// terminal ([MQTT-3.14.4-1], [MQTT-3.14.4-2]): nothing may follow it, also not the PUBACKs the read task
     /// writes once the writer is released, nor a drain after a `shutdown()` that cuts its flush
     /// short (see `graceful_disconnect`). A failed send leaves through the hot exit, with the
     /// writer.
@@ -989,7 +989,7 @@ where
             }
             #[cfg(test)]
             ControlMessage::Disconnect => {
-                // DISCONNECT is terminal ([MQTT-3.14.4-1/2]) — do not process further control.
+                // DISCONNECT is terminal ([MQTT-3.14.4-1], [MQTT-3.14.4-2]) — do not process further control.
                 send_packet(
                     framed,
                     Packet::Disconnect(crate::codec::Disconnect::default()),

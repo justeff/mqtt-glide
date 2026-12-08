@@ -38,7 +38,7 @@ pub fn validate_share_name(name: &str) -> Result<(), ShareNameError> {
 ///
 /// # Errors
 ///
-/// Returns [`ShareNameError`] when `group` is not a valid ShareName ([MQTT-4.8.2-1/2]).
+/// Returns [`ShareNameError`] when `group` is not a valid ShareName ([MQTT-4.8.2-1], [MQTT-4.8.2-2]).
 ///
 /// # Examples
 ///
