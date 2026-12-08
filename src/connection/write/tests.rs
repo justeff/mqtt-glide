@@ -67,6 +67,8 @@ struct WriteSessionOverrides {
     restore_ready: Option<oneshot::Sender<()>>,
     /// The read task's stall state, which the watchdogs read.
     handoff_stalled: Arc<crate::connection::read::HandoffStall>,
+    /// Set when bytes leave a TLS or WebSocket layer (see [`BuffersWhole`]).
+    socket_written: Option<Arc<AtomicBool>>,
     /// How long a SUBACK, PUBACK or UNSUBACK may take.
     ack_timeout: Duration,
 }
@@ -82,6 +84,7 @@ impl Default for WriteSessionOverrides {
             restore: Vec::new(),
             restore_ready: None,
             handoff_stalled: Arc::default(),
+            socket_written: None,
             ack_timeout: Duration::from_secs(30),
         }
     }
@@ -146,7 +149,7 @@ where
         outbound_topic_aliases: 0,
         subscription_identifiers_available: true,
         filter_support: Default::default(),
-        socket_written: None,
+        socket_written: overrides.socket_written,
         stats: Default::default(),
         ack_timeout: overrides.ack_timeout,
         ack_stall_timeout: None,
@@ -2251,19 +2254,40 @@ async fn control_packet_behind_a_full_buffer_still_obeys_the_cancel() {
 
 /// A slow uplink: the broker drains the full socket a little at a time, and its PINGRESP
 /// would wait behind the backlog for longer than Keep Alive. A full socket that drains
-/// proves the broker alive, so the watchdog does not end the connection.
+/// proves the broker alive, so the watchdog does not end the connection. Also under TLS or
+/// WebSocket, which take the write task's buffer whole and drain it in their flush.
+#[rstest]
+#[case::plain_tcp(false)]
+#[case::tls_or_websocket(true)]
 #[tokio::test(start_paused = true)]
-async fn a_full_socket_the_broker_keeps_draining_is_no_dead_broker() {
+async fn a_full_socket_the_broker_keeps_draining_is_no_dead_broker(#[case] buffers_whole: bool) {
     use tokio::io::AsyncReadExt;
 
-    let (framed, mut peer_end) = duplex_framed_write();
-    let harness = spawn_write_task(
-        framed,
-        WriteSessionOverrides {
-            keep_alive: Duration::from_secs(1),
-            ..Default::default()
-        },
-    );
+    let (task_end, mut peer_end) = tokio::io::duplex(DUPLEX_BUFFER);
+    let codec = V5Codec::with_max_packet_size(0);
+    // The read task waits on an empty socket: no PINGRESP sits unread in it.
+    let handoff_stalled: Arc<crate::connection::read::HandoffStall> = Arc::default();
+    handoff_stalled.socket_drained();
+    let overrides = WriteSessionOverrides {
+        keep_alive: Duration::from_secs(1),
+        handoff_stalled,
+        ..Default::default()
+    };
+    let harness = if buffers_whole {
+        let written = Arc::new(AtomicBool::new(false));
+        let writer = BuffersWhole {
+            inner: task_end,
+            pending: Vec::new(),
+            written: Arc::clone(&written),
+        };
+        let overrides = WriteSessionOverrides {
+            socket_written: Some(written),
+            ..overrides
+        };
+        spawn_write_task(FramedWrite::new(writer, codec), overrides)
+    } else {
+        spawn_write_task(FramedWrite::new(task_end, codec), overrides)
+    };
     // About 5 KiB/s, and never a packet back.
     let broker = tokio::spawn(async move {
         let mut buf = [0u8; 512];
@@ -2301,6 +2325,43 @@ async fn a_full_socket_the_broker_keeps_draining_is_no_dead_broker() {
     }
     harness.cancel.cancel();
     broker.abort();
+}
+
+/// Takes every write whole into its own buffer, as TLS and WebSocket do, and moves it to the
+/// socket below only in its flush, marking `written` as `MarkWritten` does.
+struct BuffersWhole<S> {
+    inner: S,
+    pending: Vec<u8>,
+    written: Arc<AtomicBool>,
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for BuffersWhole<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.pending.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        while !this.pending.is_empty() {
+            let n = std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, &this.pending))?;
+            this.pending.drain(..n);
+            this.written.store(true, Ordering::Relaxed);
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 fn subscribe_ack(packet_id: NonZeroU16) -> ControlMessage {
@@ -2800,6 +2861,67 @@ async fn a_budget_that_runs_out_before_an_owed_disconnect_keeps_its_reason() {
         disconnects_in(&written.lock().expect("written")),
         [DisconnectReason::TopicAliasInvalid]
     );
+}
+
+/// A wait on a full inbound handoff that ends between two keep-alive ticks: the PINGRESP may
+/// still sit unread behind it, so the watchdog gives the broker another interval instead of
+/// ending the connection, and fires once an interval passes with no hold-up.
+#[tokio::test(start_paused = true)]
+async fn a_handoff_wait_between_two_pings_is_no_dead_broker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::codec::{DecodedFrame, Packet};
+
+    let (framed, peer_end) = duplex_framed_write();
+    let handoff_stalled: Arc<crate::connection::read::HandoffStall> = Arc::default();
+    // The read task waits for the socket, as it does on a quiet connection.
+    handoff_stalled.socket_drained();
+    let harness = spawn_write_task(
+        framed,
+        WriteSessionOverrides {
+            keep_alive: Duration::from_secs(10),
+            handoff_stalled: Arc::clone(&handoff_stalled),
+            ..Default::default()
+        },
+    );
+    let pings = Arc::new(AtomicUsize::new(0));
+    let broker = tokio::spawn({
+        let pings = Arc::clone(&pings);
+        async move {
+            let mut framed = FramedRead::new(peer_end, V5Codec::with_max_packet_size(0));
+            while let Some(Ok((DecodedFrame::Control(Packet::PingRequest), _))) = framed.next().await {
+                pings.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(pings.load(Ordering::Relaxed), 1, "the first PINGREQ");
+    let stall = handoff_stalled.begin();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    drop(stall);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(
+        !harness.join.is_finished(),
+        "no PINGRESP timeout behind the client's own wait"
+    );
+    assert_eq!(pings.load(Ordering::Relaxed), 2, "a fresh PINGREQ instead");
+
+    let outcome = timeout(Duration::from_secs(15), harness.join)
+        .await
+        .expect("a silent broker still ends the connection")
+        .expect("join");
+    assert!(
+        matches!(
+            outcome,
+            WriteOutcome::Transport(TransportError::Unresponsive {
+                awaited: crate::error::Awaited::PingResp,
+                ..
+            })
+        ),
+        "{outcome:?}"
+    );
+    broker.abort();
 }
 
 /// A flush that stops because the task used up its cooperative budget found no full socket: it

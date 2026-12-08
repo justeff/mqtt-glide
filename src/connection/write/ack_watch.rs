@@ -47,6 +47,9 @@ impl HoldUp {
     /// a full inbound handoff, a flush waited on a full socket and then moved, or the read task
     /// was busy without once reading the socket dry.
     pub(super) fn since_last_look(&mut self, handoff: &HandoffStall, blocked_progress: &AtomicU32) -> bool {
+        // The flag before the count: a wait that ends between the two loads is then either still
+        // set or already counted (see `HandoffStall::end`).
+        let stalled = handoff.is_stalled();
         let events = handoff.events();
         let handoff_waited = std::mem::replace(&mut self.seen_handoff, events) != events;
         let flush_waited = super::peer_drained_socket(blocked_progress, &mut self.seen_progress);
@@ -54,7 +57,7 @@ impl HoldUp {
         // blocks, a long backlog): an answer may sit unread in it.
         let (reading_idle, drained) = handoff.reading_state();
         let read_busy = std::mem::replace(&mut self.seen_drained, drained) == drained && !reading_idle;
-        handoff.is_stalled() || handoff_waited || flush_waited || read_busy
+        stalled || handoff_waited || flush_waited || read_busy
     }
 }
 

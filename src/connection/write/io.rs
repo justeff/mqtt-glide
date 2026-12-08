@@ -721,11 +721,15 @@ where
             let flush = std::future::poll_fn(|cx| {
                 let buffered = framed.write_buffer().len();
                 let polled = Sink::<Packet>::poll_flush(std::pin::Pin::new(&mut *framed), cx);
-                if framed.write_buffer().len() < buffered {
+                let shrunk = framed.write_buffer().len() < buffered;
+                if shrunk {
                     progressed.store(true, Ordering::Relaxed);
-                    if blocked.load(Ordering::Relaxed) {
-                        blocked_progress.fetch_add(1, Ordering::Relaxed);
-                    }
+                }
+                // A blocked flush that got bytes out: from this task's buffer, or, under TLS or
+                // WebSocket, which take that buffer whole on the first poll, from theirs once
+                // the flush completes.
+                if blocked.load(Ordering::Relaxed) && (shrunk || matches!(polled, std::task::Poll::Ready(Ok(())))) {
+                    blocked_progress.fetch_add(1, Ordering::Relaxed);
                 }
                 // A spent cooperative budget stops the flush too, with room in the socket.
                 if polled.is_pending() && tokio::task::coop::has_budget_remaining() {

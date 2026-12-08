@@ -226,7 +226,7 @@ where
                     unreachable!("stub_exit is pending in release builds");
                 }
             }
-            frame = next_frame(&mut read_ahead, &mut framed) => {
+            frame = next_frame(&mut read_ahead, &mut framed, &handoff_stalled) => {
                 handoff_stalled.reading();
                 let mut pending = frame;
                 for burst_idx in 0..read_burst {
@@ -303,12 +303,10 @@ where
                         break;
                     }
                     // Drain already-buffered frames without awaiting another socket read.
+                    // When it is empty, `next_frame` marks it read dry.
                     match framed.next().now_or_never() {
                         Some(next) => pending = next,
-                        None => {
-                            handoff_stalled.socket_drained();
-                            break;
-                        }
+                        None => break,
                     }
                 }
                 // Only now: nothing more is buffered, so a broker that waits for these PUBACKs
@@ -650,8 +648,10 @@ impl HandoffStall {
     }
 
     fn end(&self) {
-        self.stalled.store(false, Ordering::Release);
+        // Counted before the flag drops: a watchdog that reads the flag first and then the count
+        // sees a wait that just ended either way.
         self.events.fetch_add(1, Ordering::Release);
+        self.stalled.store(false, Ordering::Release);
     }
 
     /// Whether the read task waits right now. Acquire pairs with the Release in
@@ -827,12 +827,28 @@ async fn dispatch_control(
     }
 }
 
-/// The frame read ahead, or the next one from the socket.
-async fn next_frame<S: Stream + Unpin>(read_ahead: &mut Option<Option<S::Item>>, framed: &mut S) -> Option<S::Item> {
-    match read_ahead.take() {
-        Some(frame) => frame,
-        None => framed.next().await,
+/// The next frame. Has it to wait for the socket, it marks the socket read dry first: the
+/// watchdogs then do not take a waiting read task for a busy one, also after a burst that ended
+/// on the batch limit.
+async fn next_frame<S: Stream + Unpin>(
+    read_ahead: &mut Option<Option<S::Item>>,
+    framed: &mut S,
+    handoff_stalled: &HandoffStall,
+) -> Option<S::Item> {
+    if let Some(frame) = read_ahead.take() {
+        return frame;
     }
+    let mut marked = false;
+    std::future::poll_fn(|cx| {
+        let polled = framed.poll_next_unpin(cx);
+        // A spent cooperative budget stops the read too, with bytes still waiting.
+        if polled.is_pending() && !marked && tokio::task::coop::has_budget_remaining() {
+            marked = true;
+            handoff_stalled.socket_drained();
+        }
+        polled
+    })
+    .await
 }
 
 /// The next re-authentication event; never, without an authenticator.
@@ -1194,6 +1210,41 @@ mod tests {
         .await
         .expect("burst");
         assert_eq!(control_rx.len(), 200);
+    }
+
+    /// A read that stops because the task used up its cooperative budget is no socket read dry:
+    /// the bytes still wait, and an ack watchdog taking it for one blames the broker for an answer
+    /// the client has not read.
+    #[tokio::test]
+    async fn a_spent_budget_does_not_mark_the_socket_read_dry() {
+        use futures_util::FutureExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio_util::codec::{BytesCodec, FramedRead};
+
+        let (mut broker, client) = tokio::io::duplex(64);
+        broker.write_all(b"waiting").await.expect("write");
+        let stall = super::HandoffStall::default();
+        let mut framed = FramedRead::new(client, BytesCodec::new());
+        // A task of its own, like the read task: polled with a cooperative budget.
+        tokio::spawn(async move {
+            let mut read_ahead = None;
+            let mut frame = Box::pin(super::next_frame(&mut read_ahead, &mut framed, &stall));
+            std::future::poll_fn(|cx| {
+                while let std::task::Poll::Ready(unit) = tokio::task::coop::poll_proceed(cx) {
+                    unit.made_progress();
+                }
+                assert!(frame.as_mut().poll(cx).is_pending(), "read with a spent budget");
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert!(frame.await.is_some(), "the bytes are read on the next poll");
+            assert_eq!(stall.reading_state().1, 0, "marked read dry");
+            let empty = super::next_frame(&mut read_ahead, &mut framed, &stall).now_or_never();
+            assert!(empty.is_none(), "nothing left to read");
+            assert_eq!(stall.reading_state().1, 1, "an empty socket is read dry");
+        })
+        .await
+        .expect("read task");
     }
 
     /// A full channel still holds the read task back, and a closed one ends it.

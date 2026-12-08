@@ -755,9 +755,11 @@ struct WriteTask<'l, W> {
     inflight: InflightPots,
     restore: restore::Restore,
     ack_watch: Option<ack_watch::AckWatch>,
+    /// The ack watchdog put its last look off for an answer queued in the control channel.
+    ack_look_put_off: bool,
     awaiting_pingresp: bool,
-    /// `blocked_progress` when the PINGRESP watchdog last looked.
-    ping_seen_progress: u32,
+    /// What the PINGRESP watchdog saw of the client's own hold-ups at its last look.
+    ping_hold_up: ack_watch::HoldUp,
     caller_turn: commands::CallerTurn,
 }
 
@@ -873,14 +875,16 @@ where
         if self.links.inbound_activity.swap(false, Ordering::AcqRel) {
             self.awaiting_pingresp = false;
         }
-        // So does a full socket that drained: the PINGRESP may wait behind a backlog longer
-        // than Keep Alive on a slow uplink.
-        if peer_drained_socket(&self.links.blocked_progress, &mut self.ping_seen_progress) {
+        // So does a client that was the bottleneck since the last tick (a full handoff, a busy
+        // read task, a full socket that drained): the PINGRESP may sit unread behind it.
+        if self
+            .ping_hold_up
+            .since_last_look(&self.links.handoff_stalled, &self.links.blocked_progress)
+        {
             self.awaiting_pingresp = false;
         }
         // MQTT §3.1.2.10 SHOULD: no broker traffic within ~keep_alive after PINGREQ → close.
-        // Exception: full-handoff stall (self-induced unread) must not look like a dead peer.
-        if self.awaiting_pingresp && !self.links.handoff_stalled.is_stalled() {
+        if self.awaiting_pingresp {
             return Err(WriteOutcome::Transport(TransportError::Unresponsive {
                 awaited: crate::error::Awaited::PingResp,
                 after: self.links.keep_alive,
@@ -1075,19 +1079,30 @@ where
     /// for too long, with the waiters failed. Rearms `ack_look`, or disarms it when nothing is
     /// outstanding.
     fn on_ack_look(&mut self, ack_look: Pin<&mut tokio::time::Sleep>, armed: &mut bool) -> Option<WriteOutcome> {
+        let mut ack_look = ack_look;
         let watch = self.ack_watch.as_mut()?;
         if self.publish_waiters.by_id.is_empty() && self.waiters.is_empty() {
             *armed = false;
+            self.ack_look_put_off = false;
             return None;
         }
-        ack_look.reset(crate::util::deadline_after(watch.interval()));
+        // The select polled the control channel just before this look: an answer queued since
+        // may be the one awaited. Look once it is applied, without counting this look; once in a
+        // row, so that a busy control channel cannot keep the watchdog from looking.
+        if !self.control_rx.is_empty() && !self.ack_look_put_off {
+            self.ack_look_put_off = true;
+            ack_look.reset(tokio::time::Instant::now());
+            return None;
+        }
+        self.ack_look_put_off = false;
+        ack_look.as_mut().reset(crate::util::deadline_after(watch.interval()));
         let held_up = watch.client_held_up(&self.links.handoff_stalled, &self.links.blocked_progress);
         let head = self.publish_waiters.by_id.values().map(|publish| publish.seq).min();
         let awaited = watch.look(held_up, head, self.waiters.watched())?;
+        let after = watch.limit();
         if self.links.stopping() {
             return None;
         }
-        let after = watch.limit();
         tracing::warn!(%awaited, ?after, "broker unresponsive: ending the connection");
         let _ = self.apply_queued_acks();
         Some(self.finish(WriteOutcome::Transport(TransportError::Unresponsive { awaited, after })))
@@ -1237,8 +1252,9 @@ where
             links.subscription_identifiers_available,
         ),
         ack_watch,
+        ack_look_put_off: false,
         awaiting_pingresp: false,
-        ping_seen_progress: 0,
+        ping_hold_up: ack_watch::HoldUp::default(),
         caller_turn: commands::CallerTurn::new(),
     };
     let mut ping_timer = keep_alive_ping_timer(links.keep_alive);

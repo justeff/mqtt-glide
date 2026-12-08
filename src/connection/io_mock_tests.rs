@@ -509,6 +509,31 @@ async fn write_task_io_error_on_nth_poll(#[case] fail_on: FailOn) {
     );
 }
 
+/// A burst that ends on the batch limit, with nothing behind it, leaves the read task marked as
+/// waiting for the socket: else the watchdogs would take it for busy and never blame a silent
+/// broker.
+#[tokio::test]
+async fn a_burst_that_ends_on_the_batch_limit_leaves_the_reader_idle() {
+    let burst = crate::connection::io_batch::io_batch(false);
+    let (task_end, mut peer) = tokio::io::duplex(64 * 1024);
+    let harness =
+        spawn_read_task_with_handoff_cap(FramedRead::new(task_end, V5Codec::with_max_packet_size(0)), 2 * burst);
+    // QoS 0 PUBLISHes to `t` without properties or payload.
+    let frames: Vec<u8> = std::iter::repeat_n([0x30, 0x04, 0x00, 0x01, b't', 0x00], burst)
+        .flatten()
+        .collect();
+    peer.write_all(&frames).await.expect("write");
+    timeout(Duration::from_secs(2), async {
+        while harness.handoff_rx.len() < burst || !harness.handoff_stalled.reading_state().0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all read, and the reader waits for the socket");
+    harness.cancel.cancel();
+    let _ = harness.join.await;
+}
+
 /// Truncated / illegal inbound bytes: read task surfaces protocol or transport without hanging (table #2).
 ///
 /// A packet the codec rejects is answered with a DISCONNECT carrying the matching reason before

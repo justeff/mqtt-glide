@@ -82,6 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An outbound Topic Alias holds its own copy of the topic: a bridge that republishes inbound messages no longer keeps each inbound PUBLISH (payload included) in memory for as long as its topic stays bound
 - Over WebSocket a large packet goes out in frames of at most 64 KiB, as the burst limit already promised, instead of one frame as large as the packet that a server's frame limit could refuse
 - With one runtime worker, publishes awaited by many tasks at once share a write instead of taking one (and one system call) each; on the mock broker that is up to four times the throughput and a p99 of 0.4 ms instead of 50 ms
+- A wait on a full inbound handoff that ended just before a keep-alive tick no longer ends the connection as a missing PINGRESP; a busy read task now also gives the broker another interval, as it already did for acknowledgements
 
 ## [0.5.3] - 2026-11-30
 
