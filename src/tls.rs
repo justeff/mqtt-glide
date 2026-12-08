@@ -326,8 +326,12 @@ impl fmt::Debug for TlsConfig {
 
 /// Crypto provider selected by the `tls-rustls-*` Cargo features: ring when enabled (it is
 /// only ever enabled on purpose, aws-lc-rs is the default), otherwise aws-lc-rs.
+///
+/// rustls deprecated ring's provider for lacking post-quantum key exchange; whoever enables
+/// `tls-rustls-ring` chose ring anyway, so the client keeps offering it.
 pub(crate) fn selected_crypto_provider() -> rustls::crypto::CryptoProvider {
     #[cfg(feature = "tls-rustls-ring")]
+    #[allow(deprecated)]
     {
         rustls::crypto::ring::default_provider()
     }

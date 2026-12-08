@@ -32,7 +32,9 @@ fn certificate(name: &str) -> CertificateDer<'static> {
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // The test server uses the provider the client was built with, deprecated or not.
     #[cfg(feature = "tls-rustls-ring")]
+    #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     #[cfg(not(feature = "tls-rustls-ring"))]
     let provider = rustls::crypto::aws_lc_rs::default_provider();
