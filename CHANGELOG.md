@@ -93,6 +93,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `subscribe` or `unsubscribe` queued right behind publishes whose write failed fails with `ClientError::ConnectionLost` (`ShuttingDown` when a shutdown cut the write short) instead of `Stopped`, which read as a client that had shut down
 - `ClientStats::inbound` no longer counts a QoS 2 PUBLISH, which the client refuses as a protocol error, as a QoS 1 publish or a duplicate
 - When a write failed on the closing socket, a closed inbound sink, a refused re-authentication or a protocol violation of the broker the read task saw is the reason the connection ended: the client stops (`FatalError::InboundSinkClosed`), applies its auth handling or reports `ConnectionOutcome::Protocol`, instead of reconnecting after a transport error
+- An `invalidate()` of a `CredentialsProvider` or `Authenticator` that does not return no longer stops the reconnects: the client waits for it at most `connect_timeout`
 
 ## [0.5.3] - 2026-11-30
 

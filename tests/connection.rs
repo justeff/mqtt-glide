@@ -115,6 +115,27 @@ async fn broker_disconnect_reason_classifies_auth_transport_protocol(
     join_peer(peer).await;
 }
 
+/// A shutdown during the backoff after a refusal still drops the refused credentials, so a
+/// provider shared with another client does not hand them out again.
+#[tokio::test]
+async fn a_shutdown_in_the_backoff_still_invalidates() {
+    let (port, peer) = spawn_connack_then_disconnect(DisconnectReason::NotAuthorized).await;
+    let invalidations = Arc::new(AtomicUsize::new(0));
+    let creds = CountingInvalidate {
+        invalidations: Arc::clone(&invalidations),
+    };
+    let policy = StandardReconnectPolicy::backoff(Duration::from_secs(30), Duration::from_secs(30));
+    let (tx, _rx) = mpsc::channel(4);
+    let mut started = TestClient::spawn(local_options(port, "invalidate-on-shutdown"), creds, policy, tx);
+    wait_for_phase(&mut started.phase, Duration::from_secs(5), |event| {
+        matches!(event, SessionPhase::Disconnected(_))
+    })
+    .await;
+    started.shutdown().await;
+    assert_eq!(invalidations.load(Ordering::SeqCst), 1);
+    join_peer(peer).await;
+}
+
 /// Credentials that block inside `invalidate()` until the test releases the latch.
 struct LatchedInvalidate {
     started: Arc<AtomicUsize>,
@@ -202,6 +223,58 @@ async fn auth_failure_reconnect_replenishes_channel_before_invalidate() {
         1,
         "invalidate must run exactly once"
     );
+
+    started.shutdown().await;
+    peer.abort();
+}
+
+/// An `invalidate()` that never returns cannot stop the reconnects, whether the broker refused
+/// the CONNECT or ended the session: the driver gives up on it after `connect_timeout` and
+/// connects again.
+#[rstest]
+#[case::refused_connect(true)]
+#[case::ended_session(false)]
+#[tokio::test]
+async fn a_hanging_invalidate_does_not_stop_the_reconnects(#[case] refuse_connect: bool) {
+    let second_connect = Arc::new(tokio::sync::Notify::new());
+    let (port, peer) = spawn_peer_broker({
+        let second_connect = Arc::clone(&second_connect);
+        move |broker| async move {
+            if refuse_connect {
+                let mut session = broker.accept_session().await;
+                session.expect_connect().await;
+                session
+                    .send_connack(ConnectAck {
+                        reason_code: ConnectAckReason::NotAuthorized,
+                        ..Default::default()
+                    })
+                    .await;
+            } else {
+                let mut session = broker.accept_connected().await;
+                session.send_disconnect(DisconnectReason::NotAuthorized).await;
+            }
+
+            let mut session = broker.accept_session().await;
+            session.expect_connect().await;
+            second_connect.notify_one();
+            session.hold().await;
+        }
+    })
+    .await;
+
+    let creds = LatchedInvalidate {
+        started: Arc::default(),
+        invalidations: Arc::default(),
+        release: Arc::default(),
+    };
+    let policy = StandardReconnectPolicy::backoff(Duration::from_millis(10), Duration::from_millis(10));
+    let options = local_options(port, "invalidate-hangs").connect_timeout(Duration::from_millis(300));
+    let (tx, _rx) = mpsc::channel(4);
+    let started = TestClient::spawn(options, creds, policy, tx);
+
+    timeout(Duration::from_secs(5), second_connect.notified())
+        .await
+        .expect("the client connects again despite the hanging invalidate");
 
     started.shutdown().await;
     peer.abort();

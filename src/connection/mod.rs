@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use self::write::WriteOutcome;
 use crate::client::{ReconnectPolicy, SharedCredentials};
 use crate::codec::{Disconnect, DisconnectReason, Packet, V5Codec};
+use crate::connection::handshake::invalidate_rejected;
 use crate::error::{
     AuthError, ClientError, ConnectionOutcome, FatalError, ProtocolError, ShutdownError, TransportError,
 };
@@ -1065,11 +1066,19 @@ impl<H: InboundSink> Connection<H> {
         }
     }
 
-    /// The broker refused the client: drop cached credentials and authenticator material.
+    /// The broker refused the client: drop cached credentials and authenticator material, each
+    /// hook bounded by `connect_timeout`. A shutdown stops waiting for them, but only after a
+    /// first poll, so a hook that just drops a cache still runs.
     async fn invalidate_auth(&self) {
-        self.credentials.invalidate().await;
-        if let Some(authenticator) = &self.options.authenticator {
-            authenticator.invalidate().await;
+        let invalidate = invalidate_rejected(
+            &self.credentials,
+            self.options.authenticator.as_ref(),
+            self.options.connect_timeout,
+        );
+        tokio::select! {
+            biased;
+            () = invalidate => {}
+            () = self.cancel.cancelled() => {}
         }
     }
 

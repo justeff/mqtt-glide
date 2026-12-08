@@ -84,6 +84,7 @@ pub trait Authenticator: Send + Sync {
     /// has the connect budget ([`ConnectOptions::connect_timeout`](crate::ConnectOptions::connect_timeout))
     /// during CONNECT and [`ConnectOptions::ack_timeout`](crate::ConnectOptions::ack_timeout)
     /// during a re-authentication; a step that takes longer fails the authentication.
+    /// `invalidate` itself has the connect budget too; the client reconnects without it after.
     fn invalidate(&self) -> impl Future<Output = ()> + Send {
         async {}
     }

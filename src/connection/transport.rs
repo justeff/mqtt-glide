@@ -132,7 +132,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let authenticator = options.authenticator.as_ref();
-    let auth_failed = |outcome| on_auth_failure(credentials, authenticator, outcome);
+    let auth_failed = |outcome| on_auth_failure(credentials, authenticator, options.connect_timeout, outcome);
 
     // Every step is bounded by the connect budget: a credentials provider that hangs, or a
     // broker that stops reading while CONNECT or AUTH does not fit the socket buffer, would

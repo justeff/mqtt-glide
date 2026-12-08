@@ -154,8 +154,10 @@ pub trait CredentialsProvider: Send + Sync {
     /// Invalidates cached credentials after a broker auth rejection.
     ///
     /// Default is a no-op so static-password providers can omit this method.
-    /// The driver calls this only for CONNECT-level [`AuthError::NotAuthorized`]
-    /// (never SUBACK ACL; never [`AuthError::Provider`]).
+    /// The driver calls this when the broker refuses the client with
+    /// [`AuthError::NotAuthorized`], in a CONNACK or a DISCONNECT (never for a refused
+    /// subscription, never for [`AuthError::Provider`]). It waits for it no longer than
+    /// [`ConnectOptions::connect_timeout`], then reconnects without it.
     fn invalidate(&self) -> impl Future<Output = ()> + Send {
         async {}
     }

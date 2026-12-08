@@ -1,6 +1,7 @@
 //! CONNECT build, CONNACK apply, TLS mode.
 
 use std::num::NonZeroU16;
+use std::time::Duration;
 
 use bytes::Bytes;
 use bytestring::ByteString;
@@ -327,15 +328,32 @@ pub(crate) fn resolve_tls_mode(options: &ConnectOptions) -> TlsMode {
 pub(crate) async fn on_auth_failure(
     credentials: &crate::client::SharedCredentials,
     authenticator: Option<&crate::auth::SharedAuthenticator>,
+    limit: Duration,
     outcome: ConnectionOutcome,
 ) -> ConnectionOutcome {
     if matches!(&outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized)) {
-        credentials.invalidate().await;
-        if let Some(authenticator) = authenticator {
-            authenticator.invalidate().await;
-        }
+        invalidate_rejected(credentials, authenticator, limit).await;
     }
     outcome
+}
+
+/// Drops the credentials and authenticator material the broker refused, waiting for each hook
+/// at most `limit`: one that hangs must not stop the reconnects.
+pub(crate) async fn invalidate_rejected(
+    credentials: &crate::client::SharedCredentials,
+    authenticator: Option<&crate::auth::SharedAuthenticator>,
+    limit: Duration,
+) {
+    within_limit(limit, credentials.invalidate()).await;
+    if let Some(authenticator) = authenticator {
+        within_limit(limit, authenticator.invalidate()).await;
+    }
+}
+
+async fn within_limit(limit: Duration, hook: impl Future<Output = ()>) {
+    if tokio::time::timeout(limit, hook).await.is_err() {
+        tracing::warn!("credential invalidation took longer than connect_timeout; going on without it");
+    }
 }
 
 #[cfg(test)]
@@ -712,14 +730,17 @@ mod tests {
         assert_eq!(resolve_tls_mode(&options), TlsMode::PlainTcp);
     }
 
-    /// `CredentialsProvider::invalidate` is invoked on broker NotAuthorized only.
+    /// `CredentialsProvider::invalidate` runs on a broker's NotAuthorized only, not when the
+    /// provider itself failed (a transient upstream error).
+    #[rstest]
+    #[case::refused(AuthError::NotAuthorized, 1)]
+    #[case::provider_failed(AuthError::Provider("token endpoint down".into()), 0)]
     #[tokio::test]
-    async fn auth_failure_invokes_invalidate_hook() {
+    async fn only_a_refusal_invalidates_the_credentials(#[case] error: AuthError, #[case] expected: usize) {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use crate::client::{CredentialsProvider, SharedCredentials};
-        use crate::error::AuthError;
 
         struct CountingCreds {
             invalidations: Arc<AtomicUsize>,
@@ -739,46 +760,10 @@ mod tests {
         let shared = SharedCredentials::new(CountingCreds {
             invalidations: Arc::clone(&invalidations),
         });
-        let outcome = on_auth_failure(&shared, None, ConnectionOutcome::Auth(AuthError::NotAuthorized)).await;
-        assert!(matches!(outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized)));
-        assert_eq!(invalidations.load(Ordering::SeqCst), 1);
-    }
-
-    /// Provider failures must not invalidate cached credentials (transient upstream error).
-    #[tokio::test]
-    async fn auth_provider_failure_does_not_invalidate() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use crate::client::{CredentialsProvider, SharedCredentials};
-        use crate::error::AuthError;
-
-        struct CountingCreds {
-            invalidations: Arc<AtomicUsize>,
-        }
-
-        impl CredentialsProvider for CountingCreds {
-            async fn credentials(&self) -> Result<(String, Password), AuthError> {
-                Ok(("user".into(), Password::from("pass")))
-            }
-
-            async fn invalidate(&self) {
-                self.invalidations.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let invalidations = Arc::new(AtomicUsize::new(0));
-        let shared = SharedCredentials::new(CountingCreds {
-            invalidations: Arc::clone(&invalidations),
-        });
-        let outcome = on_auth_failure(
-            &shared,
-            None,
-            ConnectionOutcome::Auth(AuthError::Provider("token endpoint down".into())),
-        )
-        .await;
-        assert!(matches!(outcome, ConnectionOutcome::Auth(AuthError::Provider(_))));
-        assert_eq!(invalidations.load(Ordering::SeqCst), 0);
+        let outcome = ConnectionOutcome::Auth(error);
+        let returned = on_auth_failure(&shared, None, Duration::from_secs(5), outcome.clone()).await;
+        assert_eq!(returned, outcome);
+        assert_eq!(invalidations.load(Ordering::SeqCst), expected);
     }
 
     /// A Will whose Payload Format Indicator promises UTF-8 must carry UTF-8: a broker may
