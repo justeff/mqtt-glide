@@ -253,7 +253,6 @@ where
                                 let reason = super::topic_alias::disconnect_reason(&error);
                                 return protocol_error_disconnect(control_tx, error, reason).await;
                             }
-                            stats.publish_received(packet.meta.qos, packet.meta.dup);
                             let reauth_waiting_since = reauth
                                 .as_ref()
                                 .is_some_and(Reauth::busy)
@@ -568,6 +567,8 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
             .await,
         );
     }
+    // Counted once it is taken: a refused PUBLISH is not received.
+    stats.publish_received(packet.meta.qos, packet.meta.dup);
     // A response to a pending request goes to that request; everything else awaits handoff
     // accept before PUBACK, while the write task stays independent.
     if let Some(message) = response_router.route(InboundMessage::from(packet)) {

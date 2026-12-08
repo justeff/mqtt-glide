@@ -287,14 +287,12 @@ mod imp {
         #[inline]
         pub(crate) fn publish_received(&self, qos: QoS, dup: bool) {
             let read = &self.0.read.0;
-            add(
-                if qos == QoS::AtMostOnce {
-                    &read.publishes_qos0
-                } else {
-                    &read.publishes_qos1
-                },
-                1,
-            );
+            match qos {
+                QoS::AtMostOnce => add(&read.publishes_qos0, 1),
+                QoS::AtLeastOnce => add(&read.publishes_qos1, 1),
+                // Refused as a protocol error: the connection ends, nothing is delivered.
+                QoS::ExactlyOnce => return,
+            }
             if dup {
                 add(&read.duplicates, 1);
             }
@@ -434,5 +432,25 @@ mod noop {
         pub(crate) fn count_writes<W>(&self, writer: W) -> W {
             writer
         }
+    }
+}
+
+#[cfg(all(test, feature = "stats"))]
+mod tests {
+    use super::imp::Stats;
+    use crate::codec::QoS;
+
+    /// A QoS 2 PUBLISH, which ends the connection as a protocol error, is not counted: not as
+    /// QoS 1, not as a duplicate.
+    #[test]
+    fn a_refused_qos2_publish_is_not_counted() {
+        let stats = Stats::default();
+        stats.publish_received(QoS::AtLeastOnce, false);
+        stats.publish_received(QoS::ExactlyOnce, true);
+        let inbound = stats.snapshot(0).inbound;
+        assert_eq!(
+            (inbound.publishes_qos0, inbound.publishes_qos1, inbound.duplicates),
+            (0, 1, 0)
+        );
     }
 }

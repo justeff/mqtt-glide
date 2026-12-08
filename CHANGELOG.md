@@ -91,6 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `command_channel_capacity` larger than Tokio's channel can hold fails `connect` with `ConnectError::InvalidOptions` instead of panicking, and `publish_window` with a huge limit no longer tries to allocate it up front
 - A Will whose Payload Format Indicator says UTF-8 but whose payload is not fails `connect` with `ConnectError::InvalidOptions`, instead of being refused by the broker (CONNACK 0x99) on every attempt
 - A `subscribe` or `unsubscribe` queued right behind publishes whose write failed fails with `ClientError::ConnectionLost` (`ShuttingDown` when a shutdown cut the write short) instead of `Stopped`, which read as a client that had shut down
+- `ClientStats::inbound` no longer counts a QoS 2 PUBLISH, which the client refuses as a protocol error, as a QoS 1 publish or a duplicate
 
 ## [0.5.3] - 2026-11-30
 
