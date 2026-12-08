@@ -69,55 +69,32 @@ impl Auth {
     }
 
     pub(crate) fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
-        let auth = if src.has_remaining() {
-            let reason_code = src.get_u8().try_into()?; // [MQTT-3.15.2-1]
-
-            if src.has_remaining() {
-                let mut auth_method = None;
-                let mut auth_data = None;
-                let mut reason_string = None;
-                let mut user_properties = Vec::new();
-
-                let prop_src = &mut utils::take_properties(src)?;
-                while prop_src.has_remaining() {
-                    match prop_src.get_u8() {
-                        pt::AUTH_METHOD => auth_method.read_value(prop_src)?,
-                        pt::AUTH_DATA => auth_data.read_value(prop_src)?,
-                        pt::REASON_STRING => reason_string.read_value(prop_src)?,
-                        pt::USER => user_properties.push(UserProperty::decode(prop_src)?),
-                        _ => return Err(DecodeError::MalformedPacket("unknown property or reason code")),
-                    }
-                }
-                ensure!(!src.has_remaining(), DecodeError::InvalidLength);
-
-                if matches!(reason_code, AuthReasonCode::ContinueAuth | AuthReasonCode::ReAuth) && auth_method.is_none()
-                {
-                    // §3.15.2.2.2: Continue Authentication / Re-authenticate without the
-                    // Authentication Method is a Protocol Error, not a malformed packet.
-                    return Err(DecodeError::ProtocolViolation("AUTH without Authentication Method"));
-                }
-
-                Self {
-                    reason_code,
-                    auth_method,
-                    auth_data,
-                    reason_string,
-                    user_properties,
-                }
-            } else {
-                // Only Success (0x00) may leave the properties out; any other code then lacks
-                // the Authentication Method (§3.15.2.2.2), a Protocol Error.
-                if reason_code != AuthReasonCode::Success {
-                    return Err(DecodeError::ProtocolViolation("AUTH without Authentication Method"));
-                }
-                Self {
-                    reason_code,
-                    ..Default::default()
+        if !src.has_remaining() {
+            return Ok(Self::default());
+        }
+        let mut auth = Self {
+            reason_code: src.get_u8().try_into()?, // [MQTT-3.15.2-1]
+            ..Self::default()
+        };
+        if src.has_remaining() {
+            let prop_src = &mut utils::take_properties(src)?;
+            while prop_src.has_remaining() {
+                match prop_src.get_u8() {
+                    pt::AUTH_METHOD => auth.auth_method.read_value(prop_src)?,
+                    pt::AUTH_DATA => auth.auth_data.read_value(prop_src)?,
+                    pt::REASON_STRING => auth.reason_string.read_value(prop_src)?,
+                    pt::USER => auth.user_properties.push(UserProperty::decode(prop_src)?),
+                    _ => return Err(DecodeError::MalformedPacket("unknown property or reason code")),
                 }
             }
-        } else {
-            Self::default()
-        };
+            ensure!(!src.has_remaining(), DecodeError::InvalidLength);
+        }
+        // §3.15.2.2.2 / §3.15.2.2.3: Continue Authentication / Re-authenticate, or Authentication
+        // Data, without the Authentication Method is a Protocol Error, not a malformed packet.
+        // Only Success (0x00) may leave the properties out.
+        if auth.auth_method.is_none() && (auth.auth_data.is_some() || auth.reason_code != AuthReasonCode::Success) {
+            return Err(DecodeError::ProtocolViolation("AUTH without Authentication Method"));
+        }
         Ok(auth)
     }
 }
@@ -187,11 +164,12 @@ mod tests {
     }
 
     /// A non-Success AUTH must carry an Authentication Method, whether the properties are left
-    /// out or empty.
+    /// out or empty; so must any AUTH with Authentication Data.
     #[rstest]
     #[case::continue_auth_reason_only(&[0x18])]
     #[case::reauth_reason_only(&[0x19])]
     #[case::continue_auth_empty_properties(&[0x18, 0x00])]
+    #[case::success_with_data_only(&[0x00, 0x04, 0x16, 0x00, 0x01, b'x'])]
     fn auth_decode_non_success_without_auth_method_rejected(#[case] wire: &'static [u8]) {
         let result = Auth::decode(&mut Bytes::from_static(wire));
         assert_eq!(
