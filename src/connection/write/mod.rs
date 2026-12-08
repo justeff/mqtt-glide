@@ -1454,7 +1454,8 @@ where
 /// Test-only synchronization gate for verifying that pending inbound PUBACKs flush before DISCONNECT.
 #[cfg(test)]
 pub(crate) mod shutdown_test_hook {
-    use std::sync::{Arc, Mutex};
+    use std::cell::RefCell;
+    use std::sync::Arc;
 
     use tokio::sync::Notify;
 
@@ -1467,15 +1468,20 @@ pub(crate) mod shutdown_test_hook {
         pub release: Notify,
     }
 
-    static INSTALLED: Mutex<Option<Arc<Gate>>> = Mutex::new(None);
-
-    /// Installs a gate for the next Shutdown handled by the write task.
-    pub(crate) fn install(gate: Arc<Gate>) {
-        *INSTALLED.lock().expect("shutdown test hook lock") = Some(gate);
+    // Per thread: a test on a current-thread runtime runs its write task on its own thread, and
+    // a gate shared by the whole binary could be taken by the shutdown of a test running beside
+    // it, which then waits for a release meant for another.
+    thread_local! {
+        static INSTALLED: RefCell<Option<Arc<Gate>>> = const { RefCell::new(None) };
     }
 
-    /// Takes the installed gate (if any) when Shutdown is entered.
+    /// Installs a gate for the next Shutdown handled by a write task on this thread.
+    pub(crate) fn install(gate: Arc<Gate>) {
+        INSTALLED.with_borrow_mut(|installed| *installed = Some(gate));
+    }
+
+    /// Takes the gate installed on this thread (if any) when Shutdown is entered.
     pub(super) fn take() -> Option<Arc<Gate>> {
-        INSTALLED.lock().expect("shutdown test hook lock").take()
+        INSTALLED.with_borrow_mut(Option::take)
     }
 }

@@ -1180,7 +1180,8 @@ async fn shutdown_flushes_pending_inbound_publish_acks_before_disconnect() {
         .expect("write must enter Shutdown arm");
 
     harness.queue_inbound_acks(&[42]);
-    gate.release.notify_waiters();
+    // Kept as a permit if the write task is not waiting yet.
+    gate.release.notify_one();
 
     let outcome = timeout(Duration::from_secs(2), harness.join)
         .await
