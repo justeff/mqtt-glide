@@ -27,6 +27,9 @@ use crate::codec::{topic_filter_bytes_invalid, utf8_disallowed};
 use crate::util::{topic_matches, validate_share_name};
 
 /// The PUBACK a [`TestBroker`] answers a QoS 1 PUBLISH with; see [`TestBroker::ack_publishes`].
+///
+/// A Reason String or User Property with U+0000, which no MQTT string may hold
+/// ([MQTT-1.5.4-2]), is left out of the PUBACK.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PubAck {
@@ -999,8 +1002,12 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                     let _ = tx.send(Outgoing::Packet(Packet::PublishAck(PublishAck {
                         packet_id,
                         reason_code: ack.reason,
-                        reason_string: ack.reason_string,
-                        properties: ack.user_properties,
+                        reason_string: ack.reason_string.filter(|text| !text.contains('\0')),
+                        properties: ack
+                            .user_properties
+                            .into_iter()
+                            .filter(|property| !property.name.contains('\0') && !property.value.contains('\0'))
+                            .collect(),
                     })));
                 }
             }

@@ -122,6 +122,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TestBroker` sends a new subscription's retained messages before any message published after its SUBACK, and has a publish at the subscribers once `received()` lists it
 - `FaultProxy` holds back a close while stalled, as it holds back data, so a dead-link test is not ended by the close it should not see yet; and it passes an upstream reset on as a reset
 - A `TestBroker` or `FaultProxy` dropped while a client connects no longer serves that one connection on
+- A `testing::PubAck` text with U+0000 is left out of the PUBACK instead of making it malformed
 - A `PublishWindow::push` or `wait_one` that is cancelled (a timeout, a `select!`) while it waits keeps the publish it waited on in the window, instead of dropping it so that `drain()` reported success without it
 
 ## [0.5.3] - 2026-11-30

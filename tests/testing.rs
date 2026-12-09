@@ -1748,6 +1748,30 @@ async fn fault_proxy_holds_back_a_close_while_stalled() {
     assert!(matches!(late, Ok(0)), "{late:?}");
 }
 
+/// A PUBACK text with U+0000, which no MQTT string may hold, is left out instead of making
+/// the PUBACK malformed: the publish is acknowledged as set.
+#[tokio::test]
+async fn a_puback_text_with_u0000_is_left_out() {
+    use mqtt_glide::testing::PubAck;
+
+    let broker = TestBroker::start().await.expect("broker");
+    broker.ack_publishes(|_| {
+        PubAck::new(PublishAckReason::NoMatchingSubscribers)
+            .reason_string("a\0b")
+            .user_property("k", "v\0")
+            .user_property("kept", "yes")
+    });
+    let (app, _rx) = client(&broker.url(), "app").await;
+    let response = app
+        .publish("t", "x")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .expect("acknowledged");
+    assert_eq!(response.reason(), Some(PublishAckReason::NoMatchingSubscribers));
+    assert_eq!(response.reason_string(), None);
+    assert_eq!(response.user_properties().len(), 1);
+}
+
 /// A PUBACK's Reason String is left out when it would take the PUBACK past the client's
 /// Maximum Packet Size ([MQTT-3.4.2-2]).
 #[tokio::test]
