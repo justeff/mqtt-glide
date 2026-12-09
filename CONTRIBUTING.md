@@ -10,8 +10,10 @@ These are the checks CI runs (see `.github/workflows/ci.yml`). They name their f
 cargo fmt --check
 cargo clippy --all-targets --features testing -- -D warnings
 cargo clippy --all-targets --features testing,stats,__bench -- -D warnings
+cargo clippy --lib --features testing,stats,flume,async-channel -- -D warnings
 cargo test --lib --features testing,stats
-RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --features websocket,testing,stats
+cargo test --doc --features testing,stats
+RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --features websocket,testing,stats,flume,async-channel
 ```
 
 `__bench` (the comparison bench) and `__internals` (the wire codec and connection modules for the crate's own tests, benches and fuzz target) are internal features: not part of the public API and not covered by Semantic Versioning.
@@ -36,14 +38,15 @@ These need no Docker:
 
 ```shell
 cargo test --test connection --test redirect --test proxy --test codec_proptest
-cargo test --test testing --features testing
-cargo test --test hostile --features testing
+cargo test --test testing --test publish_outcome --test hostile --test tls --test auth --features testing
 cargo test --test stats --features testing,stats
 ```
 
 - `connection`, `redirect`, `proxy`: the client against in-process mock brokers and proxies.
 - `codec_proptest`: property tests of the codec.
 - `testing`: the `testing` helpers (`TestBroker`, `FaultProxy`).
+- `publish_outcome`: what a publish reports, and when it fails whether the broker can have the message.
+- `tls`, `auth`: TLS (custom CA, mutual TLS, certificate rotation) and enhanced authentication against the `TestBroker`.
 - `hostile`: a scripted raw-TCP broker that attacks the client with malformed and abusive input; two `#[ignore]`d soak tests (`SOAK_SECS`, `SOAK_NO_CHAOS`) are documented in the file.
 - `stats`: the `stats` counters.
 
@@ -54,7 +57,7 @@ cargo test --test brokers
 cargo test --test faults --features testing,stats
 ```
 
-- `brokers`: real brokers (Mosquitto, HiveMQ) in containers; see `tests/brokers/README.md`.
+- `brokers`: real brokers (Mosquitto, HiveMQ, EMQX) in containers; see `tests/brokers/README.md`.
 - `faults`: a real Mosquitto behind `testing::FaultProxy`; needs the `testing` feature.
 
 ### Benchmarks
