@@ -119,11 +119,11 @@ impl AuthExchange for ScramExchange {
             .ok_or_else(|| protocol("success before the challenge"))?;
         let server_final = utf8(data)?;
         if attribute(&server_final, 'e').is_ok() {
-            return Err(AuthError::NotAuthorized);
+            return Err(AuthError::not_authorized());
         }
         if base64_decode(attribute(&server_final, 'v')?)? != expected {
             // The broker does not know the password: do not trust it.
-            return Err(AuthError::NotAuthorized);
+            return Err(AuthError::not_authorized());
         }
         self.verified.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -281,7 +281,7 @@ async fn emqx_scram_connect_reauthentication_and_refusal() {
     assert!(
         matches!(
             error,
-            ConnectError::Failed(mqtt_glide::ConnectionOutcome::Auth(AuthError::NotAuthorized))
+            ConnectError::Failed(mqtt_glide::ConnectionOutcome::Auth(AuthError::NotAuthorized { .. }))
         ),
         "{error:?}"
     );

@@ -25,7 +25,7 @@ use crate::error::AuthError;
 ///
 /// Errors are [`AuthError`]s: a failure before the CONNECT ends that connection attempt, one
 /// during an exchange also sends DISCONNECT 0x80 (Unspecified error) and closes the connection.
-/// Return [`AuthError::NotAuthorized`] when the broker cannot be trusted (a wrong server
+/// Return [`AuthError::not_authorized`] when the broker cannot be trusted (a wrong server
 /// signature), [`AuthError::Provider`] when the material could not be obtained.
 ///
 /// # Example

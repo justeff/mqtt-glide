@@ -55,7 +55,7 @@ impl AuthExchange for ScriptedExchange {
             return Err(AuthError::Provider("cannot sign".into()));
         }
         if self.0.refuse_and_hang {
-            return Err(AuthError::NotAuthorized);
+            return Err(AuthError::not_authorized());
         }
         Ok(Some([&b"answer:"[..], &challenge.unwrap_or_default()].concat().into()))
     }

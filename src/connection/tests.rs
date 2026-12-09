@@ -67,8 +67,11 @@ fn every_disconnect_reason_maps_by_kind() {
         };
         let outcome = map_broker_disconnect_outcome(&Disconnect::new(reason));
         match code {
-            0x87 => assert_eq!(outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized)),
-            0x8C => assert_eq!(outcome, ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod)),
+            0x87 => assert_eq!(outcome, ConnectionOutcome::Auth(AuthError::not_authorized())),
+            0x8C => assert_eq!(
+                outcome,
+                ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod { reason_string: None })
+            ),
             0x81 | 0x82 | 0x94 | 0x95 => assert!(matches!(outcome, ConnectionOutcome::Protocol(_)), "{code:#x}"),
             _ => assert_eq!(
                 outcome,
@@ -1791,6 +1794,32 @@ fn shutdown_of_a_finished_driver_needs_no_timer() {
     runtime.block_on(client.shutdown());
 }
 
+/// Refusals in a row count as the same however the broker words them, and an auth refusal of
+/// one kind is not one of the other.
+#[test]
+fn auth_refusals_in_a_row_are_the_same_whatever_the_wording() {
+    let refused = |text: &str| {
+        ConnectionOutcome::Auth(AuthError::NotAuthorized {
+            reason_string: Some(text.into()),
+        })
+    };
+    assert!(same_outcome(&refused("token expired"), &refused("bad signature")));
+    assert!(same_outcome(
+        &refused("x"),
+        &ConnectionOutcome::Auth(AuthError::not_authorized())
+    ));
+    assert!(!same_outcome(
+        &refused("x"),
+        &ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod {
+            reason_string: Some("x".into())
+        })
+    ));
+    assert!(!same_outcome(
+        &ConnectionOutcome::Auth(AuthError::Provider("a".into())),
+        &ConnectionOutcome::Auth(AuthError::Provider("b".into()))
+    ));
+}
+
 /// The same for the other reasons only the read task knows: the inbound sink the application
 /// closed stops the client instead of reconnecting, a refused re-authentication stays `Auth`,
 /// and the broker's protocol violation stays `Protocol`.
@@ -1800,8 +1829,8 @@ fn shutdown_of_a_finished_driver_needs_no_timer() {
     ConnectionOutcome::Fatal(FatalError::InboundSinkClosed)
 )]
 #[case::auth(
-    ReadOutcome::Auth(AuthError::NotAuthorized),
-    ConnectionOutcome::Auth(AuthError::NotAuthorized)
+    ReadOutcome::Auth(AuthError::not_authorized()),
+    ConnectionOutcome::Auth(AuthError::not_authorized())
 )]
 #[case::protocol(
     ReadOutcome::Protocol(ProtocolError::Violation("malformed packet".into())),

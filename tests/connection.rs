@@ -66,7 +66,7 @@ async fn unreachable_broker_returns_transport_error() {
 #[rstest]
 #[case::not_authorized(
     DisconnectReason::NotAuthorized,
-    |o: &ConnectionOutcome| matches!(o, ConnectionOutcome::Auth(AuthError::NotAuthorized)),
+    |o: &ConnectionOutcome| matches!(o, ConnectionOutcome::Auth(AuthError::NotAuthorized { .. })),
     1
 )]
 #[case::keep_alive_timeout(
@@ -195,7 +195,7 @@ async fn auth_failure_reconnect_replenishes_channel_before_invalidate() {
     .await;
     assert!(matches!(
         disconnected,
-        SessionPhase::Disconnected(ConnectionOutcome::Auth(AuthError::NotAuthorized))
+        SessionPhase::Disconnected(ConnectionOutcome::Auth(AuthError::NotAuthorized { .. }))
     ));
 
     wait_until(
@@ -309,7 +309,7 @@ async fn refused_connack_invalidates_credentials_once() {
         .expect("run finishes");
     assert!(matches!(
         outcome,
-        Err(ConnectionOutcome::Auth(AuthError::NotAuthorized))
+        Err(ConnectionOutcome::Auth(AuthError::NotAuthorized { .. }))
     ));
     assert_eq!(invalidations.load(Ordering::SeqCst), 1);
     join_peer(peer).await;

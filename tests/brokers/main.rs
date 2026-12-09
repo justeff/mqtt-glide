@@ -339,7 +339,7 @@ async fn mosquitto_auth_fail_stops_without_endless_reconnect() {
     wait_for_phase(&mut phase, Duration::from_secs(10), |e| {
         matches!(
             e,
-            SessionPhase::Disconnected(ConnectionOutcome::Auth(AuthError::NotAuthorized))
+            SessionPhase::Disconnected(ConnectionOutcome::Auth(AuthError::NotAuthorized { .. }))
         )
     })
     .await;
@@ -356,7 +356,7 @@ async fn mosquitto_auth_fail_stops_without_endless_reconnect() {
         .expect("run must finish after Auth stop (no endless reconnect)")
         .expect("run task join");
     assert!(
-        matches!(outcome, Err(ConnectionOutcome::Auth(AuthError::NotAuthorized))),
+        matches!(outcome, Err(ConnectionOutcome::Auth(AuthError::NotAuthorized { .. }))),
         "Auth fail must end run as Stopped/Auth, got {outcome:?}"
     );
 

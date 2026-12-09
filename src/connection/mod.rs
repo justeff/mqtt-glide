@@ -892,7 +892,7 @@ impl<H: InboundSink> Connection<H> {
         self.count_broker_refusal(&outcome, broker_reason);
         // The broker refused the client after its CONNACK (DISCONNECT 0x87) while subscriptions
         // were being restored: the cached credentials go, as in a running session.
-        if !announced && matches!(outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized)) {
+        if !announced && matches!(outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized { .. })) {
             self.invalidate_auth().await;
         }
         self.finish_session_or_redirect(outcome, announced, redirect).await
@@ -1030,7 +1030,7 @@ impl<H: InboundSink> Connection<H> {
         self.notify_disconnected(outcome.clone());
 
         let invalidate_credentials =
-            matches!(&outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized)) && from_active_session;
+            matches!(&outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized { .. })) && from_active_session;
 
         match &outcome {
             // A shutdown (requested, or cancelled before it could drain) ends the driver as asked.
@@ -1277,7 +1277,7 @@ pub(crate) fn closing_reason(will_on_drop: bool) -> DisconnectReason {
 /// Whether two outcomes count as the same for [`crate::ReconnectContext::same_in_row`]: the
 /// peer's own wording (a proxy's reason phrase, a broker's Reason String) does not matter.
 fn same_outcome(a: &ConnectionOutcome, b: &ConnectionOutcome) -> bool {
-    use ConnectionOutcome::Transport;
+    use ConnectionOutcome::{Auth, Transport};
     match (a, b) {
         (
             Transport(TransportError::ProxyRefused { status: a, .. }),
@@ -1291,6 +1291,8 @@ fn same_outcome(a: &ConnectionOutcome, b: &ConnectionOutcome) -> bool {
             Transport(TransportError::BrokerDisconnect { reason: a, .. }),
             Transport(TransportError::BrokerDisconnect { reason: b, .. }),
         ) => a == b,
+        (Auth(AuthError::NotAuthorized { .. }), Auth(AuthError::NotAuthorized { .. }))
+        | (Auth(AuthError::BadAuthenticationMethod { .. }), Auth(AuthError::BadAuthenticationMethod { .. })) => true,
         _ => a == b,
     }
 }
@@ -1404,17 +1406,11 @@ pub(crate) fn map_broker_disconnect_outcome(disconnect: &Disconnect) -> Connecti
     let reason = disconnect.reason_code;
     match reason {
         DisconnectReason::NotAuthorized | DisconnectReason::BadAuthenticationMethod => {
-            let detail = broker_detail(
-                disconnect.reason_string.as_deref(),
-                disconnect.server_reference.as_deref(),
-            );
-            if !detail.is_empty() {
-                tracing::warn!(?reason, detail = %detail, "broker DISCONNECT");
-            }
+            let reason_string = disconnect.reason_string.clone();
             ConnectionOutcome::Auth(if reason == DisconnectReason::NotAuthorized {
-                AuthError::NotAuthorized
+                AuthError::NotAuthorized { reason_string }
             } else {
-                AuthError::BadAuthenticationMethod
+                AuthError::BadAuthenticationMethod { reason_string }
             })
         }
         DisconnectReason::ProtocolError

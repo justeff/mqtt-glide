@@ -297,14 +297,10 @@ pub(crate) fn connack_failure_outcome(
         ConnectAckReason::NotAuthorized
         | ConnectAckReason::BadUserNameOrPassword
         | ConnectAckReason::BadAuthenticationMethod => {
-            let detail = super::broker_detail(reason_string.as_deref(), server_reference.as_deref());
-            if !detail.is_empty() {
-                tracing::warn!(reason = ?reason, detail = %detail, "CONNACK refused the client's authentication");
-            }
             ConnectionOutcome::Auth(if reason == ConnectAckReason::BadAuthenticationMethod {
-                AuthError::BadAuthenticationMethod
+                AuthError::BadAuthenticationMethod { reason_string }
             } else {
-                AuthError::NotAuthorized
+                AuthError::NotAuthorized { reason_string }
             })
         }
         reason => ConnectionOutcome::Transport(TransportError::ConnectRefused {
@@ -331,7 +327,7 @@ pub(crate) async fn on_auth_failure(
     limit: Duration,
     outcome: ConnectionOutcome,
 ) -> ConnectionOutcome {
-    if matches!(&outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized)) {
+    if matches!(&outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized { .. })) {
         invalidate_rejected(credentials, authenticator, limit).await;
     }
     outcome
@@ -387,8 +383,8 @@ mod tests {
         for code in 0x80..=u8::MAX {
             let reason = ConnectAckReason::from(code);
             let expected = match code {
-                0x86 | 0x87 => ConnectionOutcome::Auth(AuthError::NotAuthorized),
-                0x8C => ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod),
+                0x86 | 0x87 => ConnectionOutcome::Auth(AuthError::not_authorized()),
+                0x8C => ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod { reason_string: None }),
                 _ => ConnectionOutcome::Transport(TransportError::ConnectRefused {
                     reason,
                     reason_string: None,
@@ -397,6 +393,35 @@ mod tests {
             };
             assert_eq!(connack_failure_outcome(reason, None, None), expected, "{code:#x}");
         }
+    }
+
+    /// A refused authentication keeps the broker's Reason String, escaped in its message.
+    #[test]
+    fn an_auth_refusal_keeps_the_brokers_text() {
+        let outcome = connack_failure_outcome(ConnectAckReason::NotAuthorized, Some("token\nexpired".into()), None);
+        let ConnectionOutcome::Auth(error) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(
+            error,
+            AuthError::NotAuthorized {
+                reason_string: Some("token\nexpired".into())
+            }
+        );
+        assert!(!error.to_string().contains('\n'), "{error}");
+        assert!(error.to_string().contains("expired"), "{error}");
+
+        let outcome = connack_failure_outcome(
+            ConnectAckReason::BadAuthenticationMethod,
+            Some("use SCRAM".into()),
+            None,
+        );
+        assert_eq!(
+            outcome,
+            ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod {
+                reason_string: Some("use SCRAM".into())
+            })
+        );
     }
 
     // ── CONNECT from ConnectOptions + credentials ─────────────────────────────
@@ -719,7 +744,7 @@ mod tests {
     /// `CredentialsProvider::invalidate` runs on a broker's NotAuthorized only, not when the
     /// provider itself failed (a transient upstream error).
     #[rstest]
-    #[case::refused(AuthError::NotAuthorized, 1)]
+    #[case::refused(AuthError::not_authorized(), 1)]
     #[case::provider_failed(AuthError::Provider("token endpoint down".into()), 0)]
     #[tokio::test]
     async fn only_a_refusal_invalidates_the_credentials(#[case] error: AuthError, #[case] expected: usize) {

@@ -70,7 +70,7 @@ impl AuthExchange for NonceExchange {
         self.finished_with.lock().expect("lock").push(data.clone());
         match data.as_deref() {
             Some(b"server-ok") => Ok(()),
-            _ => Err(AuthError::NotAuthorized),
+            _ => Err(AuthError::not_authorized()),
         }
     }
 }
@@ -171,7 +171,7 @@ async fn refused_or_distrusted_authentication_fails_the_first_connect() {
     assert!(
         matches!(
             error,
-            ConnectError::Failed(mqtt_glide::ConnectionOutcome::Auth(AuthError::NotAuthorized))
+            ConnectError::Failed(mqtt_glide::ConnectionOutcome::Auth(AuthError::NotAuthorized { .. }))
         ),
         "{error:?}"
     );
@@ -182,7 +182,9 @@ async fn refused_or_distrusted_authentication_fails_the_first_connect() {
     assert!(
         matches!(
             error,
-            ConnectError::Failed(mqtt_glide::ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod))
+            ConnectError::Failed(mqtt_glide::ConnectionOutcome::Auth(
+                AuthError::BadAuthenticationMethod { .. }
+            ))
         ),
         "{error:?}"
     );
@@ -197,7 +199,7 @@ async fn refused_or_distrusted_authentication_fails_the_first_connect() {
     assert!(
         matches!(
             error,
-            ConnectError::Failed(mqtt_glide::ConnectionOutcome::Auth(AuthError::NotAuthorized))
+            ConnectError::Failed(mqtt_glide::ConnectionOutcome::Auth(AuthError::NotAuthorized { .. }))
         ),
         "{error:?}"
     );
@@ -288,10 +290,10 @@ async fn refused_reauthentication_reconnects() {
         .await
         .expect("subscribe");
 
-    assert_eq!(
+    assert!(matches!(
         client.reauthenticate().await,
-        Err(ClientError::Auth(AuthError::NotAuthorized))
-    );
+        Err(ClientError::Auth(AuthError::NotAuthorized { .. }))
+    ));
     assert!(broker.wait_for_connects(2, WAIT).await, "reconnected");
     assert_eq!(authenticator.invalidations.load(Ordering::SeqCst), 1);
     round_trip(&client, &mut rx, "back").await;
@@ -307,10 +309,10 @@ async fn a_method_the_broker_dropped_fails_the_reauthentication() {
     let (client, _rx) = client(&broker, &authenticator).await.expect("connect");
 
     broker.enhanced_auth("another-method", |_| AuthStep::Accept(None));
-    assert_eq!(
+    assert!(matches!(
         client.reauthenticate().await,
-        Err(ClientError::Auth(AuthError::BadAuthenticationMethod))
-    );
+        Err(ClientError::Auth(AuthError::BadAuthenticationMethod { .. }))
+    ));
     assert_eq!(authenticator.invalidations.load(Ordering::SeqCst), 0);
 }
 

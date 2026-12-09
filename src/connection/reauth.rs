@@ -676,7 +676,7 @@ mod tests {
         async fn finish(&mut self, data: Option<Bytes>) -> Result<(), AuthError> {
             match data.as_deref() {
                 Some(b"server-ok") => Ok(()),
-                _ => Err(AuthError::NotAuthorized),
+                _ => Err(AuthError::not_authorized()),
             }
         }
     }
@@ -948,7 +948,7 @@ mod tests {
             .expect("success");
         let failure = rig.step().await.expect_err("finish refused the broker");
         assert_eq!(failure.reason, Some(DisconnectReason::UnspecifiedError));
-        assert_eq!(answer.await, Ok(Err(ClientError::Auth(AuthError::NotAuthorized))));
+        assert_eq!(answer.await, Ok(Err(ClientError::Auth(AuthError::not_authorized()))));
     }
 
     fn rig_default() -> Rig {
@@ -1086,9 +1086,17 @@ mod tests {
         let mut rig = rig_default();
         let open = rig.started().await;
         let queued = rig.request();
-        let refusal = Disconnect::new(DisconnectReason::NotAuthorized);
+        let refusal = Disconnect {
+            reason_string: Some("token expired".into()),
+            ..Disconnect::new(DisconnectReason::NotAuthorized)
+        };
         rig.reauth.conclude(&ReadOutcome::BrokerDisconnect(Box::new(refusal)));
-        assert_eq!(open.await, Ok(Err(ClientError::Auth(AuthError::NotAuthorized))));
+        assert_eq!(
+            open.await,
+            Ok(Err(ClientError::Auth(AuthError::NotAuthorized {
+                reason_string: Some("token expired".into())
+            })))
+        );
         assert_eq!(queued.await, Ok(Err(ClientError::ConnectionLost)));
 
         let mut rig = rig_default();

@@ -17,8 +17,17 @@ pub enum AuthError {
     ///
     /// Triggers [`CredentialsProvider::invalidate`](crate::CredentialsProvider::invalidate) and
     /// [`Authenticator::invalidate`](crate::Authenticator::invalidate) on connect and active session end.
-    #[error("broker rejected credentials")]
-    NotAuthorized,
+    ///
+    /// An [`Authenticator`](crate::Authenticator) returns [`AuthError::not_authorized`].
+    #[error(
+        "broker rejected credentials{}",
+        crate::connection::broker_detail(reason_string.as_deref(), None)
+    )]
+    #[non_exhaustive]
+    NotAuthorized {
+        /// Broker's diagnostic text, if it sent one.
+        reason_string: Option<bytestring::ByteString>,
+    },
     /// Credentials could not be obtained from the provider, or an
     /// [`Authenticator`](crate::Authenticator) could not compute its data (transient upstream failure).
     ///
@@ -29,8 +38,23 @@ pub enum AuthError {
     /// The broker does not accept the [`Authenticator`](crate::Authenticator)'s method (CONNACK
     /// or DISCONNECT 0x8C Bad authentication method). Does not invalidate credentials: other
     /// ones would not help.
-    #[error("broker does not accept the authentication method")]
-    BadAuthenticationMethod,
+    #[error(
+        "broker does not accept the authentication method{}",
+        crate::connection::broker_detail(reason_string.as_deref(), None)
+    )]
+    #[non_exhaustive]
+    BadAuthenticationMethod {
+        /// Broker's diagnostic text, if it sent one.
+        reason_string: Option<bytestring::ByteString>,
+    },
+}
+
+impl AuthError {
+    /// [`AuthError::NotAuthorized`] without a text: what an
+    /// [`Authenticator`](crate::Authenticator) returns when the broker cannot be trusted.
+    pub fn not_authorized() -> Self {
+        Self::NotAuthorized { reason_string: None }
+    }
 }
 
 /// Transport-level failure (TCP, TLS, DNS), or the broker refusing or ending the connection.
@@ -493,7 +517,7 @@ mod tests {
 
     #[test]
     fn connection_outcome_categories() {
-        assert_eq!(ConnectionOutcome::Auth(AuthError::NotAuthorized).category(), "auth");
+        assert_eq!(ConnectionOutcome::Auth(AuthError::not_authorized()).category(), "auth");
         assert_eq!(
             ConnectionOutcome::Transport(TransportError::Connection("reset".into())).category(),
             "transport"

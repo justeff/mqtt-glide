@@ -289,7 +289,7 @@ Legend: ✅ supported · ❌ not implemented (out of scope)
 | Persistent sessions | ✅ in process | Unacknowledged QoS 1 resent with `DUP` after a reconnect; kept in memory, not across restarts |
 | Enhanced authentication | ✅ opt-in | `Authenticator`, `client.reauthenticate()`; the mechanism is yours |
 | Server redirection | ✅ opt-in | `follow_server_redirects(true)` |
-| Reason Strings, User Properties | ✅ | On every acknowledgement and on a broker `DISCONNECT` or refused `CONNACK` |
+| Reason Strings, User Properties | ✅ | On every acknowledgement; the Reason String also on a broker `DISCONNECT` or refused `CONNACK` |
 | Graceful shutdown | ✅ | Drain, then `DISCONNECT`, within `graceful_disconnect_timeout` |
 | TCP keepalive, socket buffers | ✅ opt-in | `tcp_keepalive`, `tcp_send_buffer_size` / `tcp_recv_buffer_size` |
 | Client counters | ✅ opt-in | `stats` feature |

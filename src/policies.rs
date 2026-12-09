@@ -113,7 +113,7 @@ fn asks_to_wait_long(outcome: &ConnectionOutcome, ctx: &ReconnectContext) -> boo
     match outcome {
         // A CONNECT refused for its method; after a DISCONNECT (a refused re-authentication) a
         // fresh CONNECT may still pass.
-        ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod) => ctx.session_lasted.is_none(),
+        ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod { .. }) => ctx.session_lasted.is_none(),
         ConnectionOutcome::Transport(TransportError::BrokerDisconnect { reason, .. }) => matches!(
             reason,
             DisconnectReason::SessionTakenOver | DisconnectReason::ConnectionRateExceeded
@@ -174,7 +174,7 @@ mod tests {
     }
 
     fn auth() -> ConnectionOutcome {
-        ConnectionOutcome::Auth(AuthError::NotAuthorized)
+        ConnectionOutcome::Auth(AuthError::not_authorized())
     }
 
     fn broker_disconnect(reason: DisconnectReason) -> ConnectionOutcome {
@@ -330,7 +330,7 @@ mod tests {
     /// with 0x8C (a refused re-authentication) is redialled as usual.
     #[test]
     fn a_refused_authentication_method_waits_long_only_when_connecting() {
-        let outcome = ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod);
+        let outcome = ConnectionOutcome::Auth(AuthError::BadAuthenticationMethod { reason_string: None });
         assert_eq!(window(&outcome, 1, None), secs(15.0, 30.0));
         assert_eq!(window(&outcome, 1, Some(MAX)), secs(0.5, 1.0));
     }
