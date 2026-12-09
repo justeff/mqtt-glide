@@ -1190,6 +1190,11 @@ impl MqttClient {
     ///
     /// On timeout the broker may still apply the removal; a late UNSUBACK is then still
     /// recorded in the resubscribe registry. Treat a timeout as "unknown outcome".
+    ///
+    /// Await a [`Self::subscribe`] of the same filter before this, and this before another
+    /// subscribe of it: the client applies acknowledgements in the order they arrive, and a
+    /// SUBACK the broker sends after this call's UNSUBACK has the filter restored after the
+    /// next reconnect.
     pub async fn unsubscribe(
         &self,
         filters: impl IntoIterator<Item = impl Into<ByteString>>,
