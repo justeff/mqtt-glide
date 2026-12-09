@@ -174,7 +174,13 @@ where
                 Some(Ok(Message::Binary(frame))) => this.read = frame,
                 // Pings are answered by tungstenite; control frames carry no MQTT bytes.
                 Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
-                Some(Ok(Message::Close(_))) | None => return Poll::Ready(Ok(())),
+                Some(Ok(Message::Close(_))) => {
+                    // tungstenite queued the answering Close: send it now, as far as the socket
+                    // takes it without waiting, or the halves are dropped with it unsent.
+                    let _ = Pin::new(&mut this.ws).poll_flush(cx);
+                    return Poll::Ready(Ok(()));
+                }
+                None => return Poll::Ready(Ok(())),
                 Some(Ok(Message::Text(_))) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -407,6 +413,30 @@ mod tests {
             frames.iter().map(Bytes::len).collect::<Vec<_>>()
         );
         assert_eq!(frames.concat(), payload);
+    }
+
+    /// A Close from the server is answered before the stream ends, so the server sees a
+    /// complete closing handshake, not a dropped connection.
+    #[tokio::test]
+    async fn a_close_from_the_server_is_answered() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let port = server(Some("mqtt"), move |mut ws| {
+            Box::pin(async move {
+                ws.close(None).await.expect("close");
+                let answer = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+                let _ = tx.send(format!("{answer:?}"));
+            })
+        })
+        .await;
+        let mut stream = connect(port).await.expect("handshake");
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all).await.expect("read to Close");
+        drop(stream);
+        let answer = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("server done")
+            .expect("server result");
+        assert!(answer.contains("Close"), "the client's Close answer: {answer}");
     }
 
     /// Shutdown sends what is still pending, then closes the WebSocket with a Close frame.
