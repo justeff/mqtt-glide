@@ -245,8 +245,8 @@ pub(crate) fn apply_connack(
     if !ack.reason_code.is_success() {
         return Err(connack_failure_outcome(
             ack.reason_code,
-            ack.reason_string.clone(),
-            ack.server_reference.clone(),
+            super::own_text(ack.reason_string.as_ref()),
+            super::own_text(ack.server_reference.as_ref()),
         ));
     }
 
@@ -254,7 +254,7 @@ pub(crate) fn apply_connack(
 
     // The property is for a client that sent none (§3.2.2.3.7); one that sent an id keeps it.
     let client_id = match ack.assigned_client_id.as_ref() {
-        Some(assigned) if !assigned.is_empty() && client_id.is_empty() => assigned.clone(),
+        Some(assigned) if !assigned.is_empty() && client_id.is_empty() => ByteString::from(&**assigned),
         Some(assigned) if !assigned.is_empty() => {
             let assigned = crate::util::printable(assigned, super::BROKER_TEXT_MAX);
             tracing::debug!(%assigned, "broker assigned a Client Identifier though one was sent");
@@ -283,7 +283,7 @@ pub(crate) fn apply_connack(
         server_topic_alias_maximum: ack.topic_alias_max,
         subscription_identifiers_available: ack.subscription_identifiers_available,
         session_present: ack.session_present,
-        response_information: ack.response_info.clone(),
+        response_information: super::own_text(ack.response_info.as_ref()),
     })
 }
 

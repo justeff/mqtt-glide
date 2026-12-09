@@ -225,9 +225,7 @@ impl SubscriptionRegistry {
                     reason_string = reason_string.map(|text| &**text),
                     "broker refused to restore a subscription; retrying on this connection"
                 );
-                // A copy: the decoded text shares the whole read buffer's allocation, which a
-                // refusal kept for as long as it stands would pin.
-                Some((*reason, reason_string.map(|text| ByteString::from(&**text))))
+                Some((*reason, crate::connection::own_text(reason_string)))
             };
             changed |= set_refused(&mut self.refused, entry, refused);
         }

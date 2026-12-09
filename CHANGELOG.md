@@ -114,7 +114,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The HTTP proxy's Basic credentials no longer stay behind in freed memory when the request buffer grows, as `Password` promises
 - A CONNACK with Authentication Data but no Authentication Method is a protocol error also when it refuses the client, instead of being reported as the refusal
 - A broker that keeps sending AUTH challenges during the CONNECT gets 16 answers, as in a re-authentication, then DISCONNECT 0x80 and `AuthError::Provider`, instead of answers until the connect timeout
-- A subscription the broker refused to restore keeps a copy of its Reason String instead of holding on to the read buffer the SUBACK came in
 - A WebSocket Close from the broker or a proxy is answered with a Close before the connection ends, completing the closing handshake instead of leaving the peer a dropped connection
 - `TestBroker` stops reading a connection it sent a DISCONNECT, as `disconnect_all` and a takeover do, instead of serving it until the client closes: the connection ends at once and the Will is published; the session is kept until it expires
 - `TestBroker` answers a Topic Filter that breaks the rules (a `#` not at the end, a wildcard inside a level, a bad share name) with 0x8F Topic Filter invalid, as a real broker does, instead of granting it
@@ -123,6 +122,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FaultProxy` holds back a close while stalled, as it holds back data, so a dead-link test is not ended by the close it should not see yet; and it passes an upstream reset on as a reset
 - A `TestBroker` or `FaultProxy` dropped while a client connects no longer serves that one connection on
 - A `testing::PubAck` text with U+0000 is left out of the PUBACK instead of making it malformed
+- A connection outcome, the session parameters and a subscription the broker refused to restore keep a copy of the broker's texts (Reason String, Server Reference, Assigned Client Identifier, Response Information) instead of holding on to the read buffer their CONNACK, DISCONNECT or SUBACK came in, for as long as they are kept
 - A `PublishWindow::push` or `wait_one` that is cancelled (a timeout, a `select!`) while it waits keeps the publish it waited on in the window, instead of dropping it so that `drain()` reported success without it
 
 ## [0.5.3] - 2026-11-30

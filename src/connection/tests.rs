@@ -39,6 +39,64 @@ fn map_broker_disconnect_classifies_error_reason_codes() {
     );
 }
 
+/// An outcome, and the session parameters of a connection, keep their own copy of the broker's
+/// texts, not slices of the buffer the DISCONNECT or CONNACK was decoded from: they may stay in
+/// the session phase for good.
+#[test]
+fn broker_texts_in_outcomes_do_not_pin_the_read_buffer() {
+    use crate::codec::{ConnectAck, ConnectAckReason, Disconnect, DisconnectReason};
+
+    let buffer = bytes::Bytes::from(vec![b'x'; 4096]);
+    let range = buffer.as_ptr_range();
+    let slice = |at: usize| Some(ByteString::try_from(buffer.slice(at..at + 3)).expect("utf-8"));
+    let copied = |text: &Option<ByteString>| {
+        let text = text.as_ref().expect("text");
+        !range.contains(&text.as_bytes().as_ptr())
+    };
+
+    let disconnect = |reason_code| Disconnect {
+        reason_code,
+        reason_string: slice(100),
+        server_reference: slice(200),
+        ..Disconnect::default()
+    };
+    match map_broker_disconnect_outcome(&disconnect(DisconnectReason::NotAuthorized)) {
+        ConnectionOutcome::Auth(AuthError::NotAuthorized { reason_string, .. }) => assert!(copied(&reason_string)),
+        other => panic!("{other:?}"),
+    }
+    match map_broker_disconnect_outcome(&disconnect(DisconnectReason::UseAnotherServer)) {
+        ConnectionOutcome::Transport(TransportError::BrokerDisconnect {
+            reason_string,
+            server_reference,
+            ..
+        }) => assert!(copied(&reason_string) && copied(&server_reference)),
+        other => panic!("{other:?}"),
+    }
+
+    let ack = ConnectAck {
+        reason_code: ConnectAckReason::ServerMoved,
+        reason_string: slice(300),
+        server_reference: slice(400),
+        ..ConnectAck::default()
+    };
+    let accepted = ConnectAck {
+        assigned_client_id: slice(500),
+        response_info: slice(600),
+        ..ConnectAck::default()
+    };
+    let session = handshake::apply_connack(60, 0, "", &accepted).expect("accepted");
+    assert!(copied(&Some(session.client_id.clone())) && copied(&session.response_information));
+
+    match handshake::apply_connack(60, 0, "id", &ack) {
+        Err(ConnectionOutcome::Transport(TransportError::ConnectRefused {
+            reason_string,
+            server_reference,
+            ..
+        })) => assert!(copied(&reason_string) && copied(&server_reference)),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Broker text reaches error messages with its control characters escaped: a Reason String
 /// cannot forge log lines or drive a terminal (§5.4.9).
 #[test]
@@ -1955,7 +2013,7 @@ async fn no_restore_retry_while_the_filter_is_being_unsubscribed() {
         .expect("refusal listed")
         .expect("watch open");
     client
-        .unsubscribe(vec![bytestring::ByteString::from_static("restore/leaving")])
+        .unsubscribe(vec![ByteString::from_static("restore/leaving")])
         .await
         .expect("unsubscribe");
     assert!(refused.borrow().is_empty(), "UNSUBACK clears the list");

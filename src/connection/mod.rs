@@ -42,6 +42,7 @@ use crate::error::{
 };
 use crate::inbound_sink::InboundSink;
 use crate::options::ConnectOptions;
+use bytestring::ByteString;
 
 #[cfg(test)]
 pub(crate) const COMMAND_CHANNEL_CAPACITY: usize = crate::options::DEFAULT_COMMAND_CHANNEL_CAPACITY.get();
@@ -1401,12 +1402,18 @@ fn refuses_publish(reason: DisconnectReason) -> bool {
     )
 }
 
+/// A copy of a broker text for an outcome: the decoded one shares the whole read buffer's
+/// allocation, which an outcome kept in the session phase would pin.
+pub(crate) fn own_text(text: Option<&ByteString>) -> Option<ByteString> {
+    text.map(|text| ByteString::from(&**text))
+}
+
 /// Maps a broker DISCONNECT to a typed connection outcome.
 pub(crate) fn map_broker_disconnect_outcome(disconnect: &Disconnect) -> ConnectionOutcome {
     let reason = disconnect.reason_code;
     match reason {
         DisconnectReason::NotAuthorized | DisconnectReason::BadAuthenticationMethod => {
-            let reason_string = disconnect.reason_string.clone();
+            let reason_string = own_text(disconnect.reason_string.as_ref());
             ConnectionOutcome::Auth(if reason == DisconnectReason::NotAuthorized {
                 AuthError::NotAuthorized { reason_string }
             } else {
@@ -1427,8 +1434,8 @@ pub(crate) fn map_broker_disconnect_outcome(disconnect: &Disconnect) -> Connecti
         }
         _ => ConnectionOutcome::Transport(TransportError::BrokerDisconnect {
             reason,
-            reason_string: disconnect.reason_string.clone(),
-            server_reference: disconnect.server_reference.clone(),
+            reason_string: own_text(disconnect.reason_string.as_ref()),
+            server_reference: own_text(disconnect.server_reference.as_ref()),
         }),
     }
 }
