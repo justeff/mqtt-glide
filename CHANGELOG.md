@@ -118,6 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A WebSocket Close from the broker or a proxy is answered with a Close before the connection ends, completing the closing handshake instead of leaving the peer a dropped connection
 - `TestBroker` stops reading a connection it sent a DISCONNECT, as `disconnect_all` and a takeover do, instead of serving it until the client closes: the connection ends at once and the Will is published; the session is kept until it expires
 - `TestBroker` answers a Topic Filter that breaks the rules (a `#` not at the end, a wildcard inside a level, a bad share name) with 0x8F Topic Filter invalid, as a real broker does, instead of granting it
+- `TestBroker` assigns a Client Identifier no other client uses, also when a test chose one like `test-broker-5` itself
 - A `PublishWindow::push` or `wait_one` that is cancelled (a timeout, a `select!`) while it waits keeps the publish it waited on in the window, instead of dropping it so that `drain()` reported success without it
 
 ## [0.5.3] - 2026-11-30

@@ -139,6 +139,9 @@ struct Shared {
 struct State {
     next_connection: u64,
     connections: HashMap<u64, Conn>,
+    /// Client Identifiers of connections still in their CONNECT (assigned or their own), by
+    /// connection: taken for assigning, though those connections are not connected yet.
+    connecting: HashMap<u64, String>,
     retained: BTreeMap<ByteString, Delivery>,
     received: Vec<ReceivedPublish>,
     connects: usize,
@@ -379,6 +382,8 @@ impl Conn {
 impl State {
     /// Removes connection `id`, keeping its session; returns its task and its Will.
     fn end_connection(&mut self, id: u64) -> Option<(Option<JoinHandle<()>>, Option<LostWill>)> {
+        // A connection aborted while it authenticates never reaches its own removal.
+        self.connecting.remove(&id);
         let mut conn = self.connections.remove(&id)?;
         let will = conn.will.take().map(|will| LostWill {
             client_id: conn.client_id.clone(),
@@ -782,8 +787,27 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
     let max_packet_size = connect.max_packet_size.map_or(0, std::num::NonZeroU32::get);
     let _ = tx.send(Outgoing::Limit(max_packet_size));
 
-    let assigned = connect.client_id.is_empty().then(|| format!("test-broker-{id}"));
-    let client_id = assigned.clone().unwrap_or_else(|| connect.client_id.to_string());
+    // Unique ([MQTT-3.1.3-6]): a client may have chosen such an id itself, also one still
+    // authenticating. Noted at once, so one assigned meanwhile skips it.
+    let (client_id, assigned) = {
+        let mut state = lock(&shared);
+        let assigned = connect.client_id.is_empty().then(|| {
+            let mut n = id;
+            loop {
+                let candidate = format!("test-broker-{n}");
+                if !state.sessions.contains_key(&candidate)
+                    && !state.connections.values().any(|conn| conn.client_id == candidate)
+                    && !state.connecting.values().any(|taken| *taken == candidate)
+                {
+                    break candidate;
+                }
+                n += 1;
+            }
+        });
+        let client_id = assigned.clone().unwrap_or_else(|| connect.client_id.to_string());
+        state.connecting.insert(id, client_id.clone());
+        (client_id, assigned)
+    };
     // A refusal set on the broker wins; then enhanced authentication before the CONNACK (§4.12).
     let refuse_with = lock(&shared).refuse_with;
     let accepted = match (refuse_with, connect.auth_method.clone()) {
@@ -821,6 +845,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
     };
     let wills_now = {
         let mut state = lock(&shared);
+        state.connecting.remove(&id);
         // No placeholder: the connection was dropped while its CONNECT was read.
         let Some(mut placeholder) = state.connections.remove(&id) else {
             return;
@@ -1245,7 +1270,9 @@ impl Drop for AbortOnDrop {
 }
 
 fn unregister(shared: &Shared, id: u64) {
-    lock(shared).connections.remove(&id);
+    let mut state = lock(shared);
+    state.connections.remove(&id);
+    state.connecting.remove(&id);
 }
 
 async fn write_loop(mut write: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<Outgoing>) {

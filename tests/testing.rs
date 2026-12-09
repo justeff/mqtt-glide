@@ -1565,6 +1565,126 @@ async fn invalid_topic_filters_are_refused() {
     }
 }
 
+/// The Client Identifier the broker assigns is one no other client uses, also when clients
+/// chose ids of its own pattern ([MQTT-3.1.3-6]).
+#[tokio::test]
+async fn an_assigned_client_id_is_unique() {
+    use mqtt_glide::codec::Connect;
+
+    let broker = TestBroker::start().await.expect("broker");
+    // Five connections before the one asking: its connection counter is among these.
+    let mut chosen = Vec::new();
+    for n in 3..8 {
+        let connect = Connect {
+            clean_start: true,
+            client_id: format!("test-broker-{n}").into(),
+            ..Connect::default()
+        };
+        chosen.push(Raw::connect(&broker, connect).await.0);
+    }
+    let connect = Connect {
+        clean_start: true,
+        ..Connect::default()
+    };
+    let (_raw, ack) = Raw::connect(&broker, connect).await;
+    let assigned = ack.assigned_client_id.expect("assigned").to_string();
+    assert!(!(3..8).any(|n| assigned == format!("test-broker-{n}")), "{assigned}");
+    assert_eq!(broker.connected_clients().len(), 6, "no one taken over");
+}
+
+/// Two clients without a Client Identifier that connect at the same time get different ones,
+/// also when the first one's choice is still open while it authenticates.
+#[tokio::test]
+async fn clients_connecting_together_are_assigned_different_ids() {
+    use mqtt_glide::codec::{Auth, AuthReasonCode, Connect, DecodedFrame, Packet};
+
+    let broker = TestBroker::start().await.expect("broker");
+    broker.enhanced_auth("m", |request| match request.data {
+        None => AuthStep::Continue(Bytes::from_static(b"c")),
+        Some(_) => AuthStep::Accept(None),
+    });
+    // Connection 1 takes the id connection 2 would be assigned first.
+    let explicit = Connect {
+        clean_start: true,
+        client_id: "test-broker-2".into(),
+        ..Connect::default()
+    };
+    let _first = Raw::connect(&broker, explicit).await;
+    let anonymous = || Connect {
+        clean_start: true,
+        auth_method: Some("m".into()),
+        ..Connect::default()
+    };
+    // Both wait in their challenge: neither id is registered yet.
+    let mut second = Raw::open(&broker, anonymous()).await;
+    assert!(matches!(
+        second.next().await,
+        Some(DecodedFrame::Control(Packet::Auth(_)))
+    ));
+    let mut third = Raw::open(&broker, anonymous()).await;
+    assert!(matches!(
+        third.next().await,
+        Some(DecodedFrame::Control(Packet::Auth(_)))
+    ));
+    assert_eq!(
+        broker.connected_clients(),
+        ["test-broker-2"],
+        "not connected before the CONNACK"
+    );
+    let mut ids = Vec::new();
+    for raw in [&mut second, &mut third] {
+        raw.send(Packet::Auth(Auth {
+            reason_code: AuthReasonCode::ContinueAuth,
+            auth_method: Some("m".into()),
+            auth_data: Some(Bytes::from_static(b"r")),
+            reason_string: None,
+            user_properties: Vec::new(),
+        }))
+        .await;
+        match raw.next().await {
+            Some(DecodedFrame::Control(Packet::ConnectAck(ack))) => {
+                ids.push(ack.assigned_client_id.expect("assigned").to_string());
+            }
+            other => panic!("expected CONNACK, got {other:?}"),
+        }
+    }
+    assert_ne!(ids[0], ids[1]);
+    assert!(!ids.contains(&"test-broker-2".to_owned()), "{ids:?}");
+    assert_eq!(broker.connected_clients().len(), 3, "no one taken over");
+}
+
+/// A Client Identifier a client chose and is still authenticating with is not assigned to
+/// another one meanwhile, which it would take over once accepted.
+#[tokio::test]
+async fn an_id_still_authenticating_is_not_assigned() {
+    use mqtt_glide::codec::{Connect, DecodedFrame, Packet};
+
+    let broker = TestBroker::start().await.expect("broker");
+    broker.enhanced_auth("m", |request| match request.data {
+        None => AuthStep::Continue(Bytes::from_static(b"c")),
+        Some(_) => AuthStep::Accept(None),
+    });
+    // Connection 1 chose the id connection 2 would be assigned first.
+    let chosen = Connect {
+        clean_start: true,
+        client_id: "test-broker-2".into(),
+        auth_method: Some("m".into()),
+        ..Connect::default()
+    };
+    let mut first = Raw::open(&broker, chosen).await;
+    assert!(matches!(
+        first.next().await,
+        Some(DecodedFrame::Control(Packet::Auth(_)))
+    ));
+    let anonymous = Connect {
+        clean_start: true,
+        ..Connect::default()
+    };
+    let (_second, ack) = Raw::connect(&broker, anonymous).await;
+    let assigned = ack.assigned_client_id.expect("assigned");
+    assert_ne!(&*assigned, "test-broker-2");
+}
+
 /// A PUBACK's Reason String is left out when it would take the PUBACK past the client's
 /// Maximum Packet Size ([MQTT-3.4.2-2]).
 #[tokio::test]
