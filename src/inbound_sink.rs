@@ -38,9 +38,11 @@ pub enum InboundTrySendError {
 ///
 /// On shutdown/session cancel the read task may drop a pending [`Self::send`] future. That
 /// **MUST** mean the message was **not** accepted into the sink (so the client correctly
-/// skips PUBACK). Tokio `mpsc::Sender::send`, flume `send_async`, async-channel `send`, and
-/// [`OnInboundSink`] satisfy this. Custom sinks **MUST** uphold the same contract: do not deliver to the
-/// consumer before the `send` future completes with `Ok(())`.
+/// skips PUBACK). Tokio `mpsc::Sender::send`, async-channel `send` and [`OnInboundSink`]
+/// satisfy this. Flume's `send_async` nearly does: a receiver can take the message in the
+/// moment the future is dropped, and the broker then redelivers it (a duplicate, which QoS 1
+/// allows; nothing is lost). Custom sinks **MUST** uphold the same contract: do not deliver to
+/// the consumer before the `send` future completes with `Ok(())`.
 pub trait InboundSink: Clone + Send + Sync + 'static {
     /// Whether further sends will fail because the consumer side is gone.
     fn is_closed(&self) -> bool;
