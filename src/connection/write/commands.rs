@@ -505,21 +505,35 @@ where
     // so they do not encode it. What does not fit the new Receive Maximum waits for PUBACKs
     // to free slots ([MQTT-4.9.0-2]) and is resent then, still before anything new.
     carried.sort_by_key(|entry| entry.seq);
-    let mut carried = std::collections::VecDeque::from(carried);
-    let mut unsent = unsent;
+    // A broker that lowered its Maximum QoS or withdrew Retain since must not get these again
+    // ([MQTT-3.2.2-11], [MQTT-3.2.2-14]); they fail like new ones would. Checked here, before
+    // anything is sent: what a connection failing part-way leaves behind, a `shutdown()` drain
+    // sends without another look.
+    let refused = |qos, retain| {
+        validate_publish_against_broker_limits(qos, retain, limits.max_qos, limits.retain_available).err()
+    };
+    let mut carried: std::collections::VecDeque<_> = carried
+        .into_iter()
+        .filter_map(|entry| match refused(QoS::AtLeastOnce, entry.retain) {
+            Some(error) => {
+                entry.reply.send(Err(error));
+                None
+            }
+            None => Some(entry),
+        })
+        .collect();
+    let mut unsent: std::collections::VecDeque<_> = unsent
+        .into_iter()
+        .filter_map(|publish| match refused(publish.qos, publish.retain) {
+            Some(error) => {
+                publish.reply.send(Err(error));
+                None
+            }
+            None => Some(publish),
+        })
+        .collect();
     let sent = async {
         while let Some(entry) = carried.pop_front() {
-            // A broker that lowered its Maximum QoS or withdrew Retain since must not get the
-            // publish again ([MQTT-3.2.2-11], [MQTT-3.2.2-14]); it fails like a new one would.
-            if let Err(error) = validate_publish_against_broker_limits(
-                QoS::AtLeastOnce,
-                entry.retain,
-                limits.max_qos,
-                limits.retain_available,
-            ) {
-                entry.reply.send(Err(error));
-                continue;
-            }
             if inflight.has_publish_capacity() && publish_waiters.resend_parked.is_empty() {
                 resend_unacked(framed, inflight, publish_waiters, entry)?;
                 // A broker with a large Receive Maximum takes many large publishes at once;
@@ -530,7 +544,14 @@ where
                 publish_waiters.resend_parked.push_back(entry);
             }
         }
-        while let Some(publish) = unsent.pop_front() {
+        loop {
+            // As `send_parked_publishes`: a large window does not buffer all of them first.
+            if framed.write_buffer().len() >= WRITE_BUFFER_HARD_FLUSH_BYTES {
+                flush_writes(framed, flush_abort).await?;
+            }
+            let Some(publish) = unsent.pop_front() else {
+                break;
+            };
             handle_publish(framed, inflight, publish_waiters, publish, limits)?;
         }
         flush_writes(framed, flush_abort).await

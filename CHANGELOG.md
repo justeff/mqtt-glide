@@ -103,6 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TestBroker` refuses a SUBSCRIBE with No Local on a shared subscription, a Protocol Error ([MQTT-3.8.3-4])
 - `TestBroker` answers a SUBSCRIBE or UNSUBSCRIBE without a Topic Filter, or with a Subscription Identifier twice or of 0, with 0x82 Protocol Error instead of 0x81 ([MQTT-3.8.3-2], [MQTT-3.10.3-2], §3.8.2.1.2)
 - A protocol-error DISCONNECT goes out with its reason also when the connection ends during the flush in front of it, or when the `shutdown()` budget runs out while the read task's request for it still waits, so the broker logs the error (and publishes the Will) instead of seeing an abrupt close or a Normal Disconnection. A SUBACK or UNSUBACK the client cannot accept no longer drops the PUBACKs queued behind it, which left an acknowledged publish to be resent or failed
+- Publishes the previous connection never sent go out in writes of at most about 1 MiB when the new broker's window takes them all, instead of all in one buffer; and a `shutdown()` that cuts their resend short fails those the new broker's Maximum QoS or Retain Available rule out, instead of sending them in the drain ([MQTT-3.2.2-11], [MQTT-3.2.2-14])
 - A `PublishWindow::push` or `wait_one` that is cancelled (a timeout, a `select!`) while it waits keeps the publish it waited on in the window, instead of dropping it so that `drain()` reported success without it
 
 ## [0.5.3] - 2026-11-30

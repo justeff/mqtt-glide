@@ -3125,6 +3125,134 @@ async fn a_handoff_wait_between_two_pings_is_no_dead_broker() {
     broker.abort();
 }
 
+/// A carry for [`resend_carried`] tests.
+fn carry_with(unacked: Vec<CarriedPublish>, unsent: Vec<PendingOutboundPublish>) -> SessionCarry {
+    Arc::new(std::sync::Mutex::new(Carry {
+        unacked,
+        unsent: unsent.into(),
+        ..Carry::default()
+    }))
+}
+
+fn message_of(len: usize) -> PublishMessage {
+    PublishMessage {
+        topic: ByteString::from_static("t"),
+        payload: Bytes::from(vec![b'x'; len]),
+        properties: Default::default(),
+    }
+}
+
+/// Publishes the last connection never sent go out in writes of about 1 MiB when the new
+/// broker's window takes them all, not in one buffer as large as all of them.
+#[tokio::test]
+async fn unsent_publishes_replayed_on_a_new_connection_go_out_in_bounded_writes() {
+    let unsent = (0..3)
+        .map(|_| {
+            let (reply, ticket) = publish_reply(true);
+            std::mem::forget(ticket);
+            PendingOutboundPublish {
+                message: message_of(600 * 1024),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                reply,
+            }
+        })
+        .collect();
+    let mut publish_waiters = PublishWaiters::with_carry(Some(carry_with(Vec::new(), unsent)), true);
+    let mut inflight = InflightPots::new(nonzero!(16u16));
+    let largest = Arc::new(AtomicUsize::new(0));
+    let writer = LargestWrite {
+        inner: tokio::io::sink(),
+        largest: Arc::clone(&largest),
+    };
+    let mut framed = FramedWrite::new(writer, V5Codec::with_max_packet_size(0));
+    let limits = BrokerPublishLimits {
+        max_qos: QoS::AtLeastOnce,
+        retain_available: true,
+    };
+
+    resend_carried(
+        &mut framed,
+        &mut inflight,
+        &mut publish_waiters,
+        limits,
+        FlushAbort::Graceful,
+    )
+    .await
+    .expect("resend");
+    let largest = largest.load(Ordering::Relaxed);
+    assert!(largest > 0 && largest < 3 * 600 * 1024, "one write of {largest} bytes");
+}
+
+/// `shutdown()` cuts the resend of carried publishes short on a socket that does not drain:
+/// what is left, resent or never sent, is checked against the new broker's limits before it
+/// waits for the drain, so a retained publish to a broker that withdrew Retain fails instead
+/// of being sent.
+#[tokio::test(start_paused = true)]
+async fn carried_publishes_left_by_a_shutdown_are_checked_against_the_broker() {
+    let (first, _first_ticket) = publish_reply(true);
+    let (retained, retained_ticket) = publish_reply(true);
+    let unacked = vec![
+        CarriedPublish {
+            packet_id: nonzero!(1u16),
+            message: message_of(20 * 1024),
+            retain: false,
+            reply: first,
+            expiry: None,
+            seq: 0,
+            refusals: 0,
+        },
+        CarriedPublish {
+            packet_id: nonzero!(2u16),
+            message: message_of(16),
+            retain: true,
+            reply: retained,
+            expiry: None,
+            seq: 1,
+            refusals: 0,
+        },
+    ];
+    let (unsent_retained, unsent_ticket) = publish_reply(true);
+    let unsent = vec![PendingOutboundPublish {
+        message: message_of(16),
+        qos: QoS::AtLeastOnce,
+        retain: true,
+        reply: unsent_retained,
+    }];
+    let mut publish_waiters = PublishWaiters::with_carry(Some(carry_with(unacked, unsent)), true);
+    let mut inflight = InflightPots::new(nonzero!(16u16));
+    let writer = OpensLater {
+        open_at: Box::pin(tokio::time::sleep(Duration::from_secs(3600))),
+        written: Arc::default(),
+    };
+    let mut framed = FramedWrite::new(writer, V5Codec::with_max_packet_size(0));
+    let (cancel, shutdown_notify) = (StopSignal::new(), StopSignal::new());
+    shutdown_notify.cancel();
+    let blocked_progress = AtomicU32::new(0);
+    let flush_abort = FlushAbort::Hot {
+        cancel: &cancel,
+        shutdown_notify: &shutdown_notify,
+        stall_limit: None,
+        socket_written: None,
+        blocked_progress: &blocked_progress,
+    };
+    let limits = BrokerPublishLimits {
+        max_qos: QoS::AtLeastOnce,
+        retain_available: false,
+    };
+
+    let resent = resend_carried(&mut framed, &mut inflight, &mut publish_waiters, limits, flush_abort).await;
+    assert_eq!(resent, Err(WriteOutcome::Shutdown));
+    assert!(
+        publish_waiters.resend_parked.is_empty() && publish_waiters.parked.is_empty(),
+        "nothing left to send"
+    );
+    for ticket in [retained_ticket, unsent_ticket] {
+        let mut rx = ticket.rx;
+        assert!(matches!(rx.try_recv(), Ok(Err(_))), "the retained publish failed");
+    }
+}
+
 /// A flush that stops because the task used up its cooperative budget found no full socket: it
 /// is no sign of a live broker, and counting it kept the watchdogs from ever firing under load.
 #[tokio::test]
