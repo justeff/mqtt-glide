@@ -5,7 +5,6 @@ use std::num::NonZeroUsize;
 
 use crate::ack::{PublishError, PublishResponse};
 use crate::client::{MqttClient, PublishCompletion};
-use crate::error::ClientError;
 use crate::publish::Publish;
 
 /// Bounded in-flight window over [`MqttClient::start_publish`](crate::MqttClient::start_publish).
@@ -83,8 +82,8 @@ impl<'a> PublishWindow<'a> {
     /// Enqueues one PUBLISH, waiting on the oldest in-flight completion when the window is full.
     ///
     /// Accepts a [`Publish`] (or a [`PublishMessage`](crate::PublishMessage) as QoS 0).
-    /// Errors from the oldest completion surface here; QoS 2 → [`ClientError::Invalid`];
-    /// no command-channel room within the ack timeout → [`ClientError::Backpressure`].
+    /// Errors from the oldest completion surface here; QoS 2 → [`ClientError::Invalid`](crate::ClientError::Invalid);
+    /// no command-channel room within the ack timeout → [`ClientError::Backpressure`](crate::ClientError::Backpressure).
     ///
     /// On an error, `publish` was not enqueued. The error's
     /// [`delivery`](crate::PublishError::delivery) describes the publish that failed, which
@@ -102,20 +101,25 @@ impl<'a> PublishWindow<'a> {
         Ok(())
     }
 
-    /// Awaits and removes the oldest in-flight completion.
+    /// Awaits and removes the oldest in-flight completion: `None` when the window is empty.
     ///
-    /// Returns [`ClientError::Invalid`] when the window is empty. Cancel safe: a dropped wait
-    /// leaves the completion in the window.
-    pub async fn wait_one(&mut self) -> Result<PublishResponse, PublishError> {
-        let Some(completion) = self.in_flight.front_mut() else {
-            return Err(PublishError::not_sent(ClientError::Invalid(
-                "publish window wait_one called with no in-flight publishes".into(),
-            )));
-        };
+    /// ```no_run
+    /// # async fn demo(mut window: mqtt_glide::PublishWindow<'_>) {
+    /// while let Some(result) = window.wait_one().await {
+    ///     if let Err(error) = result {
+    ///         eprintln!("publish failed: {error} ({:?})", error.delivery);
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// Cancel safe: a dropped wait leaves the completion in the window.
+    pub async fn wait_one(&mut self) -> Option<Result<PublishResponse, PublishError>> {
+        let completion = self.in_flight.front_mut()?;
         // Popped only once answered: a dropped wait leaves the publish in the window.
         let result = completion.wait_in_place().await;
         self.in_flight.pop_front();
-        result
+        Some(result)
     }
 
     /// Awaits all remaining in-flight completions (FIFO). Consumes the window.
@@ -123,15 +127,17 @@ impl<'a> PublishWindow<'a> {
     /// Stops at the first error; remaining completions are dropped (enqueued publishes continue
     /// in the driver), so the error says nothing about the publishes after the failed one.
     pub async fn drain(mut self) -> Result<(), PublishError> {
-        while !self.in_flight.is_empty() {
-            self.wait_one().await?;
+        while let Some(result) = self.wait_one().await {
+            result?;
         }
         Ok(())
     }
 
     async fn ensure_slot(&mut self) -> Result<(), PublishError> {
         while self.in_flight.len() >= self.capacity {
-            self.wait_one().await?;
+            if let Some(result) = self.wait_one().await {
+                result?;
+            }
         }
         Ok(())
     }
@@ -230,6 +236,9 @@ mod tests {
         pipe.push(crate::PublishMessage::new("t/raw", "a")).await.expect("push");
         assert_eq!(pipe.len(), 1);
         assert!(!pipe.is_empty());
+        let first = pipe.wait_one().await.expect("one in flight");
+        assert!(first.is_ok(), "{first:?}");
+        assert!(pipe.wait_one().await.is_none(), "the window is empty");
         pipe.drain().await.expect("drain");
 
         client.shutdown().await;
