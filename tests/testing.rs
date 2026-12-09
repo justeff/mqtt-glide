@@ -2150,7 +2150,10 @@ async fn subscription_identifiers_are_not_offered() {
     let broker = TestBroker::start().await.expect("broker");
     let (app, _rx) = client(&broker.url(), "app").await;
     let refused = app
-        .subscribe_with_id(7, [("tagged/#", QoS::AtMostOnce)])
+        .subscribe_with_id(
+            std::num::NonZeroU32::new(7).expect("id"),
+            [("tagged/#", QoS::AtMostOnce)],
+        )
         .await
         .expect_err("not offered");
     assert!(matches!(refused, ClientError::Invalid(_)), "{refused:?}");

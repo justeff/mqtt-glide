@@ -815,11 +815,17 @@ async fn mosquitto_subscription_identifiers_tag_deliveries() {
     let mut c = connected(ConnectOptions::new(tcp_url(port)), NoReconnect, 16).await;
 
     c.client
-        .subscribe_with_id(11, [("subid/#", QoS::AtLeastOnce)])
+        .subscribe_with_id(
+            std::num::NonZeroU32::new(11).expect("id"),
+            [("subid/#", QoS::AtLeastOnce)],
+        )
         .await
         .expect("subscribe id 11");
     c.client
-        .subscribe_with_id(22, [("subid/+/alarm", QoS::AtLeastOnce)])
+        .subscribe_with_id(
+            std::num::NonZeroU32::new(22).expect("id"),
+            [("subid/+/alarm", QoS::AtLeastOnce)],
+        )
         .await
         .expect("subscribe id 22");
     c.client

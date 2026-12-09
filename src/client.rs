@@ -1,6 +1,7 @@
 //! [`MqttClient`] handle and [`connect`] entry point.
 
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -1135,37 +1136,47 @@ impl MqttClient {
     /// covers all `filters` of the call. The identifier survives reconnects (restored
     /// subscriptions keep it).
     ///
-    /// `id` must be in `1..=268_435_455`; a broker that announced no support for
-    /// identifiers (CONNACK) makes this fail with [`ClientError::Invalid`].
+    /// `id` is at most 268 435 455 (the largest Variable Byte Integer); a larger one, or a
+    /// broker that announced no support for identifiers (CONNACK), makes this fail with
+    /// [`ClientError::Invalid`]. It has the type of the identifiers on inbound messages, so the
+    /// same constant matches them.
     ///
     /// # Examples
     ///
     /// ```no_run
-    /// use mqtt_glide::QoS;
+    /// use std::num::NonZeroU32;
+    ///
+    /// use mqtt_glide::{InboundMessage, QoS};
+    ///
+    /// const ALERTS: NonZeroU32 = NonZeroU32::new(1).unwrap();
     ///
     /// # async fn demo(client: mqtt_glide::MqttClient) -> Result<(), mqtt_glide::ClientError> {
-    /// const ALERTS: u32 = 1;
     /// client.subscribe_with_id(ALERTS, [("site/+/alarm", QoS::AtLeastOnce)]).await?;
     /// # Ok(())
     /// # }
+    /// fn is_alert(message: &InboundMessage) -> bool {
+    ///     message.subscription_ids.contains(&ALERTS)
+    /// }
     /// ```
     pub async fn subscribe_with_id(
         &self,
-        id: u32,
+        id: NonZeroU32,
         filters: impl IntoIterator<Item = impl Into<Subscription>>,
     ) -> Result<SubscribeResponse, ClientError> {
         /// Largest Variable Byte Integer (§1.5.5), the identifier's wire type.
         const MAX_SUBSCRIPTION_ID: u32 = 268_435_455;
-        let id = std::num::NonZeroU32::new(id)
-            .filter(|id| id.get() <= MAX_SUBSCRIPTION_ID)
-            .ok_or_else(|| ClientError::Invalid(detail!("Subscription Identifier {id} not in 1..=268435455")))?;
+        if id.get() > MAX_SUBSCRIPTION_ID {
+            return Err(ClientError::Invalid(detail!(
+                "Subscription Identifier {id} above 268435455"
+            )));
+        }
         self.subscribe_inner(filters, Some(id)).await
     }
 
     async fn subscribe_inner(
         &self,
         filters: impl IntoIterator<Item = impl Into<Subscription>>,
-        id: Option<std::num::NonZeroU32>,
+        id: Option<NonZeroU32>,
     ) -> Result<SubscribeResponse, ClientError> {
         let filters: Vec<_> = filters
             .into_iter()
@@ -4065,14 +4076,10 @@ mod tests {
         let (client, rx, run) = start(options_for(port)).await;
 
         client
-            .subscribe_with_id(7, [("plant/+/alarm", QoS::AtMostOnce)])
+            .subscribe_with_id(NonZeroU32::new(7).expect("id"), [("plant/+/alarm", QoS::AtMostOnce)])
             .await
             .expect("subscribe with id");
-        assert_eq!(
-            *seen_id.lock().await,
-            std::num::NonZeroU32::new(7),
-            "SUBSCRIBE carries the id"
-        );
+        assert_eq!(*seen_id.lock().await, NonZeroU32::new(7), "SUBSCRIBE carries the id");
         let message = timeout(Duration::from_secs(2), rx.recv_async())
             .await
             .expect("delivery")
@@ -4080,9 +4087,9 @@ mod tests {
         let ids: Vec<u32> = message.subscription_ids.iter().map(|id| id.get()).collect();
         assert_eq!(ids, [7, 9], "every matching subscription's id, in wire order");
 
-        for bad in [0, 268_435_456] {
+        for bad in [268_435_456, u32::MAX] {
             let err = client
-                .subscribe_with_id(bad, [("x/#", QoS::AtMostOnce)])
+                .subscribe_with_id(NonZeroU32::new(bad).expect("id"), [("x/#", QoS::AtMostOnce)])
                 .await
                 .expect_err("out-of-range id");
             assert!(matches!(err, ClientError::Invalid(_)), "{bad}: {err:?}");
@@ -4119,7 +4126,7 @@ mod tests {
         let (client, _rx, run) = start(client_options(port)).await;
 
         let err = client
-            .subscribe_with_id(3, [("a/#", QoS::AtMostOnce)])
+            .subscribe_with_id(NonZeroU32::new(3).expect("id"), [("a/#", QoS::AtMostOnce)])
             .await
             .expect_err("unsupported");
         assert!(matches!(err, ClientError::Invalid(_)), "{err:?}");
@@ -4171,11 +4178,11 @@ mod tests {
         let (client, _rx, run) = start_with(options_for(port), ImmediateReconnect).await;
 
         client
-            .subscribe_with_id(1, [("a/#", QoS::AtMostOnce)])
+            .subscribe_with_id(NonZeroU32::MIN, [("a/#", QoS::AtMostOnce)])
             .await
             .expect("id 1");
         client
-            .subscribe_with_id(2, [("b/#", QoS::AtMostOnce)])
+            .subscribe_with_id(NonZeroU32::new(2).expect("id"), [("b/#", QoS::AtMostOnce)])
             .await
             .expect("id 2");
         client.subscribe([("c/#", QoS::AtMostOnce)]).await.expect("no id");
