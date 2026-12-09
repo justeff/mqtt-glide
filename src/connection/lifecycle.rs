@@ -26,7 +26,11 @@ pub enum SessionPhase {
     /// On a reconnect where the broker holds no session (Clean Start, or no Session
     /// Present), this is published once the broker answered every previously granted
     /// subscription, granted or refused; inbound messages, publishes and requests flow before
-    /// that. One the broker refused is listed in
+    /// that, and a message published then can miss the application's own filters that are not
+    /// back yet. Each [`MqttClient::subscribe`](crate::MqttClient::subscribe) call is repeated
+    /// as its own SUBSCRIBE, so a broker that caps the filters per SUBSCRIBE (AWS IoT Core: 8)
+    /// takes the restore as it took the original; up to ten wait for their SUBACK at once.
+    /// One the broker refused is listed in
     /// [`MqttClient::refused_subscriptions`](crate::MqttClient::refused_subscriptions) and
     /// retried on this connection. A resumed session keeps the broker's subscriptions as
     /// they are, except those a connection lost while restoring left unanswered: it asks for

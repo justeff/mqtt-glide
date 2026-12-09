@@ -1,9 +1,8 @@
 //! TLS connect via `mqtts://`: the OS trust store by default, or a [`TlsConfig`] with a
 //! private CA, a client certificate (mutual TLS) and ALPN.
 //!
-//! Raise `connect_timeout` for slower TLS dials; `ack_timeout` is shown at the default (5s). It
-//! bounds the wait for PUBACK / SUBACK / UNSUBACK and for room in the command channel, not
-//! waits on your own channels.
+//! `connect_timeout` covers the TCP dial, the TLS handshake and the `CONNACK`; raise it for slow
+//! links.
 //!
 //! Without further settings the broker certificate **MUST** chain to the OS trust store. On
 //! `test.mosquitto.org`, port **8886** has a Let's Encrypt certificate:
@@ -42,11 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let client = ClientBuilder::new(&broker)?
-        .options(|o| {
-            o.tls(tls)
-                .connect_timeout(Duration::from_secs(10))
-                .ack_timeout(Duration::from_secs(5))
-        })
+        .options(|o| o.tls(tls).connect_timeout(Duration::from_secs(10)))
         .discard_inbound()
         .connect()
         .await?;

@@ -148,7 +148,7 @@ impl TlsConfig {
     /// `chain_pem` holds the client certificate first, then any intermediates. `key_pem`
     /// holds its private key as PKCS#8 (`PRIVATE KEY`), PKCS#1 (`RSA PRIVATE KEY`) or SEC1
     /// (`EC PRIVATE KEY`). The configuration's copy of the key is wiped from memory when its
-    /// last clone is dropped.
+    /// last clone is dropped, and `Debug` never shows it.
     pub fn client_auth_pem(
         mut self,
         chain_pem: impl AsRef<[u8]>,

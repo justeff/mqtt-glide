@@ -217,7 +217,12 @@ impl<H> ClientBuilder<H> {
     ///
     /// Pass a stable string (for example `"sensors-edge-01"`) when you need session resume
     /// across process restarts. Validation matches [`ClientId::try_new`]. When unset,
-    /// [`ClientId::from_prefix`]`("glide")` is minted at connect time.
+    /// [`ClientId::from_prefix`]`("glide")` is minted at connect time and kept for the reconnects
+    /// of this client.
+    ///
+    /// Two processes must not share an ID: the broker hands the session to whichever connected
+    /// last and ends the other connection with 0x8E Session taken over. During a rolling update,
+    /// give each instance its own ID (with a short session expiry) to avoid the takeover.
     ///
     /// # Errors
     ///

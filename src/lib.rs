@@ -1,11 +1,71 @@
-//! MQTT 5 Tokio client.
+//! An MQTT 5 client for Tokio: connect once, keep a cloneable [`MqttClient`] handle, and publish
+//! and receive from your own tasks. A spawned driver owns the socket, keep-alive and
+//! reconnects; there is no event loop to poll. Inbound QoS 1 messages are acknowledged only
+//! after the [`InboundSink`] you provide has accepted them.
 //!
-//! Application-facing types live at the crate root; the wire codec (packet types, framing,
-//! encode helpers) is internal. Connection options, error
-//! types, credential/reconnect hooks, and the [`connect`] entry point define the
-//! public application contract. For a higher-level connect path with defaults, see
-//! [`ClientBuilder`]. Session I/O is driven by [`Connection::run`], backed by the
-//! internal connection read/write loops.
+//! ```no_run
+//! use mqtt_glide::{ClientBuilder, InboundMessage, QoS};
+//!
+//! # async fn demo() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+//! let (tx, mut rx) = tokio::sync::mpsc::channel::<InboundMessage>(1024);
+//! let client = ClientBuilder::new("mqtt://127.0.0.1:1883")?
+//!     .inbound_sink(tx)
+//!     .connect()
+//!     .await?;
+//!
+//! client.subscribe([("sensors/+/temp", QoS::AtLeastOnce)]).await?;
+//! client.publish("sensors/room1/temp", "22.5").qos(QoS::AtLeastOnce).await?;
+//!
+//! while let Some(msg) = rx.recv().await {
+//!     println!("{}: {} bytes", msg.topic, msg.payload.len());
+//! }
+//! client.shutdown().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Where to find what
+//!
+//! - **Connecting:** [`ClientBuilder`] with [`ConnectOptions`] for every setting, and
+//!   [`TlsConfig`] for a private CA or client certificates. [`connect`] and
+//!   [`Connection::run`] are the lower-level path the builder uses.
+//! - **Publishing:** [`MqttClient::publish`] for one message, [`MqttClient::publish_window`]
+//!   or [`MqttClient::publish_batch`] for many in flight, [`MqttClient::start_publish`] with
+//!   [`PublishCompletion`] for your own windowing. The result is a [`PublishResponse`] or a
+//!   [`PublishError`] that says whether the broker can have the message.
+//! - **Receiving:** [`ClientBuilder::inbound_sink`] (a channel), [`ClientBuilder::on_inbound`]
+//!   (a closure on the read task) or [`ClientBuilder::discard_inbound`]; each delivery is an
+//!   [`InboundMessage`]. [`MqttClient::subscribe`] answers with a reason code per filter.
+//! - **Request / response:** [`MqttClient::requester`], and [`Publish::reply_to`] on the
+//!   answering side.
+//! - **Connection state:** [`MqttClient::session_phase`], [`MqttClient::is_connected`],
+//!   [`MqttClient::refused_subscriptions`], or a [`LifecycleHook`].
+//! - **Hooks:** [`CredentialsProvider`], [`Authenticator`] (enhanced authentication),
+//!   [`ReconnectPolicy`] with [`StandardReconnectPolicy`] as the default.
+//! - **Shutdown:** [`MqttClient::shutdown`] drains, then sends DISCONNECT.
+//! - **Errors:** a call fails with a [`ClientError`]; why a connection ended is a
+//!   [`ConnectionOutcome`].
+//!
+//! # Flow control
+//!
+//! Three limits, only two of them yours to set:
+//!
+//! - **Command channel** ([`ConnectOptions::command_channel_capacity`], 32): commands queued
+//!   for the write task. When it is full, awaited calls wait up to
+//!   [`ConnectOptions::ack_timeout`] for room, then fail with [`ClientError::Backpressure`];
+//!   [`MqttClient::try_start_publish`] fails at once. Set it to at least the number of
+//!   publishes you keep in flight.
+//! - **Receive Maximum** ([`ConnectOptions::receive_maximum`], 256): how many inbound QoS 1
+//!   messages the broker may leave unacknowledged. The `PUBACK` follows your sink, so inbound
+//!   QoS 1 throughput is at most this window per round trip. Raise it for a distant broker,
+//!   lower it for shared subscriptions with slow members. Memory is bounded by the sink and
+//!   [`ConnectOptions::max_packet_size`], not by this window.
+//! - **Outbound inflight:** the broker's Receive Maximum from CONNACK. Publishes beyond it
+//!   wait in order and go out as `PUBACK`s free slots. How many you keep in flight is up to
+//!   you; [`PublishWindow`] keeps a fixed number.
+//!
+//! A slow sink slows down reading only: the write task keeps sending `PINGREQ` and your
+//! publishes, and the keep-alive watchdog does not count the wait against the broker.
 //!
 //! # TLS crypto provider
 //!
@@ -36,7 +96,7 @@
 //! `__` (`__internals`, `__bench`) are not: they exist for the crate's own tests, benches and
 //! fuzz target, and what they expose can change or disappear in any release.
 //!
-//! Crate overview: see the [repository README](https://github.com/justeff/mqtt-glide).
+//! Introduction, examples and benchmarks: the [repository README](https://github.com/justeff/mqtt-glide).
 //! Spec coverage: `CONFORMANCE.md` in the repository.
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/justeff/mqtt-glide/main/assets/icon.svg",

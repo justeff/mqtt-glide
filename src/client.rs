@@ -154,7 +154,8 @@ pub trait CredentialsProvider: Send + Sync {
     /// Default is a no-op so static-password providers can omit this method.
     /// The driver calls this when the broker refuses the client with
     /// [`AuthError::NotAuthorized`], in a CONNACK or a DISCONNECT (never for a refused
-    /// subscription, never for [`AuthError::Provider`]). It waits for it no longer than
+    /// subscription, never for [`AuthError::Provider`]). Brokers also disconnect with 0x87 for
+    /// an ACL violation with credentials that are fine, so this runs then too. It waits for it no longer than
     /// [`ConnectOptions::connect_timeout`], then reconnects without it.
     fn invalidate(&self) -> impl Future<Output = ()> + Send {
         async {}
@@ -636,6 +637,8 @@ impl MqttClient {
     /// ```
     ///
     /// A refusal of [`Self::subscribe`] itself is not listed: that answer goes to the caller.
+    /// Only a broker that does not answer a restoring SUBSCRIBE at all within
+    /// [`ConnectOptions::ack_timeout`] makes the client reconnect.
     pub fn refused_subscriptions(&self) -> watch::Receiver<Vec<crate::RefusedSubscription>> {
         self.refused.clone()
     }
@@ -652,6 +655,36 @@ impl MqttClient {
     /// inbound sink does not count, so with a stalled consumer or a socket that takes nothing
     /// the call is not bounded in wall-clock time. When it must finish by a token's expiry, wrap it in your
     /// own timeout.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use bytes::Bytes;
+    /// # use mqtt_glide::{AuthError, AuthExchange, Authenticator};
+    /// # struct Scram;
+    /// # struct ScramExchange;
+    /// # impl Authenticator for Scram {
+    /// #     type Exchange = ScramExchange;
+    /// #     fn method(&self) -> &str { "SCRAM-SHA-256" }
+    /// #     async fn start(&self) -> Result<(ScramExchange, Option<Bytes>), AuthError> { Ok((ScramExchange, None)) }
+    /// # }
+    /// # impl AuthExchange for ScramExchange {
+    /// #     async fn respond(&mut self, _: Option<Bytes>) -> Result<Option<Bytes>, AuthError> { Ok(None) }
+    /// # }
+    /// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+    /// use mqtt_glide::ClientBuilder;
+    ///
+    /// let client = ClientBuilder::new("mqtts://broker.internal:8883")?
+    ///     .authenticator(Scram)
+    ///     .discard_inbound()
+    ///     .connect()
+    ///     .await?;
+    ///
+    /// // Later, for example before a token runs out: a fresh exchange on the open connection.
+    /// client.reauthenticate().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
@@ -718,6 +751,11 @@ impl MqttClient {
     /// crate does not pick a metrics system; export the fields to whichever the application
     /// uses. Errors the caller already sees (a publish ack timeout, backpressure) are not
     /// counted here.
+    ///
+    /// Counting costs a relaxed load and store per event, on a counter only the task that
+    /// owns it writes: no lock, no read-modify-write, no cache line shared with other
+    /// connections. An interleaved comparison with the feature on and off found no difference
+    /// beyond the run-to-run spread.
     ///
     /// # Examples
     ///
@@ -842,7 +880,10 @@ impl MqttClient {
     /// Defaults: QoS 0, retain `false`, no properties. Awaiting waits for room in the
     /// command channel, then for completion — encoded into the write buffer for QoS 0
     /// (not necessarily flushed or broker-received), the matching `PUBACK` for QoS 1.
-    /// QoS 1 publishes beyond the broker's Receive Maximum wait for a free slot.
+    /// QoS 1 publishes beyond the broker's Receive Maximum wait in order for a free slot, without
+    /// holding up subscribe and unsubscribe; once 32 wait, the command channel fills. Publishes
+    /// still waiting when the connection drops go out on the next one, if their caller still
+    /// waits for them.
     /// Both waits together are bounded by one [`ConnectOptions::ack_timeout`], or the one set
     /// per publish with [`PublishBuilder::ack_timeout`]: [`ClientError::Backpressure`] when it ran
     /// out before there was room, [`ClientError::Timeout`] after. Returns the broker's

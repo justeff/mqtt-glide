@@ -2,7 +2,8 @@
 //!
 //! - [`TestBroker`]: a small in-process MQTT 5 broker on a local port, so code that uses an
 //!   [`MqttClient`](crate::MqttClient) can be tested without a container. It routes publishes
-//!   between its clients, keeps retained messages, publishes Wills (after their Will Delay
+//!   between its clients (wildcards, `$share` groups, No Local, Retain Handling and Retain As
+//!   Published), keeps to each client's Receive Maximum, keeps retained messages, publishes Wills (after their Will Delay
 //!   Interval, unless the client resumes its session first), records everything clients
 //!   publish, and lets a test refuse connections, answer publishes with a chosen PUBACK (or
 //!   reject them, or lose the PUBACKs) or drop every connection. A client that connects with

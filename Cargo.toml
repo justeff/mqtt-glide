@@ -83,6 +83,11 @@ name = "stats"
 path = "tests/stats.rs"
 required-features = ["testing", "stats"]
 
+[[example]]
+name = "testing"
+path = "examples/testing.rs"
+required-features = ["testing"]
+
 [[bench]]
 name = "codec_throughput"
 path = "benches/codec_throughput.rs"

@@ -1,4 +1,4 @@
-//! Fluent publish paths, MQTT 5 properties, `publish_batch`, shared filter, and Will Message.
+//! Fluent publish paths, MQTT 5 properties, `publish_batch`, and Will Message.
 //!
 //! Prefer [`MqttClient::publish`](mqtt_glide::MqttClient::publish) for one-shots.
 //! Use [`Publish::new`](mqtt_glide::Publish::new) when the message is built
@@ -12,13 +12,11 @@
 
 use std::num::NonZeroUsize;
 
-use mqtt_glide::{ClientBuilder, Publish, PublishProperties, QoS, WillMessage, shared_filter};
-use tokio::sync::mpsc;
+use mqtt_glide::{ClientBuilder, Publish, PublishProperties, QoS, WillMessage};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let broker = std::env::var("MQTT_GLIDE_BROKER").unwrap_or_else(|_| "mqtt://127.0.0.1:1883".into());
-    let (tx, _rx) = mpsc::channel(256);
 
     let client = ClientBuilder::new(&broker)?
         // Graceful `shutdown()` → Normal DISCONNECT → broker deletes the Will.
@@ -27,7 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .qos(QoS::AtLeastOnce)
                 .retain(true),
         )
-        .inbound_sink(tx)
+        .discard_inbound()
         .connect()
         .await?;
 
@@ -60,9 +58,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     client
         .publish_batch(batch, NonZeroUsize::new(8).expect("window"))
         .await?;
-
-    let filter = shared_filter("workers", "jobs/inbox")?;
-    client.subscribe([(filter, QoS::AtLeastOnce)]).await?;
 
     client.shutdown().await;
     Ok(())

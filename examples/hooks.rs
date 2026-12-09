@@ -1,7 +1,8 @@
 //! Extension hooks: `CredentialsProvider`, `LifecycleHook`, `StandardReconnectPolicy`.
 //!
 //! - `credentials()` runs before each `CONNECT` (async; return username + password).
-//! - `invalidate()` runs on CONNECT-level `NotAuthorized` only (never SUBACK ACL).
+//! - `invalidate()` runs when the broker refuses the credentials: a `CONNACK` or a `DISCONNECT`
+//!   with `NotAuthorized`, never a refused subscription.
 //! - `on_lifecycle` runs on the driver task for Connected / Disconnected side effects
 //!   (keep it short — prefer the `SessionPhase` watch for readiness checks).
 //! - `StandardReconnectPolicy::backoff` sets the first and the longest reconnect delay.

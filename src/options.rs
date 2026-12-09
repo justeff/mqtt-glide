@@ -33,7 +33,7 @@ pub const DEFAULT_MAX_PACKET_SIZE: NonZeroU32 = nonzero!(1_048_576u32);
 /// Inbound QoS 1 throughput is at most this window per round trip to the broker (256 at 1 ms
 /// is 256 000 msg/s, at 20 ms 12 800 msg/s). It does not bound client memory; the
 /// [`crate::InboundSink`] capacity and [`ConnectOptions::max_packet_size`] do. Kept below the
-/// protocol's 65 535 so one slow member of a shared subscription cannot take a large share of
+/// protocol's default of 65 535 (what applies when CONNECT leaves the property out) so one slow member of a shared subscription cannot take a large share of
 /// the group's messages.
 pub const DEFAULT_RECEIVE_MAXIMUM: NonZeroU16 = nonzero!(256u16);
 
@@ -258,7 +258,8 @@ impl ConnectOptions {
 
     /// Inbound **Topic Alias Maximum** advertised in CONNECT: how many Topic Aliases the
     /// broker may use towards this client (§3.1.2.11.5). Default 0 (none). Aliases are
-    /// resolved before delivery, so the application always sees the full topic.
+    /// resolved before delivery, so the application always sees the full topic. Aliases belong
+    /// to one connection and start over after a reconnect.
     pub fn topic_alias_maximum(mut self, maximum: u16) -> Self {
         self.topic_alias_maximum = maximum;
         self
@@ -266,7 +267,8 @@ impl ConnectOptions {
 
     /// Outbound Topic Aliases this client uses at most, further capped by the broker's
     /// CONNACK Topic Alias Maximum. Default 0 (off). The least recently used topic is
-    /// rebound when all are taken; worth it for long topics published often.
+    /// rebound when all are taken; worth it for long topics published often. Aliases belong to
+    /// one connection and start over after a reconnect.
     pub fn outbound_topic_aliases(mut self, count: u16) -> Self {
         self.outbound_topic_aliases = count;
         self
@@ -356,6 +358,13 @@ impl ConnectOptions {
 
     /// Sets the MQTT Keep Alive in seconds (§3.1.2.10); `0` turns it off. With Keep Alive off a
     /// dead network path is not noticed; [`Self::tcp_keepalive`] can still notice it.
+    ///
+    /// A PINGRESP still missing one Keep Alive after its PINGREQ ends the connection as
+    /// [`TransportError::Unresponsive`](crate::TransportError::Unresponsive), unless the client
+    /// held things up itself: it waited for room in a full inbound sink, or a full socket kept
+    /// draining. Bytes the kernel accepted but has not sent are invisible to the client: if such
+    /// a burst takes longer than Keep Alive (or [`Self::ack_stall_timeout`], for a QoS 1 publish)
+    /// to go out, set a longer one or a smaller [`Self::tcp_send_buffer_size`].
     pub fn keep_alive(mut self, seconds: u16) -> Self {
         self.keep_alive = seconds;
         self
@@ -391,6 +400,16 @@ impl ConnectOptions {
     /// [`Self::client_id`]: a set one across
     /// process restarts, one the broker assigned for the life of the driver. Some brokers
     /// (EMQX) refuse a CONNECT with neither (0x85).
+    ///
+    /// A resent publish carries what is left of its Message Expiry Interval, at least 1 s. With
+    /// Clean Start, or when the CONNACK says the broker kept no session, a QoS 1 publish that was
+    /// sent but not acknowledged fails with [`ClientError::ConnectionLost`](crate::ClientError::ConnectionLost)
+    /// instead. Publishes not yet sent (queued, or waiting for the broker's Receive Maximum) go
+    /// out on the next connection either way.
+    ///
+    /// A resumed session also keeps subscriptions the application no longer makes, for example
+    /// after an upgrade dropped one: unsubscribe the old filters, or connect once with Clean
+    /// Start to discard the session.
     pub fn clean_start(mut self, clean_start: bool) -> Self {
         self.clean_start = clean_start;
         self

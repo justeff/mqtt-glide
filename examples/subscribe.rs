@@ -1,6 +1,7 @@
 //! Subscribe and receive via `inbound_sink` (enqueue-before-ack).
 //!
-//! Shows [`Subscription`] options, a bounded receive loop, `unsubscribe`, and `shutdown`.
+//! Shows [`Subscription`] options, a shared subscription, a bounded receive, `unsubscribe`, and
+//! `shutdown`.
 //! Inbound QoS 1 is `PUBACK`ed only after the mpsc sink accepts the message.
 //! For tiny sync work on the read task, see [`on_inbound.rs`](on_inbound.rs).
 //!
@@ -10,7 +11,7 @@
 
 use std::time::Duration;
 
-use mqtt_glide::{ClientBuilder, QoS, Subscription};
+use mqtt_glide::{ClientBuilder, QoS, Subscription, shared_filter};
 use tokio::sync::mpsc;
 
 #[tokio::main(flavor = "current_thread")]
@@ -21,11 +22,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = ClientBuilder::new(&broker)?.inbound_sink(tx).connect().await?;
 
     let filter = "demo/glide/subscribe";
+    // Every client in the group "workers" gets its share of the jobs, none gets all of them.
+    let jobs = shared_filter("workers", "demo/glide/jobs")?;
     let response = client
         .subscribe([
             // Tuple form still works; Subscription adds No Local / retain options.
             Subscription::new(filter, QoS::AtLeastOnce).retain_as_published(true),
             Subscription::new("demo/glide/cmd", QoS::AtLeastOnce).no_local(true),
+            Subscription::new(jobs.as_str(), QoS::AtLeastOnce),
         ])
         .await?;
     // Per-filter SUBACK reason codes (the response also carries the broker's Reason String and
@@ -42,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("inbound sink closed")?;
     println!("{} => {} bytes", msg.topic, msg.payload.len());
 
-    let unsub = client.unsubscribe([filter, "demo/glide/cmd"]).await?;
+    let unsub = client.unsubscribe([filter, "demo/glide/cmd", jobs.as_str()]).await?;
     println!("UNSUBACK: {unsub:?}");
 
     client.shutdown().await;
