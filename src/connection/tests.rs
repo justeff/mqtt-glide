@@ -822,7 +822,8 @@ async fn inbound_qos1_does_not_puback_before_handoff_accept() {
     let _ = run.await;
 }
 
-/// [MQTT-4.3.2-5] After PUBACK, the same Packet Identifier may identify a new Application Message.
+/// [MQTT-4.3.2-5] After PUBACK, the same Packet Identifier may identify a new Application Message,
+/// whatever its DUP flag.
 /// Each PUBACK repeats the Packet Identifier of its PUBLISH ([MQTT-2.2.1-5], [MQTT-4.3.2-4]).
 #[tokio::test]
 async fn inbound_qos1_same_packet_id_after_puback_is_new_message() {
@@ -858,12 +859,14 @@ async fn inbound_qos1_same_packet_id_after_puback_is_new_message() {
                 Some(Err(_)) | None => return,
             }
         }
-        send_inbound_qos1_publish(
+        // With DUP set: a new message all the same, the flag does not matter ([MQTT-4.3.2-5]).
+        send_inbound_qos1_publish_dup(
             &mut framed_write,
             "in/reuse",
             b"second",
             NonZeroU16::new(7).expect("nz"),
             crate::codec::PublishProperties::default(),
+            true,
         )
         .await;
         let _ = second_tx.send(()).await;

@@ -237,6 +237,10 @@ async fn only_auth_goes_out_before_the_connack() {
                         && answer.auth_data.as_deref() == Some(&b"answer:nonce"[..]) => {}
                 _ => return Err("expected the AUTH answer first"),
             }
+            // Nor after the answer, until the CONNACK.
+            if timeout(super::test_support::QUIET, read.next()).await.is_ok() {
+                return Err("a packet between the AUTH answer and the CONNACK");
+            }
             write.send(connack_with_method(METHOD)).await.map_err(|_| "send")?;
             match timeout(WAIT, read.next()).await {
                 Ok(Some(Ok((DecodedFrame::Publish(publish), _)))) if &*publish.message.topic == "after/connack" => {
