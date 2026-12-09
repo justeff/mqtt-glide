@@ -1,5 +1,7 @@
 use super::acks::{app_error_from_write_outcome, fail_all_waiters};
-use super::commands::{finish_publish_encode_error, validate_subscribe_request, validate_unsubscribe_request};
+use super::commands::{
+    finish_publish_encode_error, send_request, validate_subscribe_request, validate_unsubscribe_request,
+};
 use super::*;
 use crate::codec::PublishAck;
 use crate::codec::{DisconnectReason, PublishAckReason, PublishDelivery, PublishMessage, QoS, V5Codec, encode_publish};
@@ -2773,6 +2775,42 @@ async fn a_queued_puback_completes_its_publish_when_the_budget_runs_out() {
         .await;
     assert_eq!(outcome, WriteOutcome::Shutdown);
     assert!(ticket.rx.await.expect("reply").is_ok(), "the queued PUBACK was dropped");
+}
+
+/// `shutdown()` cutting short the flush of what is buffered ahead of a SUBSCRIBE (PUBACKs the
+/// read task could not flush) leaves the SUBSCRIBE unsent: its caller gets `ShuttingDown`, as
+/// for one still queued, not `ConnectionLost`, which says the broker may have it.
+#[tokio::test(start_paused = true)]
+async fn a_subscribe_shutdown_stopped_in_the_flush_before_it_is_shutting_down() {
+    use crate::codec::{Packet, Subscribe, SubscriptionOptions};
+
+    let writer = OpensLater {
+        open_at: Box::pin(tokio::time::sleep(Duration::from_secs(3600))),
+        written: Arc::default(),
+    };
+    let mut framed = FramedWrite::new(writer, V5Codec::with_max_packet_size(0));
+    framed.write_buffer_mut().extend_from_slice(&[0x40, 0x02, 0x00, 0x07]);
+    let (cancel, shutdown_notify) = (StopSignal::new(), StopSignal::new());
+    shutdown_notify.cancel();
+    let blocked_progress = AtomicU32::new(0);
+    let flush_abort = FlushAbort::Hot {
+        cancel: &cancel,
+        shutdown_notify: &shutdown_notify,
+        stall_limit: None,
+        socket_written: None,
+        blocked_progress: &blocked_progress,
+    };
+    let subscribe = Packet::Subscribe(Subscribe {
+        packet_id: nonzero!(1u16),
+        id: None,
+        user_properties: Vec::new(),
+        topic_filters: vec![(ByteString::from_static("t/s"), SubscriptionOptions::default())],
+    });
+
+    let (error, outcome) = send_request(&mut framed, subscribe, flush_abort).await;
+    assert!(matches!(error, Some(ClientError::ShuttingDown)), "{error:?}");
+    assert_eq!(outcome, Err(WriteOutcome::Shutdown));
+    assert_eq!(framed.write_buffer().len(), 4, "the SUBSCRIBE was not fed");
 }
 
 /// A writer that takes nothing until `open_at`, then everything, keeping a copy.
