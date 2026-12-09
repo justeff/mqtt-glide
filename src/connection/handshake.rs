@@ -1,6 +1,7 @@
 //! CONNECT build, CONNACK apply, TLS mode.
 
 use std::num::NonZeroU16;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -33,7 +34,7 @@ pub struct SessionParams {
     /// absent).
     pub wildcard_subscription_available: bool,
     /// Broker Maximum Packet Size from CONNACK (`None` = unlimited / absent).
-    pub max_packet_size: Option<u32>,
+    pub max_packet_size: Option<NonZeroU32>,
     /// Broker Maximum QoS from CONNACK (`ExactlyOnce` when the property is absent).
     pub max_qos: QoS,
     /// Broker Retain Available from CONNACK (`true` when the property is absent).
@@ -276,7 +277,8 @@ pub(crate) fn apply_connack(
         keep_alive,
         shared_subscription_available: ack.shared_subscription_available,
         wildcard_subscription_available: ack.wildcard_subscription_available,
-        max_packet_size: ack.max_packet_size,
+        // The decoder refuses 0, so `None` only when the property is absent.
+        max_packet_size: ack.max_packet_size.and_then(NonZeroU32::new),
         max_qos: ack.max_qos,
         retain_available: ack.retain_available,
         server_receive_maximum: ack.receive_max,
@@ -662,7 +664,7 @@ mod tests {
         let session = apply_connack(60, 0, "", &ack).expect("success CONNACK");
 
         assert!(!session.shared_subscription_available);
-        assert_eq!(session.max_packet_size, Some(1_048_576));
+        assert_eq!(session.max_packet_size, NonZeroU32::new(1_048_576));
         assert_eq!(session.max_qos, QoS::AtLeastOnce);
         assert!(session.retain_available);
         assert_eq!(session.server_receive_maximum, nonzero!(512u16));

@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DisconnectReasonCode` is `DisconnectReason`; every reason code has `is_success()`, which replaces `SubscribeAckReason::is_granted`
 - `InboundMessage`, `WillMessage` and `InboundTrySendError` are `#[non_exhaustive]`: build the messages with `InboundMessage::new` and `WillMessage::new`
 - `subscribe_with_id` takes a `NonZeroU32`, the type of `InboundMessage::subscription_ids`, so one constant matches both: `subscribe_with_id(1, …)` → `subscribe_with_id(NonZeroU32::MIN, …)`
+- `SessionParams::max_packet_size` is an `Option<NonZeroU32>`, as `ConnectOptions::max_packet_size` takes it
 - `COMMAND_CHANNEL_CAPACITY` is `DEFAULT_COMMAND_CHANNEL_CAPACITY`; it and `DEFAULT_MAX_PACKET_SIZE` are `NonZeroUsize` and `NonZeroU32`
 - `ReconnectPolicy::delay_after` also takes a `&ReconnectContext` (add `_ctx: &ReconnectContext`). `StandardReconnectPolicy` holds no state: `new(delay, max_auth_backoff)` → `backoff(first, max)`, whose delays grow (`backoff(delay, delay)` comes closest to the old fixed delay); `DEFAULT_RECONNECT_DELAY` → `DEFAULT_FIRST_DELAY`
 - `AuthError::NotAuthorized` and `BadAuthenticationMethod` carry the broker's Reason String: match `NotAuthorized { .. }`; an `Authenticator` returns `AuthError::not_authorized()`. 0x8C Bad authentication method is `BadAuthenticationMethod` in a CONNACK (was `ConnectRefused`) and a DISCONNECT (was `NotAuthorized`) and no longer calls `invalidate()`

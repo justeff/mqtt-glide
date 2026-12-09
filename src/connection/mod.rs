@@ -684,7 +684,7 @@ impl<H: InboundSink> Connection<H> {
             .outbound_topic_aliases
             .min(session.server_topic_alias_maximum);
         let max_qos = session.max_qos;
-        let broker_max_packet_size = session.max_packet_size;
+        let broker_max_packet_size = session.max_packet_size.map(std::num::NonZeroU32::get);
         let retain_available = session.retain_available;
         self.inflight.set_publish_capacity(session.server_receive_maximum);
 

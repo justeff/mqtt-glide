@@ -384,7 +384,7 @@ fn protocol_violation(message: &str) -> ConnectionOutcome {
 /// at the client Maximum Packet Size advertised in CONNECT ([MQTT-3.1.2-24]).
 fn apply_session_limits_to_codecs<W>(framed_write: &mut FramedWrite<W, V5Codec>, session: &SessionParams) {
     if let Some(max_packet_size) = session.max_packet_size {
-        framed_write.encoder_mut().set_max_outbound_size(max_packet_size);
+        framed_write.encoder_mut().set_max_outbound_size(max_packet_size.get());
     }
 }
 
