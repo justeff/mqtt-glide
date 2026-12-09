@@ -225,7 +225,9 @@ impl SubscriptionRegistry {
                     reason_string = reason_string.map(|text| &**text),
                     "broker refused to restore a subscription; retrying on this connection"
                 );
-                Some((*reason, reason_string.cloned()))
+                // A copy: the decoded text shares the whole read buffer's allocation, which a
+                // refusal kept for as long as it stands would pin.
+                Some((*reason, reason_string.map(|text| ByteString::from(&**text))))
             };
             changed |= set_refused(&mut self.refused, entry, refused);
         }
@@ -826,6 +828,29 @@ mod tests {
 
     fn filter(name: &str) -> (ByteString, SubscriptionOptions) {
         (ByteString::from(name), SubscriptionOptions::default())
+    }
+
+    /// A remembered refusal keeps its own copy of the Reason String, not a slice of the buffer
+    /// the SUBACK was decoded from.
+    #[test]
+    fn a_remembered_refusal_does_not_pin_the_read_buffer() {
+        let (refused_tx, refused_rx) = watch::channel(Vec::new());
+        let mut registry = SubscriptionRegistry::new(refused_tx);
+        let refused = vec![filter("refused")];
+        registry.upsert(refused.clone());
+        registry.begin_session(true);
+
+        let buffer = bytes::Bytes::from(vec![b'x'; 4096]);
+        let reason_string = ByteString::try_from(buffer.slice(100..103)).expect("utf-8");
+        registry.apply_restore_ack(&refused, &[SubscribeAckReason::NotAuthorized], Some(&reason_string));
+
+        let kept = refused_rx.borrow()[0].reason_string.clone().expect("text");
+        assert_eq!(kept, reason_string);
+        let range = buffer.as_ptr_range();
+        assert!(
+            !range.contains(&kept.as_bytes().as_ptr()),
+            "a copy, not a slice of the buffer"
+        );
     }
 
     /// A session without the broker's state marks every entry unanswered; any answer clears

@@ -114,6 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The HTTP proxy's Basic credentials no longer stay behind in freed memory when the request buffer grows, as `Password` promises
 - A CONNACK with Authentication Data but no Authentication Method is a protocol error also when it refuses the client, instead of being reported as the refusal
 - A broker that keeps sending AUTH challenges during the CONNECT gets 16 answers, as in a re-authentication, then DISCONNECT 0x80 and `AuthError::Provider`, instead of answers until the connect timeout
+- A subscription the broker refused to restore keeps a copy of its Reason String instead of holding on to the read buffer the SUBACK came in
 - A `PublishWindow::push` or `wait_one` that is cancelled (a timeout, a `select!`) while it waits keeps the publish it waited on in the window, instead of dropping it so that `drain()` reported success without it
 
 ## [0.5.3] - 2026-11-30
