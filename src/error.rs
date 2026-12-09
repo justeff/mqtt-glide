@@ -224,8 +224,17 @@ pub enum ClientError {
     /// ack watchdog, as for [`Self::PublishUnanswered`]. Resending it would only repeat that;
     /// the publishes behind it go on.
     /// The broker may still have it ([`Delivery::Unknown`](crate::Delivery::Unknown)).
-    #[error("publish given up: the broker disconnected with {0:?} on the last of three connections it was sent on")]
-    PublishRefusedByDisconnect(crate::codec::DisconnectReason),
+    #[error(
+        "publish given up: the broker disconnected with {reason:?}{} on the last of three connections it was sent on",
+        crate::connection::broker_detail(reason_string.as_deref(), None)
+    )]
+    #[non_exhaustive]
+    PublishRefusedByDisconnect {
+        /// DISCONNECT Reason Code of the last of those connections.
+        reason: crate::codec::DisconnectReason,
+        /// The broker's diagnostic text in that DISCONNECT, if it sent one.
+        reason_string: Option<bytestring::ByteString>,
+    },
     /// A QoS 1 publish of a resumed session was given up: three connections in a row it was
     /// sent on ended while it was the oldest unacknowledged publish, the last of them because
     /// the broker did not acknowledge it within

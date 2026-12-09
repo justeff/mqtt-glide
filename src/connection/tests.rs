@@ -1823,7 +1823,10 @@ async fn a_broker_disconnect_wins_over_the_write_error_it_caused() {
         &mut command_rx,
     )
     .await;
-    assert_eq!(broker_reason, Some(DisconnectReason::SessionTakenOver));
+    assert_eq!(
+        broker_reason.map(|(reason, _)| reason),
+        Some(DisconnectReason::SessionTakenOver)
+    );
     assert!(
         matches!(
             outcome,

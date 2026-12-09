@@ -586,7 +586,11 @@ async fn publish_the_broker_disconnects_on_is_given_up() {
                         };
                         if &*packet.message.topic == "forbidden" {
                             refused_sends.fetch_add(1, Ordering::SeqCst);
-                            session.send_disconnect(DisconnectReason::NotAuthorized).await;
+                            let refusal = mqtt_glide::codec::Disconnect {
+                                reason_string: Some("topic not allowed".into()),
+                                ..mqtt_glide::codec::Disconnect::new(DisconnectReason::NotAuthorized)
+                            };
+                            let _ = session.write.send(Packet::Disconnect(refusal)).await;
                             return;
                         }
                         session.send_puback(packet.meta.packet_id.expect("QoS 1")).await;
@@ -612,9 +616,17 @@ async fn publish_the_broker_disconnects_on_is_given_up() {
     .await
     .expect("given up in time")
     .expect_err("refused");
-    assert_eq!(
-        refused.error,
-        mqtt_glide::ClientError::PublishRefusedByDisconnect(DisconnectReason::NotAuthorized)
+    assert!(
+        matches!(
+            &refused.error,
+            mqtt_glide::ClientError::PublishRefusedByDisconnect {
+                reason: DisconnectReason::NotAuthorized,
+                reason_string: Some(text),
+                ..
+            } if text == "topic not allowed"
+        ),
+        "{:?}",
+        refused.error
     );
     assert_eq!(refused_sends.load(Ordering::SeqCst), 3);
 

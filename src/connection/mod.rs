@@ -286,7 +286,7 @@ impl<H: InboundSink> Connection<H> {
     /// gives it up after [`write::BROKER_REFUSALS_BEFORE_GIVING_UP`] such connections in a row.
     ///
     /// A connection that ends any other way clears the counts: they are for refusals in a row.
-    fn count_broker_refusal(&self, outcome: &ConnectionOutcome, reason: Option<DisconnectReason>) {
+    fn count_broker_refusal(&self, outcome: &ConnectionOutcome, disconnect: Option<BrokerDisconnect>) {
         let mut carry = self
             .session_carry
             .lock()
@@ -298,8 +298,8 @@ impl<H: InboundSink> Connection<H> {
                 ..
             })
         );
-        let give_up_with = match reason.filter(|&reason| refuses_publish(reason)) {
-            Some(reason) => ClientError::PublishRefusedByDisconnect(reason),
+        let give_up_with = match disconnect.filter(|(reason, _)| refuses_publish(*reason)) {
+            Some((reason, reason_string)) => ClientError::PublishRefusedByDisconnect { reason, reason_string },
             None if unanswered => ClientError::PublishUnanswered,
             None => {
                 carry.oldest_on_wire = None;
@@ -1120,7 +1120,7 @@ impl<H: InboundSink> Connection<H> {
     ) -> (
         ConnectionOutcome,
         Option<redirect::ServerRedirect>,
-        Option<DisconnectReason>,
+        Option<BrokerDisconnect>,
     ) {
         tokio::pin!(read_handle);
         let write_handle = async {
@@ -1144,7 +1144,7 @@ impl<H: InboundSink> Connection<H> {
         let redirect_of = |result: &Result<ReadOutcome, tokio::task::JoinError>| match result {
             Ok(ReadOutcome::BrokerDisconnect(disconnect)) => (
                 redirect::ServerRedirect::from_disconnect(disconnect),
-                Some(disconnect.reason_code),
+                Some((disconnect.reason_code, own_text(disconnect.reason_string.as_ref()))),
             ),
             _ => (None, None),
         };
@@ -1378,6 +1378,9 @@ impl Drop for CancelOnDrop {
         }
     }
 }
+
+/// The Reason Code and Reason String of a broker DISCONNECT that ended a session.
+type BrokerDisconnect = (DisconnectReason, Option<ByteString>);
 
 /// DISCONNECT Reason Codes a broker can send because of a PUBLISH it would not take; not
 /// those about the connection as a whole (shutting down, session taken over, keep-alive,
