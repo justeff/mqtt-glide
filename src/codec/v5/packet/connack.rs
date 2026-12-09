@@ -325,6 +325,11 @@ impl ConnectAck {
                 _ => return Err(DecodeError::MalformedPacket("unknown property or reason code")),
             }
         }
+        // §3.2.2.3.18: also in a refusing CONNACK.
+        ensure!(
+            auth_data.is_none() || auth_method.is_some(),
+            DecodeError::ProtocolViolation("Authentication Data without Authentication Method")
+        );
         ensure!(!src.has_remaining(), DecodeError::InvalidLength);
 
         Ok(ConnectAck {
@@ -454,6 +459,16 @@ mod tests {
         let error = ConnectAck::decode(&mut Bytes::from_static(wire)).expect_err("Protocol Error");
         assert!(matches!(error, DecodeError::ProtocolViolation(_)), "{error:?}");
         assert_eq!(error.to_reason_code(), DisconnectReason::ProtocolError);
+    }
+
+    /// §3.2.2.3.18: Authentication Data without Authentication Method is a Protocol Error, in a
+    /// refusing CONNACK as in a successful one.
+    #[test]
+    fn connack_rejects_auth_data_without_auth_method() {
+        // Reason 0x87 Not authorized, properties: Authentication Data "ab".
+        let mut src = Bytes::from_static(&[0x00, 0x87, 0x05, 0x16, 0x00, 0x02, b'a', b'b']);
+        let error = ConnectAck::decode(&mut src).expect_err("protocol error");
+        assert_eq!(error.to_reason_code(), DisconnectReason::ProtocolError, "{error:?}");
     }
 
     #[test]
