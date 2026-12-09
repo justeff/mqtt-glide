@@ -91,6 +91,9 @@ impl<'a> PublishWindow<'a> {
     /// can be an earlier one waited on to make room. Where each message's outcome matters, start
     /// the publishes yourself ([`PublishBuilder::start`](crate::PublishBuilder::start)) and wait
     /// on each completion.
+    ///
+    /// Cancel safe: dropping the future while it waits for room leaves the waited-on publish in
+    /// the window, and `publish` is then not enqueued.
     pub async fn push(&mut self, publish: impl Into<Publish>) -> Result<(), PublishError> {
         let publish = publish.into();
         self.ensure_slot().await?;
@@ -101,14 +104,18 @@ impl<'a> PublishWindow<'a> {
 
     /// Awaits and removes the oldest in-flight completion.
     ///
-    /// Returns [`ClientError::Invalid`] when the window is empty.
+    /// Returns [`ClientError::Invalid`] when the window is empty. Cancel safe: a dropped wait
+    /// leaves the completion in the window.
     pub async fn wait_one(&mut self) -> Result<PublishResponse, PublishError> {
-        let completion = self.in_flight.pop_front().ok_or_else(|| {
-            PublishError::not_sent(ClientError::Invalid(
+        let Some(completion) = self.in_flight.front_mut() else {
+            return Err(PublishError::not_sent(ClientError::Invalid(
                 "publish window wait_one called with no in-flight publishes".into(),
-            ))
-        })?;
-        completion.wait().await
+            )));
+        };
+        // Popped only once answered: a dropped wait leaves the publish in the window.
+        let result = completion.wait_in_place().await;
+        self.in_flight.pop_front();
+        result
     }
 
     /// Awaits all remaining in-flight completions (FIFO). Consumes the window.
@@ -116,8 +123,8 @@ impl<'a> PublishWindow<'a> {
     /// Stops at the first error; remaining completions are dropped (enqueued publishes continue
     /// in the driver), so the error says nothing about the publishes after the failed one.
     pub async fn drain(mut self) -> Result<(), PublishError> {
-        while let Some(completion) = self.in_flight.pop_front() {
-            completion.wait().await?;
+        while !self.in_flight.is_empty() {
+            self.wait_one().await?;
         }
         Ok(())
     }
@@ -248,6 +255,32 @@ mod tests {
         for (i, payload) in frames.iter().enumerate() {
             assert_eq!(&**payload, &[i as u8]);
         }
+
+        client.shutdown().await;
+        let _ = run.await;
+    }
+
+    /// Timing out a push that waits for room must not drop the publish it waited on.
+    #[tokio::test]
+    async fn a_cancelled_push_keeps_the_publish_it_waited_on() {
+        let port = spawn_broker_once(move |mut framed_read, mut framed_write| async move {
+            if !accept_connect_send_connack_with(&mut framed_read, &mut framed_write, ConnectAck::default()).await {
+                return;
+            }
+            // Never answers a PUBLISH.
+            while let Some(Ok(_)) = framed_read.next().await {}
+        })
+        .await;
+        let (client, _rx, run) = start(options_for(port)).await;
+
+        let mut pipe = client.publish_window(NonZeroUsize::new(1).expect("nz"));
+        pipe.push(Publish::new("t/a", "a").qos(QoS::AtLeastOnce))
+            .await
+            .expect("push");
+        let second = Publish::new("t/b", "b").qos(QoS::AtLeastOnce);
+        let pushed = tokio::time::timeout(std::time::Duration::from_millis(50), pipe.push(second)).await;
+        assert!(pushed.is_err(), "the window is full, the push waits");
+        assert_eq!(pipe.len(), 1, "the first publish is still in the window");
 
         client.shutdown().await;
         let _ = run.await;

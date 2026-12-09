@@ -409,27 +409,35 @@ impl PublishCompletion {
     /// publish fails for good (connection given up, session ended, shutdown).
     pub async fn wait_for(self, ack_timeout: Option<Duration>) -> Result<PublishResponse, PublishError> {
         let PublishCompletion {
-            ticket, ack_deadlines, ..
+            mut ticket,
+            ack_deadlines,
+            ..
         } = self;
-        wait_ticket(ticket, ack_timeout, &ack_deadlines).await
+        wait_ticket(&mut ticket, ack_timeout, &ack_deadlines).await
+    }
+
+    /// [`Self::wait`] that leaves the completion in place when the wait is dropped, so a
+    /// cancelled caller can wait on it again ([`PublishWindow`](crate::PublishWindow)).
+    pub(crate) async fn wait_in_place(&mut self) -> Result<PublishResponse, PublishError> {
+        wait_ticket(&mut self.ticket, self.ack_timeout, &self.ack_deadlines).await
     }
 }
 
 /// Waits for a publish's answer, at most `ack_timeout`.
 // Not `async`: hands back the inner future itself, so the hot path keeps one layer.
 #[inline]
-fn wait_ticket(
-    ticket: PublishTicket,
+fn wait_ticket<'a>(
+    ticket: &'a mut PublishTicket,
     ack_timeout: Option<Duration>,
-    ack_deadlines: &AckDeadlines,
-) -> impl Future<Output = Result<PublishResponse, PublishError>> + Send + '_ {
+    ack_deadlines: &'a AckDeadlines,
+) -> impl Future<Output = Result<PublishResponse, PublishError>> + Send + 'a {
     wait_ticket_within(ticket, ack_timeout, ack_timeout, ack_deadlines)
 }
 
 /// [`wait_ticket`] that waits `wait` of the timeout `ack_timeout` (what an earlier wait for
 /// room left of it); a timeout names `ack_timeout`.
 async fn wait_ticket_within(
-    mut ticket: PublishTicket,
+    ticket: &mut PublishTicket,
     ack_timeout: Option<Duration>,
     wait: Option<Duration>,
     ack_deadlines: &AckDeadlines,
@@ -450,7 +458,7 @@ async fn wait_ticket_within(
                     let delivery = match ticket.abandon() {
                         Abandoned::NotWritten => Delivery::NotSent,
                         Abandoned::MaybeWritten => Delivery::Unknown,
-                        Abandoned::Completed(result) => return completed(result, &ticket),
+                        Abandoned::Completed(result) => return completed(result, ticket),
                     };
                     return Err(PublishError {
                         error: ClientError::Timeout(limit),
@@ -462,9 +470,9 @@ async fn wait_ticket_within(
         None => (&mut ticket.rx).await,
     };
     match received {
-        Ok(result) => completed(result, &ticket),
+        Ok(result) => completed(result, ticket),
         // The driver dropped the publish without an answer (its task ended).
-        Err(_closed) => completed(Err(ClientError::Stopped), &ticket),
+        Err(_closed) => completed(Err(ClientError::Stopped), ticket),
     }
 }
 
@@ -933,15 +941,15 @@ impl MqttClient {
         ack_timeout: Option<Duration>,
     ) -> Result<PublishResponse, PublishError> {
         // Flat on purpose: one future layer and a sync `try_send` on the hot path.
-        let (command, ticket) = Self::publish_command(publish).map_err(PublishError::not_sent)?;
+        let (command, mut ticket) = Self::publish_command(publish).map_err(PublishError::not_sent)?;
         if let Some(command) = self.try_send_or_return(command).map_err(PublishError::not_sent)? {
             // One deadline for both waits: the acknowledgement gets what the room left.
             let left = Box::pin(self.wait_for_room(command, ack_timeout))
                 .await
                 .map_err(PublishError::not_sent)?;
-            return wait_ticket_within(ticket, ack_timeout, left, &self.ack_deadlines).await;
+            return wait_ticket_within(&mut ticket, ack_timeout, left, &self.ack_deadlines).await;
         }
-        wait_ticket(ticket, ack_timeout, &self.ack_deadlines).await
+        wait_ticket(&mut ticket, ack_timeout, &self.ack_deadlines).await
     }
 
     /// Enqueues a PUBLISH without waiting at all and returns its completion handle; the
