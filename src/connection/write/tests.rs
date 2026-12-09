@@ -113,11 +113,13 @@ fn duplex_framed_write() -> (FramedWrite<tokio::io::DuplexStream, V5Codec>, toki
 /// built from `overrides` (see [`WriteSessionOverrides::default`] for the shared skeleton).
 ///
 /// No paired read task exists in these unit tests, so `read_done` is completed immediately
-/// unless [`WriteSessionOverrides::read_task_runs`].
+/// unless [`WriteSessionOverrides::read_task_runs`]. The read side counts as idle on a drained
+/// socket, so a watchdog a test turns on is not excused by a read task that does not exist.
 fn spawn_write_task<W>(framed: FramedWrite<W, V5Codec>, overrides: WriteSessionOverrides) -> WriteTaskHandle
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    overrides.handoff_stalled.socket_drained();
     let (control_tx, control_rx) = mpsc::channel(8);
     let (command_tx, command_rx) = mpsc::channel(8);
     let (stub_tx, stub_rx) = mpsc::channel(1);
@@ -752,16 +754,12 @@ async fn a_restore_slow_to_leave_gets_its_whole_ack_timeout() {
     let mut framed = FramedWrite::new(writer, V5Codec::with_max_packet_size(0));
     framed.write_buffer_mut().extend_from_slice(&[0xC0, 0x00]); // a PINGREQ not yet written
     let (ready_tx, mut ready_rx) = oneshot::channel();
-    // The read task waits on an empty socket: no SUBACK sits unread in it.
-    let handoff_stalled: Arc<crate::connection::read::HandoffStall> = Arc::default();
-    handoff_stalled.socket_drained();
     let harness = spawn_write_task(
         framed,
         WriteSessionOverrides {
             restore: vec!["restore/a".to_owned()],
             restore_ready: Some(ready_tx),
             ack_timeout: Duration::from_secs(5),
-            handoff_stalled,
             ..WriteSessionOverrides::default()
         },
     );
@@ -2314,12 +2312,8 @@ async fn a_full_socket_the_broker_keeps_draining_is_no_dead_broker(#[case] buffe
 
     let (task_end, mut peer_end) = tokio::io::duplex(DUPLEX_BUFFER);
     let codec = V5Codec::with_max_packet_size(0);
-    // The read task waits on an empty socket: no PINGRESP sits unread in it.
-    let handoff_stalled: Arc<crate::connection::read::HandoffStall> = Arc::default();
-    handoff_stalled.socket_drained();
     let overrides = WriteSessionOverrides {
         keep_alive: Duration::from_secs(1),
-        handoff_stalled,
         ..Default::default()
     };
     let harness = if buffers_whole {
@@ -3286,8 +3280,6 @@ async fn a_handoff_wait_between_two_pings_is_no_dead_broker() {
 
     let (framed, peer_end) = duplex_framed_write();
     let handoff_stalled: Arc<crate::connection::read::HandoffStall> = Arc::default();
-    // The read task waits for the socket, as it does on a quiet connection.
-    handoff_stalled.socket_drained();
     let harness = spawn_write_task(
         framed,
         WriteSessionOverrides {
