@@ -125,6 +125,8 @@ jobs:
       # Windows ones. ring, as aws-lc needs extra build tools there.
       - name: cargo check (ring)
         run: cargo check --lib --no-default-features --features tls-rustls-ring,testing,stats
+        env:
+          RUSTFLAGS: -D warnings
 
   conformance:
     name: conformance matrix up to date
@@ -181,6 +183,8 @@ jobs:
         run: cargo check --lib
       - name: check ring TLS
         run: cargo check --lib --no-default-features --features tls-rustls-ring
+      - name: check public features
+        run: cargo check --lib --features websocket,testing,stats,flume,async-channel
 
   # Every public feature, named one by one: `--all-features` would pull in the unstable
   # `__internals` API. Release type is inferred from the version bump (0.1 → 0.2 = Cargo's 0.x
