@@ -1482,6 +1482,89 @@ async fn a_bad_packet_gets_a_disconnect_with_its_reason() {
     }
 }
 
+/// A PUBLISH the broker could not forward, here with a control character in its topic, ends
+/// the connection as at Mosquitto and HiveMQ, instead of being acknowledged and then lost.
+#[tokio::test]
+async fn a_publish_with_a_control_character_is_not_taken() {
+    use mqtt_glide::codec::{Connect, DecodedFrame, Packet};
+    use tokio::io::AsyncWriteExt;
+
+    let broker = TestBroker::start().await.expect("broker");
+    let connect = Connect {
+        clean_start: true,
+        client_id: "raw".into(),
+        ..Connect::default()
+    };
+    let (mut raw, _) = Raw::connect(&broker, connect).await;
+    // PUBLISH QoS 1 to "a\u{1}b", Packet Identifier 7, no properties, payload "x".
+    let publish = [0x32, 0x09, 0x00, 0x03, b'a', 0x01, b'b', 0x00, 0x07, 0x00, b'x'];
+    raw.write.get_mut().write_all(&publish).await.expect("PUBLISH");
+    match raw.next().await {
+        Some(DecodedFrame::Control(Packet::Disconnect(disconnect))) => {
+            assert_eq!(disconnect.reason_code, DisconnectReason::MalformedPacket);
+        }
+        other => panic!("expected a DISCONNECT, got {other:?}"),
+    }
+    assert!(broker.received().is_empty());
+}
+
+/// Topic Filters that break the rules are refused with 0x8F, in a SUBSCRIBE and in an
+/// UNSUBSCRIBE, as a real broker does; the others in the same packet are granted.
+#[tokio::test]
+async fn invalid_topic_filters_are_refused() {
+    use std::num::NonZeroU16;
+
+    use mqtt_glide::SubscriptionOptions;
+    use mqtt_glide::codec::{Connect, DecodedFrame, Packet, Subscribe, Unsubscribe, UnsubscribeAckReason};
+
+    let broker = TestBroker::start().await.expect("broker");
+    let connect = Connect {
+        clean_start: true,
+        client_id: "raw".into(),
+        ..Connect::default()
+    };
+    let (mut raw, _) = Raw::connect(&broker, connect).await;
+    let filters = ["a/#/b", "a+/b", "$share//t", "$share/g", "ok/+"];
+    raw.send(Packet::Subscribe(Subscribe {
+        packet_id: NonZeroU16::MIN,
+        id: None,
+        user_properties: Vec::new(),
+        topic_filters: filters
+            .iter()
+            .map(|filter| ((*filter).into(), SubscriptionOptions::default()))
+            .collect(),
+    }))
+    .await;
+    match raw.next().await {
+        Some(DecodedFrame::Control(Packet::SubscribeAck(ack))) => assert_eq!(
+            ack.status,
+            [
+                SubscribeAckReason::TopicFilterInvalid,
+                SubscribeAckReason::TopicFilterInvalid,
+                SubscribeAckReason::TopicFilterInvalid,
+                SubscribeAckReason::TopicFilterInvalid,
+                SubscribeAckReason::GrantedQos0,
+            ]
+        ),
+        other => panic!("expected a SUBACK, got {other:?}"),
+    }
+    assert_eq!(broker.subscriptions("raw"), ["ok/+"]);
+
+    raw.send(Packet::Unsubscribe(Unsubscribe {
+        packet_id: NonZeroU16::MIN,
+        user_properties: Vec::new(),
+        topic_filters: vec!["a/#/b".into(), "ok/+".into()],
+    }))
+    .await;
+    match raw.next().await {
+        Some(DecodedFrame::Control(Packet::UnsubscribeAck(ack))) => assert_eq!(
+            ack.status,
+            [UnsubscribeAckReason::TopicFilterInvalid, UnsubscribeAckReason::Success]
+        ),
+        other => panic!("expected an UNSUBACK, got {other:?}"),
+    }
+}
+
 /// A PUBACK's Reason String is left out when it would take the PUBACK past the client's
 /// Maximum Packet Size ([MQTT-3.4.2-2]).
 #[tokio::test]
