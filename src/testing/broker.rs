@@ -16,11 +16,12 @@ use tokio::task::JoinHandle;
 use tokio_util::codec::FramedRead;
 
 use crate::Publish;
+use crate::codec::v5::ToReasonCode;
 use crate::codec::{
-    Auth, AuthReasonCode, ConnectAck, ConnectAckReason, DecodedFrame, Disconnect, DisconnectReason, Packet, PublishAck,
-    PublishAckReason, PublishDelivery, PublishMessage, PublishProperties, QoS, RetainHandling, SubscribeAck,
-    SubscribeAckReason, UnsubscribeAck, UnsubscribeAckReason, UserProperties, UserProperty, V5Codec, WillMessage,
-    encode_publish,
+    Auth, AuthReasonCode, ConnectAck, ConnectAckReason, DecodeError, DecodedFrame, Disconnect, DisconnectReason,
+    Packet, PublishAck, PublishAckReason, PublishDelivery, PublishMessage, PublishProperties, QoS, RetainHandling,
+    SubscribeAck, SubscribeAckReason, UnsubscribeAck, UnsubscribeAckReason, UserProperties, UserProperty, V5Codec,
+    WillMessage, encode_publish,
 };
 use crate::util::topic_matches;
 
@@ -902,7 +903,25 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
 
     let mut clean_disconnect = false;
     let mut reauthenticating = false;
-    while let Some(Ok((frame, _))) = frames.next().await {
+    loop {
+        let frame = tokio::select! {
+            frame = frames.next() => frame,
+            // The broker ended the connection with a DISCONNECT of its own: it reads nothing
+            // after it ([MQTT-3.14.4-2]).
+            _ = &mut writer.0 => break,
+        };
+        let frame = match frame {
+            Some(Ok((frame, _))) => frame,
+            // A Malformed Packet or Protocol Error: a DISCONNECT with its reason (§4.13).
+            Some(Err(error)) => {
+                if !matches!(error, DecodeError::Io(_)) {
+                    let reason = error.to_reason_code();
+                    let _ = tx.send(Outgoing::Packet(Packet::Disconnect(Disconnect::new(reason))));
+                }
+                break;
+            }
+            None => break,
+        };
         match frame {
             DecodedFrame::Publish(packet) => {
                 // What the broker could not forward, a control character in the topic for one
@@ -1141,7 +1160,11 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
         route(&shared, None, will_delivery(will));
     }
     let _ = tx.send(Outgoing::Close);
-    let _ = (&mut writer.0).await;
+    // A finished writer has nothing left to wait for, and one that ended the connection
+    // itself was awaited above: polled again, its handle would panic.
+    if !writer.0.is_finished() {
+        let _ = (&mut writer.0).await;
+    }
 }
 
 /// The CONNECT part of enhanced authentication: challenges until `answer` accepts (its

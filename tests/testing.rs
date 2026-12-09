@@ -8,7 +8,7 @@ use mqtt_glide::{
     ClientBuilder, ClientError, ConnectError, Delivery, InboundMessage, MqttClient, Publish, QoS,
     StandardReconnectPolicy, Subscription, WillMessage,
 };
-use mqtt_glide::{ConnectAckReason, PublishAckReason, SubscribeAckReason, TransportError};
+use mqtt_glide::{ConnectAckReason, DisconnectReason, PublishAckReason, SubscribeAckReason, TransportError};
 use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -37,6 +37,17 @@ async fn next(rx: &mut mpsc::Receiver<InboundMessage>) -> InboundMessage {
         .await
         .expect("message in time")
         .expect("channel open")
+}
+
+/// Waits up to `within` while `busy` holds, looking every 10 ms; panics with `what` after.
+async fn wait_while(within: Duration, what: &str, mut busy: impl FnMut() -> bool) {
+    tokio::time::timeout(within, async {
+        while busy() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(what);
 }
 
 #[tokio::test]
@@ -379,13 +390,10 @@ async fn dropping_every_connection_makes_all_clients_reconnect() {
     let (_b, _b_rx) = client(&broker.url(), "b").await;
     broker.drop_connections();
     assert!(broker.wait_for_connects(4, WAIT).await, "both reconnected");
-    tokio::time::timeout(WAIT, async {
-        while broker.connected_clients() != ["a", "b"] {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    wait_while(WAIT, "both connected again", || {
+        broker.connected_clients() != ["a", "b"]
     })
-    .await
-    .expect("both connected again");
+    .await;
 }
 
 #[tokio::test]
@@ -895,13 +903,10 @@ async fn dropping_the_last_clone_of_a_requester_unsubscribes() {
     );
 
     drop(second);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !broker.subscriptions("asking").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    wait_while(Duration::from_secs(5), "unsubscribed", || {
+        !broker.subscriptions("asking").is_empty()
     })
-    .await
-    .expect("unsubscribed");
+    .await;
     asking
         .subscribe([("replies/dropped", QoS::AtMostOnce)])
         .await
@@ -950,13 +955,7 @@ async fn a_requester_asked_for_while_disconnected_fails_fast() {
 
     proxy.set_refusing(true);
     proxy.reset_all();
-    tokio::time::timeout(WAIT, async {
-        while asking.is_connected() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("disconnected");
+    wait_while(WAIT, "disconnected", || asking.is_connected()).await;
     drop(dropped);
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -1426,6 +1425,63 @@ async fn an_auth_challenge_keeps_to_the_clients_maximum_packet_size() {
     );
 }
 
+/// After its own DISCONNECT the broker reads no more: the connection is gone at once, also
+/// when the client keeps its side open, and its session is kept.
+#[tokio::test]
+async fn a_disconnect_from_the_broker_ends_the_connection_on_its_side() {
+    use mqtt_glide::codec::{Connect, DecodedFrame, Packet};
+
+    let broker = TestBroker::start().await.expect("broker");
+    let connect = Connect {
+        clean_start: true,
+        client_id: "lingering".into(),
+        session_expiry_interval: 60,
+        ..Connect::default()
+    };
+    let (mut raw, _) = Raw::connect(&broker, connect).await;
+    broker.disconnect_all(DisconnectReason::ServerShuttingDown);
+    assert!(matches!(
+        raw.next().await,
+        Some(DecodedFrame::Control(Packet::Disconnect(_)))
+    ));
+    wait_while(
+        Duration::from_secs(1),
+        "the connection ended on the broker's side",
+        || !broker.connected_clients().is_empty(),
+    )
+    .await;
+    assert!(broker.has_session("lingering"));
+    drop(raw);
+}
+
+/// A packet the broker cannot accept is answered with a DISCONNECT that says why (§4.13), here
+/// a SUBSCRIBE without a Topic Filter: Protocol Error ([MQTT-3.8.3-2]).
+#[tokio::test]
+async fn a_bad_packet_gets_a_disconnect_with_its_reason() {
+    use mqtt_glide::codec::{Connect, DecodedFrame, Packet};
+    use tokio::io::AsyncWriteExt;
+
+    let broker = TestBroker::start().await.expect("broker");
+    let connect = Connect {
+        clean_start: true,
+        client_id: "sloppy".into(),
+        ..Connect::default()
+    };
+    let (mut raw, _) = Raw::connect(&broker, connect).await;
+    // SUBSCRIBE, Packet Identifier 1, no properties, no Topic Filter.
+    raw.write
+        .get_mut()
+        .write_all(&[0x82, 0x03, 0x00, 0x01, 0x00])
+        .await
+        .expect("SUBSCRIBE");
+    match raw.next().await {
+        Some(DecodedFrame::Control(Packet::Disconnect(disconnect))) => {
+            assert_eq!(disconnect.reason_code, DisconnectReason::ProtocolError);
+        }
+        other => panic!("expected a DISCONNECT, got {other:?}"),
+    }
+}
+
 /// A PUBACK's Reason String is left out when it would take the PUBACK past the client's
 /// Maximum Packet Size ([MQTT-3.4.2-2]).
 #[tokio::test]
@@ -1569,13 +1625,7 @@ async fn the_broker_can_set_the_session_expiry() {
     broker.session_expiry(Some(60));
     let (kept, _rx) = client(&broker.url(), "kept").await;
     kept.shutdown().await;
-    tokio::time::timeout(WAIT, async {
-        while !broker.connected_clients().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("both gone");
+    wait_while(WAIT, "both gone", || !broker.connected_clients().is_empty()).await;
     assert!(!broker.has_session("short"));
     assert!(broker.has_session("kept"), "the broker's interval, not the client's 0");
 }
@@ -1826,7 +1876,7 @@ async fn disconnect_all_reaches_the_clients_with_its_reason() {
     let broker = TestBroker::start().await.expect("broker");
     let (app, _rx) = client(&broker.url(), "app").await;
     let mut phase = app.session_phase();
-    broker.disconnect_all(mqtt_glide::DisconnectReason::ServerShuttingDown);
+    broker.disconnect_all(DisconnectReason::ServerShuttingDown);
     let reason = tokio::time::timeout(WAIT, async {
         loop {
             phase.changed().await.expect("driver alive");
@@ -1840,7 +1890,7 @@ async fn disconnect_all_reaches_the_clients_with_its_reason() {
     })
     .await
     .expect("disconnected in time");
-    assert_eq!(reason, mqtt_glide::DisconnectReason::ServerShuttingDown);
+    assert_eq!(reason, DisconnectReason::ServerShuttingDown);
     assert!(broker.wait_for_connects(2, WAIT).await, "the client reconnected");
 }
 
