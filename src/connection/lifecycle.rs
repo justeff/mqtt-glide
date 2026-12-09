@@ -34,7 +34,8 @@ pub enum SessionPhase {
     /// [`MqttClient::refused_subscriptions`](crate::MqttClient::refused_subscriptions) and
     /// retried on this connection. A resumed session keeps the broker's subscriptions as
     /// they are, except those a connection lost while restoring left unanswered: it asks for
-    /// them before this is published.
+    /// them before this is published. The broker may have installed such a filter already, so
+    /// asking again can send its retained messages a second time (Retain Handling 0).
     Connected {
         /// Connection generation for this session.
         generation: u64,

@@ -513,8 +513,8 @@ fn completed(
 /// [`ShutdownError::ClientDropped`](crate::ShutdownError::ClientDropped). Keep a handle for as
 /// long as you read the inbound sink. A handle the driver itself holds (inside an `on_inbound`
 /// closure, a [`LifecycleHook`] or a credentials provider) keeps it running until
-/// [`Self::shutdown`]. At process exit the drain is best effort: await [`Connection::run`] (or
-/// watch the phase) after [`Self::shutdown`] when it must finish.
+/// [`Self::shutdown`]. Dropping the last handle does not wait for the drain; at process exit
+/// call [`Self::shutdown`], which returns once the driver has finished (bounded).
 #[derive(Debug, Clone)]
 #[must_use = "dropping the last handle shuts the connection down"]
 pub struct MqttClient {
@@ -625,7 +625,9 @@ impl MqttClient {
     }
 
     /// Subscriptions the broker refused to restore after a reconnect: the current list plus
-    /// every change. Empty while every subscription is active.
+    /// every change. Empty once every subscription is active, or while a restore still waits:
+    /// a filter whose SUBACK a lost connection took along is not listed, and may or may not be
+    /// active at the broker until it is asked for again.
     ///
     /// When the broker has no session for the client (Clean Start, or the session expired), the
     /// client subscribes again to everything the application subscribed to. A filter the broker

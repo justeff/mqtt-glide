@@ -331,7 +331,8 @@ impl ConnectOptions {
     /// Authenticates with `authenticator` (enhanced authentication, §4.12): every CONNECT
     /// carries its method and runs its challenge / response exchange, and
     /// [`MqttClient::reauthenticate`](crate::MqttClient::reauthenticate) can run one on the open
-    /// connection. The method is checked when connecting (non-empty UTF-8 without U+0000).
+    /// connection. The method is checked when connecting (non-empty, at most 65535 bytes, no
+    /// U+0000, control characters or non-characters).
     pub fn authenticator(mut self, authenticator: impl Authenticator + 'static) -> Self {
         self.authenticator = Some(SharedAuthenticator::new(authenticator));
         self

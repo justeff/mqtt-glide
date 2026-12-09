@@ -227,7 +227,7 @@ impl<H> ClientBuilder<H> {
     /// # Errors
     ///
     /// Returns [`ClientIdError`] when `id` is empty, longer than 65535 UTF-8 bytes, or
-    /// contains U+0000.
+    /// contains U+0000, a control character or a non-character.
     pub fn client_id(mut self, id: impl AsRef<str>) -> Result<Self, ClientIdError> {
         self.config.options = self.config.options.client_id(ClientId::try_new(id)?);
         Ok(self)

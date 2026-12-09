@@ -217,20 +217,24 @@ pub enum ClientError {
     /// carries the broker's Reason String and User Properties).
     #[error("publish rejected by broker: {0}")]
     PublishRejected(Box<crate::ack::PublishRejection>),
-    /// A QoS 1 publish of a resumed session was given up: the last three connections it was
-    /// sent on ended with a broker DISCONNECT with this Reason Code before its `PUBACK`, while
-    /// it was the oldest unacknowledged publish (the broker acknowledges in order, so the one
-    /// it stopped at). Resending it would only repeat that; the publishes behind it go on.
+    /// A QoS 1 publish of a resumed session was given up: three connections in a row it was
+    /// sent on ended before its `PUBACK` while it was the oldest unacknowledged publish (the
+    /// broker acknowledges in order, so the one it stopped at). The last of them ended with a
+    /// broker DISCONNECT with this Reason Code, the others with a refusing DISCONNECT or by the
+    /// ack watchdog, as for [`Self::PublishUnanswered`]. Resending it would only repeat that;
+    /// the publishes behind it go on.
     /// The broker may still have it ([`Delivery::Unknown`](crate::Delivery::Unknown)).
-    #[error("publish given up: the broker disconnected with {0:?} each time it was sent")]
+    #[error("publish given up: the broker disconnected with {0:?} on the last of three connections it was sent on")]
     PublishRefusedByDisconnect(crate::codec::DisconnectReason),
-    /// A QoS 1 publish of a resumed session was given up: on the last three connections it was
-    /// sent on, the broker did not acknowledge it within
-    /// [`ConnectOptions::ack_stall_timeout`](crate::ConnectOptions::ack_stall_timeout) while
-    /// it was the oldest unacknowledged publish. Resending it would only repeat that; the
+    /// A QoS 1 publish of a resumed session was given up: three connections in a row it was
+    /// sent on ended while it was the oldest unacknowledged publish, the last of them because
+    /// the broker did not acknowledge it within
+    /// [`ConnectOptions::ack_stall_timeout`](crate::ConnectOptions::ack_stall_timeout) (the
+    /// others by the same watchdog or a refusing DISCONNECT, as for
+    /// [`Self::PublishRefusedByDisconnect`]). Resending it would only repeat that; the
     /// publishes behind it go on. The broker may still have it
     /// ([`Delivery::Unknown`](crate::Delivery::Unknown)).
-    #[error("publish given up: the broker did not acknowledge it on three connections")]
+    #[error("publish given up: unacknowledged on three connections in a row")]
     PublishUnanswered,
     /// [`MqttClient::requester`](crate::MqttClient::requester): the broker refused the
     /// subscription to the response topic, with its reason code and Reason String (boxed, as
@@ -251,9 +255,10 @@ pub enum ClientError {
     #[error("no response within {0:?}")]
     ResponseTimeout(Duration),
     /// [`MqttClient::reauthenticate`](crate::MqttClient::reauthenticate) failed: the
-    /// [`Authenticator`](crate::Authenticator) failed, or the broker refused the client. Except
-    /// for a failure of [`Authenticator::start`](crate::Authenticator::start), before anything
-    /// was sent, the connection was closed.
+    /// [`Authenticator`](crate::Authenticator) failed, or the broker refused the client. The
+    /// connection was closed, unless nothing was sent: [`Authenticator::start`](crate::Authenticator::start)
+    /// failed or timed out, its data is over 65535 bytes, or its AUTH would exceed the broker's
+    /// Maximum Packet Size.
     #[error("re-authentication failed: {0}")]
     Auth(AuthError),
 }
@@ -270,9 +275,10 @@ pub enum FatalError {
     /// take, say).
     #[error("invalid options: {0}")]
     InvalidOptions(ErrorDetail),
-    /// The broker answered Clean Start = 1 with Session Present = 1 ([MQTT-3.2.2-2]):
-    /// reconnecting into the same claim would loop.
-    #[error("broker set Session Present = 1 after Clean Start = 1 ([MQTT-3.2.2-2])")]
+    /// The broker claimed a session (Session Present = 1) where none can exist: after Clean
+    /// Start = 1 ([MQTT-3.2.2-2]) or for a CONNECT without Client Identifier ([MQTT-3.1.3-7]).
+    /// Reconnecting into the same claim would loop.
+    #[error("broker set Session Present = 1 where no session can exist")]
     SessionPresentInconsistent,
     /// A bug in the client: a task panicked, a lock was poisoned. Please report it.
     #[error("internal error: {0}")]
