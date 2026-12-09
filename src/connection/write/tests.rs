@@ -2996,6 +2996,7 @@ async fn frames_on(peer_end: tokio::io::DuplexStream) -> Vec<String> {
             DecodedFrame::Publish(_) => "PUBLISH".to_owned(),
             DecodedFrame::Control(Packet::PublishAck(ack)) => format!("PUBACK({})", ack.packet_id),
             DecodedFrame::Control(Packet::Disconnect(d)) => format!("DISCONNECT({:?})", d.reason_code),
+            DecodedFrame::Control(Packet::Auth(_)) => "AUTH".to_owned(),
             DecodedFrame::Control(other) => format!("{:?}", other.packet_type()),
         });
     }
@@ -3035,6 +3036,96 @@ async fn a_cancel_during_the_flush_before_a_protocol_disconnect_still_sends_it()
         .expect("write task ends")
         .expect("join");
     assert_eq!(outcome, WriteOutcome::Cancelled);
+}
+
+/// `shutdown()` cuts short the flush in front of a re-authentication AUTH, which the write
+/// task took up behind inbound PUBACKs: the drain still sends it, before the DISCONNECT.
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_the_flush_before_an_auth_still_sends_it() {
+    use crate::codec::{Auth, AuthReasonCode};
+    use crate::connection::channels::OutboundAuth;
+
+    let (framed, peer_end) = duplex_framed_write();
+    let harness = spawn_write_task(framed, WriteSessionOverrides::default());
+    let (reply, _ticket) = publish_reply(true);
+    harness
+        .command_tx
+        .send(ClientCommand::Publish {
+            message: pipe_filling_publish(),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            reply,
+        })
+        .await
+        .expect("publish");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.queue_inbound_acks(&[7]);
+    let auth = Auth {
+        reason_code: AuthReasonCode::ContinueAuth,
+        auth_method: Some("m".into()),
+        ..Auth::default()
+    };
+    harness
+        .control_tx
+        .try_send(ControlMessage::Auth(Box::new(OutboundAuth {
+            auth,
+            written: Arc::default(),
+        })))
+        .expect("auth");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.shutdown_notify.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(
+        frames_on(peer_end).await,
+        ["PUBLISH", "PUBACK(7)", "AUTH", "DISCONNECT(NormalDisconnection)"]
+    );
+}
+
+/// A re-authentication AUTH that `shutdown()` left in the buffer behind a full socket is not
+/// counted as written: its `ack_timeout` would run while it has not left, and the timed-out
+/// exchange would end the drain with a DISCONNECT 0x80.
+#[tokio::test(start_paused = true)]
+async fn an_auth_the_drain_has_not_sent_yet_is_not_counted_as_written() {
+    use crate::codec::{Auth, AuthReasonCode};
+    use crate::connection::channels::OutboundAuth;
+
+    let (framed, peer_end) = duplex_framed_write();
+    let harness = spawn_write_task(framed, WriteSessionOverrides::default());
+    let (reply, _ticket) = publish_reply(true);
+    harness
+        .command_tx
+        .send(ClientCommand::Publish {
+            message: pipe_filling_publish(),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            reply,
+        })
+        .await
+        .expect("publish");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let written: Arc<std::sync::OnceLock<tokio::time::Instant>> = Arc::default();
+    let auth = Auth {
+        reason_code: AuthReasonCode::ContinueAuth,
+        auth_method: Some("m".into()),
+        ..Auth::default()
+    };
+    harness
+        .control_tx
+        .try_send(ControlMessage::Auth(Box::new(OutboundAuth {
+            auth,
+            written: Arc::clone(&written),
+        })))
+        .expect("auth");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.shutdown_notify.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert!(written.get().is_none(), "AUTH still behind the full socket");
+    assert_eq!(
+        frames_on(peer_end).await,
+        ["PUBLISH", "AUTH", "DISCONNECT(NormalDisconnection)"]
+    );
 }
 
 /// `shutdown()` while a SUBSCRIBE already in the buffer waits for a full socket: the drain

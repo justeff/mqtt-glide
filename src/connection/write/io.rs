@@ -629,7 +629,12 @@ where
     if let Some(ControlMessage::ProtocolDisconnect(reason)) = &deferred {
         ctx.pending_acks.owe_disconnect(*reason);
     }
-    flush_writes(ctx.framed, ctx.flush_abort).await?;
+    if let Err(outcome) = flush_writes(ctx.framed, ctx.flush_abort).await {
+        if let (WriteOutcome::Shutdown, Some(ControlMessage::Auth(auth))) = (&outcome, deferred) {
+            buffer_auth(ctx.framed, *auth);
+        }
+        return Err(outcome);
+    }
     match deferred {
         // Deferred non-coalesceable control (PING / DISCONNECT / ...).
         Some(deferred) => {
@@ -807,7 +812,8 @@ where
     flush_writes(framed, flush_abort).await
 }
 
-/// [`send_packet`] for a re-authentication AUTH, noting when it went out.
+/// [`send_packet`] for a re-authentication AUTH, noting when it went out. One that
+/// `shutdown()` cuts short stays in the buffer for the drain ([`buffer_auth`]).
 pub(super) async fn send_auth<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     outbound: OutboundAuth,
@@ -816,9 +822,35 @@ pub(super) async fn send_auth<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    send_packet(framed, Packet::Auth(outbound.auth), flush_abort).await?;
-    let _ = outbound.written.set(tokio::time::Instant::now());
+    if let Err(outcome) = flush_before_feed(framed, flush_abort).await {
+        if outcome == WriteOutcome::Shutdown {
+            buffer_auth(framed, outbound);
+        }
+        return Err(outcome);
+    }
+    let OutboundAuth { auth, written } = outbound;
+    feed_packet(framed, Packet::Auth(auth)).await?;
+    // Left in the buffer by `shutdown()` it has not been written: unset, the exchange waits for
+    // the broker's answer until the drain ends instead of timing out behind a full socket.
+    flush_writes(framed, flush_abort).await?;
+    let _ = written.set(tokio::time::Instant::now());
     Ok(())
+}
+
+/// Puts a re-authentication AUTH that `shutdown()` cut short into the buffer all the same: the
+/// drain sends it, or the broker's next challenge would never come and the exchange would wait
+/// out the drain.
+fn buffer_auth<W>(framed: &mut FramedWrite<W, V5Codec>, outbound: OutboundAuth) {
+    use tokio_util::codec::Encoder;
+
+    let mut bytes = bytes::BytesMut::new();
+    if framed
+        .encoder_mut()
+        .encode(Packet::Auth(outbound.auth), &mut bytes)
+        .is_ok()
+    {
+        framed.write_buffer_mut().extend_from_slice(&bytes);
+    }
 }
 
 /// Sends the DISCONNECT the read task asked for over a broken packet, the last packet of the

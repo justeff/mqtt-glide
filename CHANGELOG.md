@@ -107,6 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With outbound Topic Aliases, a publish to a topic of one or two bytes that fits the broker's Maximum Packet Size only without its bound alias goes out with the topic instead of failing as `ClientError::Invalid`
 - A `subscribe()` or `unsubscribe()` already in the write buffer when `shutdown()` cut its flush short goes out in the drain and gets its answer, instead of failing as `ConnectionLost` while its Packet Identifier was handed to a publish of the drain ([MQTT-2.2.1-3])
 - An `AuthExchange` that refuses the broker during the CONNECT exchange sends its DISCONNECT before the credentials are invalidated, instead of holding it back while a slow `invalidate()` runs
+- A re-authentication answer (AUTH) that `shutdown()` caught waiting for a full socket goes out in the drain, so the broker's next challenge can still come, instead of being dropped and leaving `reauthenticate()` to wait out the drain
 - A `PublishWindow::push` or `wait_one` that is cancelled (a timeout, a `select!`) while it waits keeps the publish it waited on in the window, instead of dropping it so that `drain()` reported success without it
 
 ## [0.5.3] - 2026-11-30
