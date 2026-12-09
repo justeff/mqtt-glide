@@ -111,6 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An `AuthExchange` that refuses the broker during the CONNECT exchange sends its DISCONNECT before the credentials are invalidated, instead of holding it back while a slow `invalidate()` runs
 - A re-authentication answer (AUTH) that `shutdown()` caught waiting for a full socket goes out in the drain, so the broker's next challenge can still come, instead of being dropped and leaving `reauthenticate()` to wait out the drain
 - `reauthenticate()` reports the broker's refusal also when the connection's end is seen in the same moment, instead of `ClientError::ConnectionLost`
+- The HTTP proxy's Basic credentials no longer stay behind in freed memory when the request buffer grows, as `Password` promises
 - A `PublishWindow::push` or `wait_one` that is cancelled (a timeout, a `select!`) while it waits keeps the publish it waited on in the window, instead of dropping it so that `drain()` reported success without it
 
 ## [0.5.3] - 2026-11-30

@@ -24,7 +24,11 @@ where
     if let Some((user, password)) = proxy.credentials() {
         let user_pass = zeroize::Zeroizing::new([user.as_bytes(), b":", password.expose()].concat());
         let token = zeroize::Zeroizing::new(base64(&user_pass));
-        request.push_str("Proxy-Authorization: Basic ");
+        const HEADER: &str = "Proxy-Authorization: Basic ";
+        // Room for the rest at once: a buffer that grew past the token would leave a copy
+        // behind, unwiped.
+        request.reserve(HEADER.len() + token.len() + 4);
+        request.push_str(HEADER);
         request.push_str(&token);
         request.push_str("\r\n");
     }
