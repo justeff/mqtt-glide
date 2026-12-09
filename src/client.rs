@@ -593,6 +593,13 @@ impl MqttClient {
     /// broker's ACLs allow it to subscribe to; no wildcards and no `$share/` prefix. Responses
     /// on it are routed to the waiting requests and never reach the inbound sink. The
     /// subscription is restored on reconnect like any other.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::subscribe`], and [`ClientError::SubscribeRefused`] when the broker
+    /// refuses the response topic. As there, a timeout is an unknown outcome: the broker may
+    /// still grant the subscription, and the client then keeps and restores it while its
+    /// messages reach the inbound sink. [`Self::unsubscribe`] the topic to be sure.
     pub async fn requester(&self, response_topic: impl Into<ByteString>) -> Result<crate::Requester, ClientError> {
         crate::Requester::subscribe(self, response_topic.into()).await
     }

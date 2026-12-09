@@ -392,7 +392,9 @@ impl RequestBuilder<'_> {
         self
     }
 
-    /// Sets the request's Message Expiry Interval in seconds; `0` omits it.
+    /// Sets the request's Message Expiry Interval in seconds; `0` omits it, so the request
+    /// does not expire. Make a remaining lifetime you computed at least `1`: at `0` a request
+    /// that should expire at once never does.
     pub fn message_expiry(mut self, seconds: u32) -> Self {
         self.publish = self.publish.message_expiry(seconds);
         self
@@ -407,6 +409,19 @@ impl RequestBuilder<'_> {
     /// stops for good (after [`MqttClient::shutdown`], or when its reconnect policy gives up),
     /// not after the timeout. A response may still arrive after a reconnect, so a lost
     /// connection alone does not end the wait.
+    ///
+    /// Whether the request went out, by error:
+    ///
+    /// | Error | Request sent? |
+    /// |---|---|
+    /// | [`ClientError::NotConnected`], [`ClientError::Backpressure`] | No: sending it again does not duplicate it |
+    /// | [`ClientError::Invalid`] | No, unless a QoS 1 request written before a reconnect cannot be resent after it (the resumed session's broker lowered its limits): then the responder may have it |
+    /// | [`ClientError::Stopped`] | No, unless the driver stopped after it wrote a QoS 1 request: then the responder may have it |
+    /// | [`ClientError::PublishRejected`] | The broker refused it: not delivered, unless the refused one was a resend after a reconnect (the error does not tell): then the responder may have the first one |
+    /// | [`ClientError::ResponseTimeout`] | Yes; the response may still come, too late |
+    /// | [`ClientError::Timeout`], [`ClientError::ConnectionLost`] | Unknown: the responder may have it |
+    /// | [`ClientError::PublishRefusedByDisconnect`], [`ClientError::PublishUnanswered`] | Sent on three connections, not acknowledged: the responder may have it |
+    /// | [`ClientError::ShuttingDown`] | No when it came at once; unknown when it ended the wait for the response |
     pub async fn send(self) -> Result<InboundMessage, ClientError> {
         let requester = &*self.requester.inner;
         // After `close()` nobody routes the response topic: the request would only time out.

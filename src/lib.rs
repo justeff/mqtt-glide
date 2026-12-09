@@ -65,7 +65,16 @@
 //!   you; [`PublishWindow`] keeps a fixed number.
 //!
 //! A slow sink slows down reading only: the write task keeps sending `PINGREQ` and your
-//! publishes, and the keep-alive watchdog does not count the wait against the broker.
+//! publishes, and the keep-alive watchdog does not count the wait against the broker. The
+//! broker's acknowledgements and request responses are read there too: a consumer that awaits
+//! a QoS 1 publish, a subscribe or a request before it takes the next message stalls while the
+//! sink is full: until its timeout, for good with a publish's `.ack_timeout(None)`. Await
+//! those in another task.
+//!
+//! At high message rates, take messages off a Tokio channel with
+//! [`Receiver::recv_many`](tokio::sync::mpsc::Receiver::recv_many): it frees the channel's slots
+//! once per batch instead of once per message, which is most of what handing a message to a
+//! consumer on another worker costs.
 //!
 //! # TLS crypto provider
 //!

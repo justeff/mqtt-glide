@@ -41,9 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connect()
         .await?;
 
-    let filter = shared_filter("glide-workers", "demo/glide/jobs/#")?;
-    client.subscribe([(filter.as_str(), QoS::AtLeastOnce)]).await?;
-
+    // Draining before the subscribe: a backlog can fill the channel before the SUBACK comes.
     let mut worker = tokio::spawn(async move {
         while let Some(message) = rx.recv().await {
             handle(message).await;
@@ -51,6 +49,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The driver has finished: every acknowledged message is handled.
         // Flush batches, commit offsets, close database writers here.
     });
+
+    let filter = shared_filter("glide-workers", "demo/glide/jobs/#")?;
+    if let Err(error) = client.subscribe([(filter.as_str(), QoS::AtLeastOnce)]).await {
+        // Messages may have come in already: handle them before giving up.
+        client.shutdown().await;
+        worker.await?;
+        return Err(error.into());
+    }
 
     tokio::select! {
         () = terminate() => {}

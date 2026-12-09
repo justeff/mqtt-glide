@@ -127,7 +127,7 @@ A client that acks at step 1 tells the broker "delivered" while the message stil
                   one TCP/TLS socket (split)
 ```
 
-While the read task waits on a full sink, the write task keeps sending `PINGREQ` and your publishes, and the keep-alive watchdog tells "the broker is gone" apart from "we are busy". A backed-up consumer slows down reading; it does not get you disconnected. `PUBACK`s still wait for the sink, and `receive_maximum` bounds how far behind the read side can fall.
+While the read task waits on a full sink, the write task keeps sending `PINGREQ` and your publishes, and the keep-alive watchdog tells "the broker is gone" apart from "we are busy". A backed-up consumer slows down reading; it does not get you disconnected. Acknowledgements in both directions and request responses still wait for the sink, so do not await a publish or request in the loop that drains it; `receive_maximum` bounds how far behind the read side can fall.
 
 ### Your MQTT code gets tests, not mocks
 
