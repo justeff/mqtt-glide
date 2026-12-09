@@ -2767,9 +2767,9 @@ fn disconnects_in(bytes: &[u8]) -> Vec<DisconnectReason> {
 }
 
 /// The graceful budget runs out while the drain's DISCONNECT waits for the socket: the last
-/// attempt does not add a second one once the socket moves ([MQTT-3.14.4-1]).
+/// attempt flushes it once the socket moves, and adds no second one ([MQTT-3.14.4-1]).
 #[tokio::test(start_paused = true)]
-async fn a_budget_that_runs_out_behind_the_disconnect_sends_no_second_one() {
+async fn a_budget_that_runs_out_behind_the_disconnect_still_sends_it_once() {
     let (_control_tx, control_rx) = mpsc::channel(8);
     let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
     let written = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2785,8 +2785,6 @@ async fn a_budget_that_runs_out_behind_the_disconnect_sends_no_second_one() {
         .disconnect(&mut framed, Duration::from_millis(100), read_done)
         .await;
     assert_eq!(outcome, WriteOutcome::Shutdown);
-    // Waits for the writer to open, then shows everything the shutdown left behind.
-    let _ = SinkExt::<Packet>::flush(&mut framed).await;
     assert_eq!(
         disconnects_in(&written.lock().expect("written")),
         [DisconnectReason::NormalDisconnection]
@@ -2881,11 +2879,188 @@ async fn a_budget_that_runs_out_before_an_owed_disconnect_keeps_its_reason() {
         .disconnect(&mut framed, Duration::from_millis(100), read_done)
         .await;
     assert_eq!(outcome, WriteOutcome::Shutdown);
-    // Waits for the writer to open, then shows everything the shutdown left behind.
-    let _ = SinkExt::<Packet>::flush(&mut framed).await;
     assert_eq!(
         disconnects_in(&written.lock().expect("written")),
         [DisconnectReason::TopicAliasInvalid]
+    );
+}
+
+/// The budget runs out while a protocol error the read task found still waits in the control
+/// channel: the last attempt sends its reason, so the broker still publishes the Will.
+#[tokio::test(start_paused = true)]
+async fn a_budget_that_runs_out_before_a_queued_protocol_error_keeps_its_reason() {
+    let (control_tx, control_rx) = mpsc::channel(8);
+    let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
+    let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = OpensLater {
+        open_at: Box::pin(tokio::time::sleep(Duration::from_millis(120))),
+        written: Arc::clone(&written),
+    };
+    let mut framed = FramedWrite::new(writer, V5Codec::with_max_packet_size(0));
+    framed.write_buffer_mut().extend_from_slice(&[0xC0, 0x00]); // a PINGREQ not yet written
+    control_tx
+        .try_send(ControlMessage::ProtocolDisconnect(DisconnectReason::TopicAliasInvalid))
+        .expect("protocol disconnect");
+    let (_read_done_tx, read_done) = oneshot::channel();
+
+    let outcome = parts
+        .disconnect(&mut framed, Duration::from_millis(100), read_done)
+        .await;
+    assert_eq!(outcome, WriteOutcome::Shutdown);
+    assert_eq!(
+        disconnects_in(&written.lock().expect("written")),
+        [DisconnectReason::TopicAliasInvalid]
+    );
+}
+
+/// A publish of exactly the pipe's size: written, it fills the pipe until the peer reads.
+fn pipe_filling_publish() -> PublishMessage {
+    let delivery = PublishDelivery {
+        dup: false,
+        retain: false,
+        qos: QoS::AtMostOnce,
+        packet_id: None,
+    };
+    (DUPLEX_BUFFER - 16..DUPLEX_BUFFER)
+        .map(|payload| PublishMessage {
+            topic: ByteString::from_static("t"),
+            payload: Bytes::from(vec![b'x'; payload]),
+            properties: Default::default(),
+        })
+        .find(|message| {
+            let mut buf = BytesMut::new();
+            encode_publish(message, delivery, 0, &mut buf).expect("encode");
+            buf.len() == DUPLEX_BUFFER
+        })
+        .expect("a publish of exactly the pipe size")
+}
+
+/// Packet names and DISCONNECT reasons the peer reads until the pipe goes quiet.
+async fn frames_on(peer_end: tokio::io::DuplexStream) -> Vec<String> {
+    use crate::codec::{DecodedFrame, Packet};
+
+    let mut peer = FramedRead::new(peer_end, V5Codec::with_max_packet_size(0));
+    let mut frames = Vec::new();
+    while let Ok(Some(Ok((frame, _)))) = timeout(Duration::from_secs(3), peer.next()).await {
+        frames.push(match frame {
+            DecodedFrame::Publish(_) => "PUBLISH".to_owned(),
+            DecodedFrame::Control(Packet::PublishAck(ack)) => format!("PUBACK({})", ack.packet_id),
+            DecodedFrame::Control(Packet::Disconnect(d)) => format!("DISCONNECT({:?})", d.reason_code),
+            DecodedFrame::Control(other) => format!("{:?}", other.packet_type()),
+        });
+    }
+    frames
+}
+
+/// The session is cancelled (the read task ended on the protocol error) while the flush in
+/// front of the protocol DISCONNECT waits for a full socket: the DISCONNECT still goes out
+/// with its reason once the socket moves.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_during_the_flush_before_a_protocol_disconnect_still_sends_it() {
+    let (framed, peer_end) = duplex_framed_write();
+    let harness = spawn_write_task(framed, WriteSessionOverrides::default());
+    let (reply, _ticket) = publish_reply(true);
+    harness
+        .command_tx
+        .send(ClientCommand::Publish {
+            message: pipe_filling_publish(),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            reply,
+        })
+        .await
+        .expect("publish");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness
+        .control_tx
+        .try_send(ControlMessage::ProtocolDisconnect(DisconnectReason::ProtocolError))
+        .expect("protocol disconnect");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.cancel.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(frames_on(peer_end).await, ["PUBLISH", "DISCONNECT(ProtocolError)"]);
+    let outcome = timeout(Duration::from_secs(3), harness.join)
+        .await
+        .expect("write task ends")
+        .expect("join");
+    assert_eq!(outcome, WriteOutcome::Cancelled);
+}
+
+/// A SUBACK with the wrong number of reason codes ends the session with a DISCONNECT 0x82,
+/// and a PUBACK queued behind it still completes its publish: the broker took that message.
+#[tokio::test(start_paused = true)]
+async fn a_bad_suback_ends_the_session_but_completes_the_puback_behind_it() {
+    use crate::codec::{DecodedFrame, Packet};
+
+    let (framed, peer_end) = duplex_framed_write();
+    let harness = spawn_write_task(framed, WriteSessionOverrides::default());
+    let (reply, ticket) = publish_reply(true);
+    harness
+        .command_tx
+        .send(ClientCommand::Publish {
+            message: PublishMessage {
+                topic: ByteString::from_static("t/a"),
+                payload: Bytes::from_static(b"x"),
+                properties: Default::default(),
+            },
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            reply,
+        })
+        .await
+        .expect("publish");
+    let (subscribed, _subscribe_rx) = oneshot::channel();
+    harness
+        .command_tx
+        .send(ClientCommand::Subscribe {
+            id: None,
+            filters: vec![(ByteString::from_static("t/s"), SubscriptionOptions::default())],
+            reply: subscribed,
+        })
+        .await
+        .expect("subscribe");
+    let mut peer = FramedRead::new(peer_end, V5Codec::with_max_packet_size(0));
+    let (mut publish_id, mut subscribe_id) = (None, None);
+    while publish_id.is_none() || subscribe_id.is_none() {
+        let frame = timeout(Duration::from_secs(2), peer.next())
+            .await
+            .expect("a frame")
+            .expect("open")
+            .expect("decodes");
+        match frame.0 {
+            DecodedFrame::Publish(publish) => publish_id = publish.meta.packet_id,
+            DecodedFrame::Control(Packet::Subscribe(subscribe)) => subscribe_id = Some(subscribe.packet_id),
+            _ => {}
+        }
+    }
+    let ControlMessage::SubscribeAck { mut ack, generation } = subscribe_ack(subscribe_id.expect("subscribe id"))
+    else {
+        unreachable!()
+    };
+    ack.status.push(crate::codec::SubscribeAckReason::GrantedQos1);
+    harness
+        .control_tx
+        .try_send(ControlMessage::SubscribeAck { ack, generation })
+        .expect("suback");
+    harness
+        .control_tx
+        .try_send(publish_ack(publish_id.expect("publish id")))
+        .expect("puback");
+
+    let outcome = timeout(Duration::from_secs(3), harness.join)
+        .await
+        .expect("write task ends")
+        .expect("join");
+    assert!(matches!(outcome, WriteOutcome::Protocol(_)), "{outcome:?}");
+    assert!(matches!(ticket.rx.await, Ok(Ok(_))), "the PUBACK was dropped");
+    let frame = timeout(Duration::from_secs(2), peer.next()).await.expect("a frame");
+    assert!(
+        matches!(
+            frame,
+            Some(Ok((DecodedFrame::Control(Packet::Disconnect(ref d)), _))) if d.reason_code == DisconnectReason::ProtocolError
+        ),
+        "{frame:?}"
     );
 }
 

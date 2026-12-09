@@ -40,7 +40,7 @@ use self::acks::{complete_publish_ack, complete_subscribe_ack, complete_unsubscr
 use self::commands::{CommandDispatchCtx, dispatch_client_command, resend_carried, send_parked_publishes};
 use self::io::{
     ControlCoalesceCtx, FlushAbort, GracefulDisconnectCtx, apply_queued_acks, coalesce_ready_control_and_flush,
-    flush_writes, graceful_disconnect, send_disconnect_best_effort, send_packet,
+    flush_writes, graceful_disconnect, send_packet,
 };
 use self::keepalive::keep_alive_ping_timer;
 
@@ -825,21 +825,40 @@ where
     }
 
     /// Peer close or supervisor cancel: outstanding waiters must not hang on the lost
-    /// connection. Acknowledgements the read task got before the end still complete their
-    /// requests: a resumed session would resend an acknowledged publish, and a granted
-    /// subscription would be missing from the registry.
+    /// connection (see [`Self::end_lost`]).
     async fn on_cancel(&mut self, framed: &mut FramedWrite<W, V5Codec>) -> WriteOutcome {
-        let pending_disconnect = match self.apply_queued_acks() {
-            Ok(reason) => reason,
-            Err(outcome) => return self.finish(outcome),
-        };
-        // The read task ended on a packet it could not accept and queued a DISCONNECT reason;
-        // the cancel can win the race against that message.
-        if let Some(reason) = pending_disconnect {
-            send_disconnect_best_effort(framed, reason).await;
+        self.end_lost(framed, WriteOutcome::Cancelled, None).await
+    }
+
+    /// Ends a session that is lost or given up rather than shut down. Acknowledgements the
+    /// read task already queued still complete their requests: a resumed session would resend
+    /// an acknowledged publish, and a granted subscription would be missing from the registry.
+    /// A DISCONNECT the session owes still goes out, best effort: `reason` (ours, 0x82 for a
+    /// broker violation), or the one the read task asked for, taken up or still queued. One
+    /// already in the buffer, whose flush was cut short, is only flushed: nothing may follow it
+    /// ([MQTT-3.14.4-1]). After a failed write nothing is tried.
+    async fn end_lost(
+        &mut self,
+        framed: &mut FramedWrite<W, V5Codec>,
+        mut outcome: WriteOutcome,
+        mut reason: Option<DisconnectReason>,
+    ) -> WriteOutcome {
+        let pending_acks = self.links.shared.pending_acks();
+        match self.apply_queued_acks() {
+            Ok(queued) => reason = reason.or(pending_acks.owed_disconnect()).or(queued),
+            // A broken acknowledgement in the queue is the broker's violation.
+            Err(broken) => {
+                reason = Some(DisconnectReason::ProtocolError);
+                if matches!(outcome, WriteOutcome::Cancelled) {
+                    outcome = broken;
+                }
+            }
         }
-        self.links.shared.pending_acks().close();
-        self.finish(WriteOutcome::Cancelled)
+        if !matches!(outcome, WriteOutcome::Transport(_)) {
+            io::send_last_disconnect(framed, reason, pending_acks, io::PENDING_DISCONNECT_BUDGET).await;
+        }
+        pending_acks.close();
+        self.finish(outcome)
     }
 
     /// Whether the broker answered since the last PINGREQ; ends the connection if not.
@@ -1094,7 +1113,7 @@ where
 
     /// Ends the task for a hot exit. `Shutdown` means `shutdown_notify` won: the graceful
     /// DISCONNECT follows, as from the notify arm. A broker violation gets a DISCONNECT 0x82;
-    /// other outcomes end without one.
+    /// other outcomes only the one the session owes ([`Self::end_lost`]).
     async fn finish_hot(
         &mut self,
         framed: &mut FramedWrite<W, V5Codec>,
@@ -1124,18 +1143,14 @@ where
                 graceful_disconnect(framed, graceful, read_done).await
             }
             WriteOutcome::BrokerViolation(error) => {
-                send_disconnect_best_effort(framed, DisconnectReason::ProtocolError).await;
-                links.shared.pending_acks().close();
-                self.finish(WriteOutcome::Protocol(error))
+                self.end_lost(
+                    framed,
+                    WriteOutcome::Protocol(error),
+                    Some(DisconnectReason::ProtocolError),
+                )
+                .await
             }
-            other => {
-                // The connection is gone (a write failed, the session was cancelled mid-flush):
-                // acknowledgements the read task already queued still complete their requests.
-                if matches!(other, WriteOutcome::Transport(_) | WriteOutcome::Cancelled) {
-                    let _ = self.apply_queued_acks();
-                }
-                self.finish(other)
-            }
+            other => self.end_lost(framed, other, None).await,
         }
     }
 }

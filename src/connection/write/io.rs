@@ -240,7 +240,7 @@ where
     let drained = tokio::time::timeout(flush_budget, drain).await;
     read_stop.cancel();
     // Out of budget or failed: acknowledgements the read task queued still complete theirs.
-    let _ = apply_queued_acks(
+    let queued = apply_queued_acks(
         control_rx,
         waiters,
         publish_waiters,
@@ -258,16 +258,16 @@ where
         Ok(Err(WriteOutcome::Transport(_))) => WriteOutcome::Shutdown,
         Ok(Err(outcome)) => outcome,
         Err(_elapsed) => {
-            // Budget exhausted: still attempt DISCONNECT so the peer sees a clean reason, unless
-            // the drain fed one already ([MQTT-3.14.4-1]: nothing after it, not a second one).
-            // Bound the attempt so a stuck socket cannot hang past the graceful path.
-            if !pending_acks.is_closed() {
-                let _ = tokio::time::timeout(Duration::from_millis(50), async {
-                    feed_last_disconnect(framed, disconnect_reason, flush_abort, pending_acks).await?;
-                    flush_writes(framed, flush_abort).await
-                })
-                .await;
-            }
+            // Budget exhausted: still attempt DISCONNECT so the peer sees a clean reason. One the
+            // drain fed already is only flushed ([MQTT-3.14.4-1]: nothing after it, not a second
+            // one). A protocol error the read task queued meanwhile keeps its reason, so the
+            // broker still publishes the Will. Bound the attempt so a stuck socket cannot hang
+            // past the graceful path.
+            let reason = match queued {
+                Ok(queued) => queued.unwrap_or(disconnect_reason),
+                Err(_) => DisconnectReason::ProtocolError,
+            };
+            send_last_disconnect(framed, Some(reason), pending_acks, Duration::from_millis(50)).await;
             // The read task may still run: `read_done` was not awaited.
             pending_acks.close();
             WriteOutcome::Shutdown
@@ -380,19 +380,25 @@ where
 /// waiting for this task.
 pub(super) const PENDING_DISCONNECT_BUDGET: Duration = Duration::from_secs(1);
 
-/// Best-effort DISCONNECT with `reason` at the end of a session: 0x82 for a
-/// [`WriteOutcome::BrokerViolation`] (§4.13), or the reason the read task queued for a packet it
-/// could not accept ([MQTT-3.14.1-1]) when the cancel won the race against that message.
-pub(super) async fn send_disconnect_best_effort<W>(framed: &mut FramedWrite<W, V5Codec>, reason: DisconnectReason)
-where
+/// The connection's last DISCONNECT, best effort within `budget`: `reason` (without one nothing
+/// is sent), unless one is in the buffer already ([`PendingAcks::is_closed`]): that one is only
+/// flushed, nothing may follow it ([MQTT-3.14.4-1]).
+pub(super) async fn send_last_disconnect<W>(
+    framed: &mut FramedWrite<W, V5Codec>,
+    reason: Option<DisconnectReason>,
+    pending_acks: &PendingAcks,
+    budget: Duration,
+) where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let disconnect = send_packet(
-        framed,
-        Packet::Disconnect(Disconnect::new(reason)),
-        FlushAbort::Graceful,
-    );
-    let _ = tokio::time::timeout(PENDING_DISCONNECT_BUDGET, disconnect).await;
+    let last = async {
+        if !pending_acks.is_closed() {
+            let Some(reason) = reason else { return Ok(()) };
+            feed_last_disconnect(framed, reason, FlushAbort::Graceful, pending_acks).await?;
+        }
+        flush_writes(framed, FlushAbort::Graceful).await
+    };
+    let _ = tokio::time::timeout(budget, last).await;
 }
 
 /// The requests a session's last acknowledgements complete.
