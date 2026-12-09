@@ -1059,7 +1059,8 @@ async fn cancelled_qos1_publish_keeps_packet_id_until_puback() {
     let _ = timeout(Duration::from_secs(2), peer).await;
 }
 
-/// Pre-encode cancel: closed oneshot skips alloc so capacity stays available.
+/// Pre-encode cancel: a publish whose caller is gone is not sent and takes no Packet
+/// Identifier, so the only one (capacity 1) is left for the next publish.
 #[tokio::test(start_paused = true)]
 async fn closed_publish_reply_before_encode_skips_packet_id_alloc() {
     use crate::codec::{DecodedFrame, Packet};
@@ -1067,12 +1068,11 @@ async fn closed_publish_reply_before_encode_skips_packet_id_alloc() {
     let (framed, peer_end) = duplex_framed_write();
     let peer = tokio::spawn(async move {
         let mut framed = FramedRead::new(peer_end, V5Codec::with_max_packet_size(0));
-        let mut saw_publish = false;
+        let mut topics = Vec::new();
         let _ = timeout(Duration::from_millis(150), async {
             while let Some(frame) = framed.next().await {
-                if let Ok((DecodedFrame::Publish(_), _)) = frame {
-                    saw_publish = true;
-                    break;
+                if let Ok((DecodedFrame::Publish(publish), _)) = &frame {
+                    topics.push(publish.message.topic.to_string());
                 }
                 if let Ok((DecodedFrame::Control(Packet::Disconnect(_)), _)) = frame {
                     break;
@@ -1080,7 +1080,7 @@ async fn closed_publish_reply_before_encode_skips_packet_id_alloc() {
             }
         })
         .await;
-        saw_publish
+        topics
     });
 
     let harness = spawn_write_task(
@@ -1117,7 +1117,10 @@ async fn closed_publish_reply_before_encode_skips_packet_id_alloc() {
     harness
         .command_tx
         .try_send(ClientCommand::Publish {
-            message,
+            message: PublishMessage {
+                topic: ByteString::from_static("t/live"),
+                ..message
+            },
             qos: QoS::AtLeastOnce,
             retain: false,
             reply: reply2_tx,
@@ -1132,11 +1135,11 @@ async fn closed_publish_reply_before_encode_skips_packet_id_alloc() {
     drop(harness.control_tx);
     harness.cancel.cancel();
     let _ = timeout(Duration::from_secs(2), harness.join).await;
-    let saw = timeout(Duration::from_secs(2), peer)
+    let topics = timeout(Duration::from_secs(2), peer)
         .await
         .expect("peer timeout")
         .expect("peer join");
-    assert!(saw, "follow-up publish after pre-encode cancel must reach the wire");
+    assert_eq!(topics, ["t/live"], "only the live publish, with the only Packet Identifier");
 }
 
 /// Pending inbound PUBACKs are flushed before DISCONNECT.
