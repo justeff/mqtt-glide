@@ -725,7 +725,7 @@ impl MqttClient {
             SessionPhase::Connected { generation, .. } => *generation,
             _ => return Err(ClientError::NotConnected),
         };
-        let (reply, answer) = oneshot::channel();
+        let (reply, mut answer) = oneshot::channel();
         requests
             .push(generation, reply)
             .map_err(|_| ClientError::Backpressure(crate::BackpressureKind::Reauthentication))?;
@@ -736,8 +736,9 @@ impl MqttClient {
             // The read task answers before the driver publishes the end of the connection,
             // so a broker's refusal still wins over the plain loss.
             biased;
-            answered = answer => answered.unwrap_or(Err(ClientError::ConnectionLost)),
-            _ = ended => Err(ClientError::ConnectionLost),
+            answered = &mut answer => answered.unwrap_or(Err(ClientError::ConnectionLost)),
+            // The answer may have come between the two polls of this select.
+            _ = ended => answer.try_recv().unwrap_or(Err(ClientError::ConnectionLost)),
         }
     }
 
