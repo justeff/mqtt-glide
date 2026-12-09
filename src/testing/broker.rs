@@ -980,11 +980,12 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                     let ack = answer.map_or_else(|| PubAck::new(PublishAckReason::Success), |answer| answer(&received));
                     (packet_id, ack)
                 });
-                // Recorded and routed before the PUBACK: a client that saw it acknowledged
-                // finds it in `received()` and at the subscribers.
+                // Routed, then recorded, both before the PUBACK: a client that saw it
+                // acknowledged finds it in `received()`, and one found there is at the
+                // subscribers too.
                 if ack.as_ref().is_none_or(|(_, ack)| ack.reason.is_success()) {
-                    lock(&shared).received.push(received);
                     route(&shared, Some(id), delivery);
+                    lock(&shared).received.push(received);
                     shared.changed.notify_waiters();
                 }
                 if let Some((packet_id, ack)) = ack.filter(|_| !withhold) {
@@ -1053,16 +1054,18 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                             });
                         }
                     }
-                }
-                let _ = tx.send(Outgoing::Packet(Packet::SubscribeAck(SubscribeAck {
-                    packet_id: subscribe.packet_id,
-                    status,
-                    properties: Vec::new(),
-                    reason_string: None,
-                })));
-                if let Some(conn) = lock(&shared).connections.get_mut(&id) {
-                    for delivery in retained {
-                        conn.deliver(delivery);
+                    // The SUBACK, then the retained messages, under the lock: a message routed
+                    // meanwhile comes after them, not before.
+                    let _ = tx.send(Outgoing::Packet(Packet::SubscribeAck(SubscribeAck {
+                        packet_id: subscribe.packet_id,
+                        status,
+                        properties: Vec::new(),
+                        reason_string: None,
+                    })));
+                    if let Some(conn) = state.connections.get_mut(&id) {
+                        for delivery in retained {
+                            conn.deliver(delivery);
+                        }
                     }
                 }
                 shared.changed.notify_waiters();
