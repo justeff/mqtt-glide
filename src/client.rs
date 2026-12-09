@@ -706,7 +706,9 @@ impl MqttClient {
     /// # Errors
     ///
     /// - [`ClientError::Invalid`]: no [`ConnectOptions::authenticator`] is set.
-    /// - [`ClientError::NotConnected`]: no connection is up; the next one authenticates afresh.
+    /// - [`ClientError::NotConnected`]: no connection is up, or a new one is still restoring
+    ///   the subscriptions (before [`SessionPhase::Connected`](crate::SessionPhase::Connected));
+    ///   the next one authenticates afresh.
     /// - [`ClientError::Backpressure`]: several re-authentications are waiting already.
     /// - [`ClientError::Auth`]: the authenticator failed, or the broker refused the client
     ///   (DISCONNECT 0x87 Not authorized, or 0x8C Bad authentication method as
@@ -716,8 +718,9 @@ impl MqttClient {
     ///   client reconnects per its [`ReconnectPolicy`] and authenticates anew.
     /// - [`ClientError::Timeout`]: the broker did not answer an AUTH within
     ///   [`ConnectOptions::ack_timeout`]; the connection was closed.
-    /// - [`ClientError::ConnectionLost`]: the connection ended otherwise during the exchange.
-    /// - [`ClientError::ShuttingDown`]: [`Self::shutdown`] was called.
+    /// - [`ClientError::ConnectionLost`]: the connection ended otherwise during the exchange,
+    ///   also by a [`Self::shutdown`] that came while it ran.
+    /// - [`ClientError::ShuttingDown`]: [`Self::shutdown`] was called before.
     pub async fn reauthenticate(&self) -> Result<(), ClientError> {
         let Some(requests) = &self.reauth else {
             return Err(ClientError::Invalid(
