@@ -1762,11 +1762,7 @@ async fn a_puback_text_with_u0000_is_left_out() {
             .user_property("kept", "yes")
     });
     let (app, _rx) = client(&broker.url(), "app").await;
-    let response = app
-        .publish("t", "x")
-        .qos(QoS::AtLeastOnce)
-        .await
-        .expect("acknowledged");
+    let response = app.publish("t", "x").qos(QoS::AtLeastOnce).await.expect("acknowledged");
     assert_eq!(response.reason(), Some(PublishAckReason::NoMatchingSubscribers));
     assert_eq!(response.reason_string(), None);
     assert_eq!(response.user_properties().len(), 1);

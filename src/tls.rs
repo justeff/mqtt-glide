@@ -244,6 +244,10 @@ impl TlsConfig {
     pub(crate) fn client_config(&self) -> Result<rustls::ClientConfig, crate::ErrorDetail> {
         match self.build_client_config() {
             Err(_) if self.reads_files() => {
+                #[cfg(test)]
+                if let Some(rotate) = BEFORE_REREAD.take() {
+                    rotate();
+                }
                 std::thread::sleep(ROTATION_RETRY_DELAY);
                 self.build_client_config()
             }
@@ -299,6 +303,13 @@ impl TlsConfig {
 
 /// Pause before reading the certificate and key files a second time.
 const ROTATION_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[cfg(test)]
+thread_local! {
+    /// Runs on this thread before the second read: a test rotates the files there, between
+    /// the two reads, whatever the timing.
+    pub(crate) static BEFORE_REREAD: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
 
 fn client_auth_from_pem(
     builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,

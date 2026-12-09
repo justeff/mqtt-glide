@@ -1139,7 +1139,11 @@ async fn closed_publish_reply_before_encode_skips_packet_id_alloc() {
         .await
         .expect("peer timeout")
         .expect("peer join");
-    assert_eq!(topics, ["t/live"], "only the live publish, with the only Packet Identifier");
+    assert_eq!(
+        topics,
+        ["t/live"],
+        "only the live publish, with the only Packet Identifier"
+    );
 }
 
 /// Pending inbound PUBACKs are flushed before DISCONNECT.

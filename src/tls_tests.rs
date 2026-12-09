@@ -139,18 +139,14 @@ fn a_key_that_does_not_fit_the_chain_is_read_again() {
     let (chain, key) = (dir.join("tls.crt"), dir.join("tls.key"));
     std::fs::write(&chain, CLIENT).expect("chain");
     std::fs::write(&key, CLIENT2_KEY).expect("old key");
-    let rotation = {
-        let key = key.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            std::fs::write(&key, CLIENT_KEY).expect("new key");
-        })
-    };
+    let rotation_key = key.clone();
+    let rotate = move || std::fs::write(&rotation_key, CLIENT_KEY).expect("new key");
+    BEFORE_REREAD.set(Some(Box::new(rotate)));
 
     let tls = TlsConfig::ca_pem(CA).expect("ca").client_auth_pem_files(&chain, &key);
     let config = tls.client_config();
-    rotation.join().expect("rotation");
     let _ = std::fs::remove_dir_all(&dir);
+    assert!(BEFORE_REREAD.take().is_none(), "read twice");
     config.expect("the finished pair");
 }
 
@@ -252,16 +248,12 @@ fn a_file_missing_at_the_first_read_is_read_again() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let ca = dir.join("ca.pem");
     let _ = std::fs::remove_file(&ca);
-    let rotation = {
-        let ca = ca.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            std::fs::write(&ca, CA).expect("ca");
-        })
-    };
+    let rotation_ca = ca.clone();
+    let rotate = move || std::fs::write(&rotation_ca, CA).expect("ca");
+    BEFORE_REREAD.set(Some(Box::new(rotate)));
     let config = TlsConfig::ca_pem_file(&ca).client_config();
-    rotation.join().expect("rotation");
     let _ = std::fs::remove_dir_all(&dir);
+    assert!(BEFORE_REREAD.take().is_none(), "read twice");
     config.expect("read the second time");
 }
 
