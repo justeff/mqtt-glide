@@ -164,6 +164,51 @@ async fn a_refused_exchange_disconnects_before_it_invalidates() {
     assert!(after < Duration::from_secs(2), "DISCONNECT after {after:?}");
 }
 
+/// A broker that keeps challenging during the CONNECT gets as many answers as in a
+/// re-authentication, then DISCONNECT 0x80, and the attempt fails as the authenticator's.
+#[tokio::test]
+async fn a_broker_that_keeps_challenging_the_connect_is_cut_off() {
+    let (_client, driver, report) = run(
+        Some(Scripted::default()),
+        |options| options,
+        |mut read, mut write| async move {
+            let Some(Packet::Connect(_)) = next(&mut read).await else {
+                return Err("no CONNECT");
+            };
+            let mut answers = 0;
+            loop {
+                if write
+                    .send(auth(AuthReasonCode::ContinueAuth, METHOD, b"again"))
+                    .await
+                    .is_err()
+                {
+                    return Ok((answers, None));
+                }
+                match next(&mut read).await {
+                    Some(Packet::Auth(_)) => answers += 1,
+                    Some(Packet::Disconnect(disconnect)) => return Ok((answers, Some(disconnect.reason_code))),
+                    _ => return Ok((answers, None)),
+                }
+            }
+        },
+    )
+    .await;
+    let (answers, disconnect) = timeout(WAIT, report)
+        .await
+        .expect("script")
+        .expect("report")
+        .expect("CONNECT");
+    assert_eq!(answers, usize::from(super::reauth::MAX_CHALLENGES));
+    assert_eq!(disconnect, Some(DisconnectReason::UnspecifiedError));
+    assert!(
+        matches!(
+            driver_result(driver).await,
+            Err(ConnectionOutcome::Auth(AuthError::Provider(_)))
+        ),
+        "the authenticator's failure"
+    );
+}
+
 /// CONNECT carries the method and first data; the challenge is answered with AUTH 0x18 and the
 /// same method ([MQTT-4.12.0-3], [MQTT-4.12.0-5]); until the CONNACK the client sends nothing but
 /// AUTH, even with a publish queued ([MQTT-3.1.2-30]); the queued publish follows the CONNACK.

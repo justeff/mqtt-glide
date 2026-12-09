@@ -111,7 +111,7 @@ impl ReauthRequests {
 /// Broker challenges one re-authentication may take. SCRAM needs one; a broker that keeps
 /// answering with Continue Authentication would otherwise keep the exchange, and every
 /// `reauthenticate` call queued behind it, open for good, each round within `ack_timeout`.
-const MAX_CHALLENGES: u8 = 16;
+pub(super) const MAX_CHALLENGES: u8 = 16;
 
 /// What every connection's read task needs to run re-authentications.
 #[derive(Debug, Clone)]

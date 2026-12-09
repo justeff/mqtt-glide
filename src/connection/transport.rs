@@ -21,7 +21,7 @@ use crate::client::SharedCredentials;
 use crate::codec::v5::ToReasonCode;
 use crate::codec::{Auth, AuthReasonCode, ConnectAck, DecodeError, DecodedFrame, DisconnectReason, Packet, V5Codec};
 use crate::error::ErrorDetail;
-use crate::error::{ConnectionOutcome, ProtocolError, TransportError};
+use crate::error::{AuthError, ConnectionOutcome, ProtocolError, TransportError};
 use crate::options::ConnectOptions;
 
 type TlsIo = TlsStream<MarkWritten<TcpStream>>;
@@ -179,6 +179,7 @@ where
     .map_err(map_connect_send_error)?;
     progress.last_write = Some(tokio::time::Instant::now());
 
+    let mut challenges: u8 = 0;
     let ack = loop {
         let challenge = match within_connect(deadline, options, "CONNACK", read_connack(framed_read)).await? {
             Ok(HandshakePacket::ConnectAck(ack)) => break ack,
@@ -196,6 +197,19 @@ where
         if let Err(error) = check_broker_auth(&challenge, authenticator.method(), AuthReasonCode::ContinueAuth) {
             let outcome = ConnectionOutcome::Protocol(error);
             return Err(refuse_after_connect(progress, framed_write, DisconnectReason::ProtocolError, outcome).await);
+        }
+        // As many rounds as a re-authentication gets: a broker that never ends the exchange
+        // must not have the authenticator sign until the connect timeout, on every attempt.
+        challenges += 1;
+        if challenges > super::reauth::MAX_CHALLENGES {
+            let error = AuthError::Provider(detail!(
+                "broker kept challenging: more than {} rounds",
+                super::reauth::MAX_CHALLENGES
+            ));
+            let outcome = ConnectionOutcome::Auth(error);
+            return Err(
+                refuse_after_connect(progress, framed_write, DisconnectReason::UnspecifiedError, outcome).await,
+            );
         }
         let answered = within_connect(
             deadline,
