@@ -384,13 +384,17 @@ async fn a_hanging_certificate_file_is_bounded_by_the_connect_timeout() {
         .status()
         .expect("mkfifo");
     assert!(made.success(), "mkfifo");
-    // Lets the blocked read finish after the test, or the test fail instead of hang without the fix.
+    // Lets the blocked read finish after the test, or the test fail instead of hang without the
+    // fix. With a valid CA: an empty read would be retried and block on the FIFO again, and the
+    // runtime waits for that blocking read when it shuts down.
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let unblock = {
         let fifo = fifo.clone();
         std::thread::spawn(move || {
             let _ = done_rx.recv_timeout(Duration::from_secs(5));
-            drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+            if let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(&fifo) {
+                let _ = std::io::Write::write_all(&mut writer, &read("ca.pem"));
+            }
         })
     };
 
