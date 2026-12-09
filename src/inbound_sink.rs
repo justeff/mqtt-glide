@@ -15,6 +15,7 @@ pub struct InboundSinkClosed;
 /// Carries the message by value (same shape as flume / Tokio `TrySendError`) so the
 /// full-buffer path can await [`InboundSink::send`] without an extra heap allocation.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum InboundTrySendError {
     /// Channel is at capacity; message is returned for a blocking [`InboundSink::send`].
     #[error("inbound sink full")]
