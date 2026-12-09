@@ -681,8 +681,8 @@ where
         topic_filters: filters,
     });
 
-    let result = send_request(framed, packet, flush_abort).await;
-    if let Some(error) = request_error(&result)
+    let (failed, sent) = send_request(framed, packet, flush_abort).await;
+    if let Some(error) = failed
         && let Some(pending) = waiters.remove_subscribe(packet_id)
     {
         inflight.release_subscribe(packet_id);
@@ -690,7 +690,7 @@ where
             let _ = reply.send(Err(error));
         }
     }
-    result.map(drop)
+    sent
 }
 
 /// Validates subscribe filters before SUBSCRIBE encode
@@ -804,46 +804,53 @@ where
         topic_filters: filters,
     });
 
-    let result = send_request(framed, packet, flush_abort).await;
-    if let Some(error) = request_error(&result)
+    let (failed, sent) = send_request(framed, packet, flush_abort).await;
+    if let Some(error) = failed
         && let Some(pending) = waiters.remove_unsubscribe(packet_id)
     {
         inflight.release_subscribe(packet_id);
         let _ = pending.reply.send(Err(error));
     }
-    result.map(drop)
+    sent
 }
 
-/// What the caller of a failed [`send_request`] gets.
-fn request_error(result: &Result<Result<(), ClientError>, WriteOutcome>) -> Option<ClientError> {
-    match result {
-        Ok(Ok(())) => None,
-        Ok(Err(error)) => Some(error.clone()),
-        Err(outcome) => Some(app_error_from_write_outcome(outcome)),
-    }
-}
-
-/// Sends a SUBSCRIBE or UNSUBSCRIBE. One the broker could not take (a topic filter over
-/// 65535 bytes, a packet over its Maximum Packet Size, [MQTT-3.2.2-15]) is refused like such
-/// a publish: the encoder wrote nothing, so `Ok(Err(_))` and the connection stays.
+/// Sends a SUBSCRIBE or UNSUBSCRIBE: gives the error its caller gets (`None` while its answer
+/// may still come) and whether the session goes on. One the broker could not take (a topic
+/// filter over 65535 bytes, a packet over its Maximum Packet Size, [MQTT-3.2.2-15]) is refused
+/// like such a publish: the encoder wrote nothing, so the connection stays.
 async fn send_request<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     packet: Packet,
     flush_abort: FlushAbort<'_>,
-) -> Result<Result<(), ClientError>, WriteOutcome>
+) -> (Option<ClientError>, Result<(), WriteOutcome>)
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    super::io::flush_before_feed(framed, flush_abort).await?;
+    let ended = |outcome: WriteOutcome| (Some(app_error_from_write_outcome(&outcome)), Err(outcome));
+    if let Err(outcome) = super::io::flush_before_feed(framed, flush_abort).await {
+        return ended(outcome);
+    }
     match framed.feed(packet).await {
-        Ok(()) => flush_writes(framed, flush_abort).await.map(Ok),
-        Err(EncodeError::OverMaxPacketSize { size, max }) => Ok(Err(ClientError::Invalid(detail!(
-            "request exceeds maximum packet size ({size} > {max})"
-        )))),
-        Err(EncodeError::InvalidLength) => Ok(Err(ClientError::Invalid(
-            "topic filter over 65535 bytes, or a request over 268435455 bytes".into(),
-        ))),
-        Err(other) => Err(map_encode_error(other)),
+        Ok(()) => match flush_writes(framed, flush_abort).await {
+            Ok(()) => (None, Ok(())),
+            // In the buffer when `shutdown()` cut its flush short: the drain sends it and waits
+            // for its answer, so its Packet Identifier stays taken.
+            Err(WriteOutcome::Shutdown) => (None, Err(WriteOutcome::Shutdown)),
+            Err(outcome) => ended(outcome),
+        },
+        Err(EncodeError::OverMaxPacketSize { size, max }) => (
+            Some(ClientError::Invalid(detail!(
+                "request exceeds maximum packet size ({size} > {max})"
+            ))),
+            Ok(()),
+        ),
+        Err(EncodeError::InvalidLength) => (
+            Some(ClientError::Invalid(
+                "topic filter over 65535 bytes, or a request over 268435455 bytes".into(),
+            )),
+            Ok(()),
+        ),
+        Err(other) => ended(map_encode_error(other)),
     }
 }
 

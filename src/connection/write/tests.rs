@@ -40,6 +40,8 @@ struct WriteTaskHandle {
     acks_closed: Box<dyn Fn() -> bool + Send + Sync>,
     /// The application's `shutdown()`.
     shutdown_notify: StopSignal,
+    /// Held while the read task "runs" ([`WriteSessionOverrides::read_task_runs`]).
+    _read_done: Option<oneshot::Sender<()>>,
 }
 
 type QueueAcks = Box<dyn Fn(&[u16]) -> bool + Send + Sync>;
@@ -75,6 +77,9 @@ struct WriteSessionOverrides {
     socket_written: Option<Arc<AtomicBool>>,
     /// How long a SUBACK, PUBACK or UNSUBACK may take.
     ack_timeout: Duration,
+    /// A read task that still runs, so a `shutdown()` drain waits for acknowledgements;
+    /// otherwise it has ended.
+    read_task_runs: bool,
 }
 
 impl Default for WriteSessionOverrides {
@@ -90,6 +95,7 @@ impl Default for WriteSessionOverrides {
             handoff_stalled: Arc::default(),
             socket_written: None,
             ack_timeout: Duration::from_secs(30),
+            read_task_runs: false,
         }
     }
 }
@@ -106,7 +112,8 @@ fn duplex_framed_write() -> (FramedWrite<tokio::io::DuplexStream, V5Codec>, toki
 /// Spawns [`run`] over `framed` with a fresh set of test channels and a [`WriteSession`]
 /// built from `overrides` (see [`WriteSessionOverrides::default`] for the shared skeleton).
 ///
-/// No paired read task exists in these unit tests, so `read_done` is completed immediately.
+/// No paired read task exists in these unit tests, so `read_done` is completed immediately
+/// unless [`WriteSessionOverrides::read_task_runs`].
 fn spawn_write_task<W>(framed: FramedWrite<W, V5Codec>, overrides: WriteSessionOverrides) -> WriteTaskHandle
 where
     W: AsyncWrite + Unpin + Send + 'static,
@@ -117,7 +124,12 @@ where
     let shutdown_notify = StopSignal::new();
     let cancel = StopSignal::new();
     let (read_done_tx, read_done_rx) = oneshot::channel();
-    let _ = read_done_tx.send(());
+    let read_done = if overrides.read_task_runs {
+        Some(read_done_tx)
+    } else {
+        let _ = read_done_tx.send(());
+        None
+    };
     let subscription_registry = Arc::new(RwLock::new(SubscriptionRegistry::default()));
     if !overrides.restore.is_empty() {
         let mut registry = subscription_registry.write().expect("registry");
@@ -185,6 +197,7 @@ where
         queue_acks,
         acks_closed,
         shutdown_notify,
+        _read_done: read_done,
     }
 }
 
@@ -3022,6 +3035,69 @@ async fn a_cancel_during_the_flush_before_a_protocol_disconnect_still_sends_it()
         .expect("write task ends")
         .expect("join");
     assert_eq!(outcome, WriteOutcome::Cancelled);
+}
+
+/// `shutdown()` while a SUBSCRIBE already in the buffer waits for a full socket: the drain
+/// sends it and waits for its SUBACK, which completes the caller, and its Packet Identifier
+/// stays taken until then (no publish of the drain may reuse it).
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_a_subscribe_flush_waits_for_its_suback() {
+    use crate::codec::{DecodedFrame, Packet};
+
+    let (framed, peer_end) = duplex_framed_write();
+    let harness = spawn_write_task(
+        framed,
+        WriteSessionOverrides {
+            read_task_runs: true,
+            ..WriteSessionOverrides::default()
+        },
+    );
+    let (reply, _ticket) = publish_reply(true);
+    harness
+        .command_tx
+        .send(ClientCommand::Publish {
+            message: pipe_filling_publish(),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            reply,
+        })
+        .await
+        .expect("publish");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (subscribed, subscribe_rx) = oneshot::channel();
+    harness
+        .command_tx
+        .send(ClientCommand::Subscribe {
+            id: None,
+            filters: vec![(ByteString::from_static("t/s"), SubscriptionOptions::default())],
+            reply: subscribed,
+        })
+        .await
+        .expect("subscribe");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.shutdown_notify.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut peer = FramedRead::new(peer_end, V5Codec::with_max_packet_size(0));
+    let subscribe_id = loop {
+        let frame = timeout(Duration::from_secs(1), peer.next())
+            .await
+            .expect("a frame")
+            .expect("open")
+            .expect("decodes");
+        if let DecodedFrame::Control(Packet::Subscribe(subscribe)) = frame.0 {
+            break subscribe.packet_id;
+        }
+    };
+    harness
+        .control_tx
+        .try_send(subscribe_ack(subscribe_id))
+        .expect("suback");
+    let answer = timeout(Duration::from_secs(1), subscribe_rx)
+        .await
+        .expect("answered")
+        .expect("reply");
+    assert!(answer.is_ok(), "{answer:?}");
 }
 
 /// A SUBACK with the wrong number of reason codes ends the session with a DISCONNECT 0x82,
