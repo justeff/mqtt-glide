@@ -114,6 +114,17 @@ async fn broker_that_stops_reading_ends_the_session(#[case] keep_alive: Duration
     let run = tokio::spawn(connection.run());
     await_connected(&mut phase).await;
 
+    // A QoS 1 caller whose own wait outlasts the test: the end of the session answers it.
+    let qos1 = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .publish("t/qos1", "x")
+                .qos(QoS::AtLeastOnce)
+                .ack_timeout(Some(Duration::from_secs(60)))
+                .await
+        }
+    });
     // Fill the socket buffers in both directions' kernels.
     let payload = bytes::Bytes::from(vec![0u8; 60 * 1024]);
     let mut pending = Vec::new();
@@ -139,6 +150,14 @@ async fn broker_that_stops_reading_ends_the_session(#[case] keep_alive: Duration
         }
         other => panic!("expected a transport loss within 8 s, got {other:?}"),
     }
+    let answered = timeout(Duration::from_secs(2), qos1)
+        .await
+        .expect("the QoS 1 caller is answered when the session ends")
+        .expect("join");
+    assert!(
+        matches!(&answered, Err(error) if error.error == crate::ClientError::ConnectionLost),
+        "{answered:?}"
+    );
     client.shutdown().await;
     let _ = timeout(Duration::from_secs(3), run).await;
 }
