@@ -2143,6 +2143,43 @@ fn publish_that_only_fits_without_a_new_alias_is_sent_without_one() {
     );
 }
 
+/// A one-byte topic gains bytes from a reused alias (its property outweighs the topic it
+/// replaces): a publish that fits only without one goes out with the topic, and the binding
+/// stays.
+#[test]
+fn publish_that_only_fits_without_its_bound_alias_is_sent_without_it() {
+    use crate::codec::OutboundTopicAlias;
+    use crate::connection::topic_alias::OutboundTopicAliases;
+
+    let message = |payload: usize| PublishMessage {
+        topic: ByteString::from_static("t"),
+        payload: Bytes::from(vec![7u8; payload]),
+        properties: Default::default(),
+    };
+    let delivery = PublishDelivery {
+        dup: false,
+        retain: false,
+        qos: QoS::AtMostOnce,
+        packet_id: None,
+    };
+    let mut plain = BytesMut::new();
+    encode_publish(&message(200), delivery, u32::MAX, &mut plain).expect("encode");
+    let mut codec = V5Codec::with_max_packet_size(0);
+    codec.set_max_outbound_size(u32::try_from(plain.len()).expect("small"));
+    let mut framed = FramedWrite::new(tokio::io::sink(), codec);
+    let mut aliases = OutboundTopicAliases::new(4);
+    // A small publish binds the alias.
+    io::feed_publish(&mut framed, &mut aliases, &message(10), delivery).expect("binds");
+    framed.write_buffer_mut().clear();
+
+    io::feed_publish(&mut framed, &mut aliases, &message(200), delivery).expect("fits without the alias");
+    assert_eq!(framed.write_buffer().len(), plain.len());
+    assert!(
+        matches!(aliases.choose(&message(0).topic), Some(OutboundTopicAlias::Reuse(_))),
+        "the binding stays"
+    );
+}
+
 /// A connection that fails while the resumed session's publishes are being resent leaves the
 /// ones not resent yet, and the never-sent ones, in the carry for the next connection
 /// ([MQTT-4.4.0-1]) instead of dropping them.

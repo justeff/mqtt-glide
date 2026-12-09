@@ -896,12 +896,12 @@ where
             }
             Ok(())
         }
-        // Binding an alias adds its property next to the full topic, a few bytes that can tip a
-        // publish just under the broker's Maximum Packet Size over it; it fits without one.
-        // The encoder left nothing behind, and an alias not committed was never bound.
-        Err(EncodeError::OverMaxPacketSize { .. })
-            if matches!(alias, Some(crate::codec::OutboundTopicAlias::Assign(_))) =>
-        {
+        // An alias adds its property: a few bytes next to the full topic when it is bound, more
+        // than a topic of one or two bytes saves when it is reused. Either can tip a publish
+        // just under the broker's Maximum Packet Size over it; it fits without one. The
+        // encoder left nothing behind, an alias not committed was never bound, and a bound
+        // one stays bound.
+        Err(EncodeError::OverMaxPacketSize { .. }) if alias.is_some() => {
             encode_publish(message, delivery, max_out, framed.write_buffer_mut())
         }
         Err(error) => Err(error),
