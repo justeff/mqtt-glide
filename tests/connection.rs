@@ -1282,7 +1282,7 @@ async fn cancelled_requester_leaves_no_route_behind() {
 
 /// `shutdown()` while the CONNACK is still due ends the attempt with a Normal Disconnection: the
 /// broker may have accepted the CONNECT already, and a dropped connection would make it publish
-/// the Will. DISCONNECT may precede the CONNACK ([MQTT-3.1.2-30]).
+/// the Will. DISCONNECT may precede the CONNACK (§3.1.4).
 #[tokio::test]
 async fn shutdown_before_the_connack_sends_disconnect() {
     let (connect_seen_tx, connect_seen_rx) = tokio::sync::oneshot::channel();

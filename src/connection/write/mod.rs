@@ -431,7 +431,7 @@ pub(crate) struct InflightPublish {
 }
 
 /// The Message Expiry Interval a publish was first sent with, and when. A resend carries what
-/// is left of it, as a broker does when it forwards a message ([MQTT-3.3.2-6]): resending the
+/// is left of it, as a broker does when it forwards a message (§3.3.2.3.3): resending the
 /// full interval would let the message outlive its lifetime by the time the reconnect took.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExpiryClock {

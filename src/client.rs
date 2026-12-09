@@ -2747,7 +2747,7 @@ mod tests {
     }
 
     /// A resend carries what is left of the Message Expiry Interval, counted from the first
-    /// transmission ([MQTT-3.3.2-6] applied to the client's own resend), at least 1 s; a
+    /// transmission (§3.3.2.3.3 applied to the client's own resend), at least 1 s; a
     /// message without one is resent without one.
     #[tokio::test]
     async fn resend_counts_down_the_message_expiry() {

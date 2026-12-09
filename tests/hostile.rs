@@ -554,7 +554,7 @@ async fn attack_is_answered_with_disconnect_reason(#[case] attack: Vec<u8>, #[ca
 #[case::suback_for_unknown_id(suback(7, &[0]), 0)]
 #[case::unsuback_for_unknown_id(unsuback(8, &[0]), 0)]
 #[case::puback_with_large_id(puback(60_000), 0)]
-// [MQTT-3.3.1-2] binds the sender, and DUP carries no meaning at QoS 0.
+// §3.3.1.1 binds only the sender, and DUP carries no meaning at QoS 0.
 #[case::publish_dup_on_qos0(pkt(0x38, &[&utf8("a/b")[..], &[0], &b"x"[..]].concat()), 1)]
 #[case::subscription_identifier_zero(publish("a", 0, 0, &[prop::varint(0x0B, 0)], b"x"), 1)]
 #[case::invalid_utf8_with_payload_format_indicator(publish("a", 0, 0, &[prop::u8(0x01, 1)], &[0xC3, 0x28, 0xFF]), 1)]

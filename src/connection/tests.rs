@@ -14,7 +14,7 @@ use crate::error::{AuthError, ProtocolError};
 use crate::options::ConnectOptions;
 use crate::util::BrokerUrl;
 
-/// [MQTT-4.13.2-1] A broker DISCONNECT ends the session and keeps its reason and Reason String.
+/// A broker DISCONNECT ends the session and keeps its reason and Reason String (§4.13.2).
 #[test]
 fn map_broker_disconnect_classifies_error_reason_codes() {
     use crate::codec::{Disconnect, DisconnectReason};

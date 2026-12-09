@@ -223,7 +223,7 @@ async fn mosquitto_publish_properties_roundtrip() {
     let enqueued = next(&mut c.inbound, "the echo").await;
     assert_eq!(&*enqueued.topic, topic);
     assert_eq!(&*enqueued.payload, b"props-body");
-    // The broker sends what is left of it: a second may have passed ([MQTT-3.3.2-6]).
+    // The broker sends what is left of it: a second may have passed (§3.3.2.3.3).
     assert!(
         enqueued
             .properties

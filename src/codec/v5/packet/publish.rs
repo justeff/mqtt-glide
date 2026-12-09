@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(publish.message.payload.as_ref(), b"data");
     }
 
-    /// A QoS 0 PUBLISH with DUP 1 breaks [MQTT-3.3.1-2] on the sender's side; the receiver
+    /// A QoS 0 PUBLISH with DUP 1 breaks §3.3.1.1 on the sender's side; the receiver
     /// delivers it with DUP cleared instead of dropping the connection.
     #[test]
     fn publish_decode_qos0_dup_cleared() {

@@ -10,10 +10,10 @@ only when a test names it.
 | | Statements |
 |---|---:|
 | Binding a client (or both peers, the sender, the receiver) | 109 |
-| … ✅ named by at least one test | 107 |
+| … ✅ named by at least one test | 106 |
 | … 🟡 implemented, cited only in library code | 0 |
 | … ❌ no reference yet | 0 |
-| … ⚠️ deliberately read or applied differently (the note says why) | 2 |
+| … ⚠️ deliberately read or applied differently (the note says why) | 3 |
 | Binding only the Server | 117 |
 | Part of a feature this client does not implement (QoS 2) | 25 |
 
@@ -26,7 +26,7 @@ covered by the statement that binds the client.
 | Statement | Status | Evidence |
 |---|---|---|
 | **[MQTT-1.5.4-1]** The character data in a UTF-8 Encoded String MUST be well-formed UTF-8 as defined by the Unicode specification [Unicode] and restated in RFC 3629 [RFC3629]. In particular, the character data MUST NOT include encodings of code points between U+D800 and U+DFFF. | ✅ tested | `decode_bytestring_rejects_ill_formed_utf8_and_surrogates` (src/codec/utils/primitives.rs) |
-| **[MQTT-1.5.4-2]** A UTF-8 Encoded String MUST NOT include an encoding of the null character U+0000. | ✅ tested | `encode_publish_rejects_disallowed_code_points_in_utf8_properties` (src/codec/v5/encode.rs)<br>`connect_encode_rejects_invalid_will_topics` (src/codec/v5/packet/connect.rs)<br>`validate_share_name_rejects_nul` (src/util/shared_filter.rs) |
+| **[MQTT-1.5.4-2]** A UTF-8 Encoded String MUST NOT include an encoding of the null character U+0000. | ✅ tested | `encode_publish_rejects_disallowed_code_points_in_utf8_properties` (src/codec/v5/encode.rs)<br>`connect_encode_rejects_invalid_will_topics` (src/codec/v5/packet/connect.rs)<br>`connect_encode_rejects_nul_in_utf8_fields` (src/codec/v5/packet/connect.rs)<br>+1 more |
 | **[MQTT-1.5.4-3]** A UTF-8 encoded sequence 0xEF 0xBB 0xBF is always interpreted as U+FEFF ("ZERO WIDTH NO-BREAK SPACE") wherever it appears in a string and MUST NOT be skipped over or stripped off by a packet receiver. | ✅ tested | `decode_mqtt_utf8_string_preserves_bom` (src/codec/utils/primitives.rs) |
 | **[MQTT-1.5.5-1]** The encoded value MUST use the minimum number of bytes necessary to represent the value. | ✅ tested | `variable_length_rejects_non_minimal_encoding` (src/codec/utils/framing.rs) |
 | **[MQTT-1.5.7-1]** Both strings MUST comply with the requirements for UTF-8 Encoded Strings. | ✅ tested | `user_property_decode_rejects_invalid_utf8` (src/codec/v5/decode.rs) |
@@ -42,7 +42,7 @@ covered by the statement that binds the client.
 | Statement | Status | Evidence |
 |---|---|---|
 | **[MQTT-2.2.1-2]** A PUBLISH packet MUST NOT contain a Packet Identifier if its QoS value is set to 0. | ✅ tested | `qos0_publish_reaches_wire_without_packet_id` (src/client.rs) |
-| **[MQTT-2.2.1-3]** Each time a Client sends a new SUBSCRIBE, UNSUBSCRIBE,or PUBLISH (where QoS > 0) MQTT Control Packet it MUST assign it a non-zero Packet Identifier that is currently unused. | ✅ tested | `in_flight_qos1_publishes_have_distinct_packet_ids_until_puback` (src/client.rs)<br>`released_publish_id_is_reused_while_the_others_stay_reserved` (src/connection/packet_id.rs)<br>`cancelled_qos1_publish_keeps_packet_id_until_puback` (src/connection/write/tests.rs)<br>+1 more |
+| **[MQTT-2.2.1-3]** Each time a Client sends a new SUBSCRIBE, UNSUBSCRIBE,or PUBLISH (where QoS > 0) MQTT Control Packet it MUST assign it a non-zero Packet Identifier that is currently unused. | ✅ tested | `in_flight_qos1_publishes_have_distinct_packet_ids_until_puback` (src/client.rs)<br>`released_publish_id_is_reused_while_the_others_stay_reserved` (src/connection/packet_id.rs)<br>`cancelled_qos1_publish_keeps_packet_id_until_puback` (src/connection/write/tests.rs) |
 | **[MQTT-2.2.1-4]** Each time a Server sends a new PUBLISH (with QoS > 0) MQTT Control Packet it MUST assign it a non zero Packet Identifier that is currently unused. | — server obligation |  |
 | **[MQTT-2.2.1-5]** A PUBACK, PUBREC, PUBREL, or PUBCOMP packet MUST contain the same Packet Identifier as the PUBLISH packet that was originally sent. | ✅ tested | `inbound_qos1_does_not_puback_before_handoff_accept` (src/connection/tests.rs)<br>`inbound_qos1_same_packet_id_after_puback_is_new_message` (src/connection/tests.rs) |
 | **[MQTT-2.2.1-6]** A SUBACK and UNSUBACK MUST contain the Packet Identifier that was used in the corresponding SUBSCRIBE and UNSUBSCRIBE packet respectively. | — server obligation |  |
@@ -83,7 +83,7 @@ covered by the statement that binds the client.
 | **[MQTT-3.1.2-27]** If Topic Alias Maximum is absent or zero, the Server MUST NOT send any Topic Aliases to the. | — server obligation |  |
 | **[MQTT-3.1.2-28]** A value of 0 indicates that the Server MUST NOT return Response Information. | — server obligation |  |
 | **[MQTT-3.1.2-29]** If the value of Request Problem Information is 0, the Server MAY return a Reason String or User Properties on a CONNACK or DISCONNECT packet, but MUST NOT send a Reason String or User Properties on any packet other than PUBLISH, CONNACK, or DISCONNECT. | — server obligation |  |
-| **[MQTT-3.1.2-30]** If a Client sets an Authentication Method in the CONNECT, the Client MUST NOT send any packets other than AUTH or DISCONNECT packets until it has received a CONNACK packet. | ✅ tested | `only_auth_goes_out_before_the_connack` (src/connection/auth_tests.rs)<br>`shutdown_before_the_connack_sends_disconnect` (tests/connection.rs) |
+| **[MQTT-3.1.2-30]** If a Client sets an Authentication Method in the CONNECT, the Client MUST NOT send any packets other than AUTH or DISCONNECT packets until it has received a CONNACK packet. | ✅ tested | `only_auth_goes_out_before_the_connack` (src/connection/auth_tests.rs) |
 | **[MQTT-3.1.3-1]** The Payload of the CONNECT packet contains one or more length-prefixed fields, whose presence is determined by the flags in the Variable Header. These fields, if present, MUST appear in the order Client Identifier, Will Topic, Will Message, User Name, Password. | ✅ tested | `test_encode_connect_payload_field_order` (src/codec/v5/encode.rs) |
 | **[MQTT-3.1.3-2]** The ClientID MUST be used by Clients and by Servers to identify state that they hold relating to this MQTT Session between the Client and the Server. | ✅ tested | `clean_start_false_reconnects_present_the_same_client_id` (src/client.rs)<br>`generated_client_id_is_the_same_across_reconnects` (src/client.rs) |
 | **[MQTT-3.1.3-3]** The ClientID MUST be present and is the first field in the CONNECT packet Payload. | ✅ tested | `test_encode_connect_packets` (src/codec/v5/encode.rs) |
@@ -137,7 +137,7 @@ covered by the statement that binds the client.
 | Statement | Status | Evidence |
 |---|---|---|
 | **[MQTT-3.3.1-1]** The DUP flag MUST be set to 1 by the Client or Server when it attempts to re-deliver a PUBLISH packet. | ✅ tested | `unacked_qos1_is_resent_with_dup_on_session_resume` (src/client.rs) |
-| **[MQTT-3.3.1-2]** The DUP flag MUST be set to 0 for all QoS 0 messages. | ✅ tested | `test_encode_publish_qos0_dup_rejected` (src/codec/v5/encode.rs)<br>`publish_decode_qos0_dup_cleared` (src/codec/v5/packet/publish.rs)<br>`tolerated_input_keeps_the_session` (tests/hostile.rs) |
+| **[MQTT-3.3.1-2]** The DUP flag MUST be set to 0 for all QoS 0 messages. | ✅ tested | `test_encode_publish_qos0_dup_rejected` (src/codec/v5/encode.rs) |
 | **[MQTT-3.3.1-3]** The DUP flag in the outgoing PUBLISH packet is set independently to the incoming PUBLISH packet, its value MUST be determined solely by whether the outgoing PUBLISH packet is a retransmission. | — server obligation |  |
 | **[MQTT-3.3.1-4]** A PUBLISH Packet MUST NOT have both QoS bits set to 1. | ✅ tested | `publish_decode_rejects_both_qos_bits_set` (src/codec/v5/packet/publish.rs)<br>`read_task_malformed_or_truncated_inbound` (src/connection/io_mock_tests.rs) |
 | **[MQTT-3.3.1-5]** If the RETAIN flag is set to 1 in a PUBLISH packet sent by a Client to a Server, the Server MUST replace any existing retained message for this topic and store the Application Message. | — server obligation |  |
@@ -154,7 +154,7 @@ covered by the statement that binds the client.
 | **[MQTT-3.3.2-3]** The Topic Name in a PUBLISH packet sent by a Server to a subscribing Client MUST match the Subscription’s Topic Filter. | — server obligation |  |
 | **[MQTT-3.3.2-4]** A Server MUST send the Payload Format Indicator unaltered to all subscribers receiving the message. | — server obligation |  |
 | **[MQTT-3.3.2-5]** If the Message Expiry Interval has passed and the Server has not managed to start onward delivery to a matching subscriber, then it MUST delete the copy of the message for that subscriber. | — server obligation |  |
-| **[MQTT-3.3.2-6]** The PUBLISH packet sent to a Client by the Server MUST contain a Message Expiry Interval set to the received value minus the time that the message has been waiting in the Server. | — server obligation | `resend_counts_down_the_message_expiry` (src/client.rs)<br>`mosquitto_publish_properties_roundtrip` (tests/brokers/main.rs) |
+| **[MQTT-3.3.2-6]** The PUBLISH packet sent to a Client by the Server MUST contain a Message Expiry Interval set to the received value minus the time that the message has been waiting in the Server. | — server obligation |  |
 | **[MQTT-3.3.2-7]** A receiver MUST NOT carry forward any Topic Alias mappings from one Network Connection to another. | ✅ tested | `outbound_topic_aliases_are_reset_on_reconnect` (src/connection/reconnect_tests.rs)<br>`reset_with_topic_aliases_rebinds_on_the_new_connection` (tests/faults/main.rs)<br>`stale_topic_alias_after_reconnect_is_not_delivered` (tests/hostile.rs) |
 | **[MQTT-3.3.2-8]** A sender MUST NOT send a PUBLISH packet containing a Topic Alias which has the value 0. | ✅ tested | `outbound_topic_aliases_bind_reuse_and_rebind` (src/client.rs)<br>`outbound_assigns_reuses_and_evicts_least_recently_used` (src/connection/topic_alias.rs) |
 | **[MQTT-3.3.2-9]** A Client MUST NOT send a PUBLISH packet with a Topic Alias greater than the Topic Alias Maximum value returned by the Server in the CONNACK packet. | ✅ tested | `outbound_topic_aliases_bind_reuse_and_rebind` (src/client.rs) |
@@ -176,7 +176,7 @@ covered by the statement that binds the client.
 | **[MQTT-3.3.4-5]** If the Server sends multiple PUBLISH packets it MUST send, in each of them, the Subscription Identifier of the matching subscription if it has a Subscription Identifier. | — server obligation |  |
 | **[MQTT-3.3.4-6]** A PUBLISH packet sent from a Client to a Server MUST NOT contain a Subscription Identifier. | ✅ tested | `encode_publish_never_writes_subscription_identifier` (src/codec/v5/encode.rs) |
 | **[MQTT-3.3.4-7]** The Client MUST NOT send more than Receive Maximum QoS 1 and QoS 2 PUBLISH packets for which it has not received PUBACK, PUBCOMP, or PUBREC with a Reason Code of 128 or greater from the Server. | ✅ tested | `qos1_publish_waits_for_window_when_inflight_exhausted` (src/client.rs) |
-| **[MQTT-3.3.4-8]** The Client MUST NOT delay the sending of any packets other than PUBLISH packets due to having sent Receive Maximum PUBLISH packets without receiving acknowledgements for them. | ✅ tested | `subscribe_completes_while_many_qos1_publishes_in_flight` (src/client.rs) |
+| **[MQTT-3.3.4-8]** The Client MUST NOT delay the sending of any packets other than PUBLISH packets due to having sent Receive Maximum PUBLISH packets without receiving acknowledgements for them. | ⚠️ deliberate deviation | The window itself holds back only PUBLISH; once 32 QoS 1 publishes wait behind it with their callers, the command channel that also carries SUBSCRIBE and UNSUBSCRIBE is not read until a PUBACK frees a slot or a caller gives up (application backpressure)<br>`subscribe_completes_while_many_qos1_publishes_in_flight` (src/client.rs) |
 | **[MQTT-3.3.4-9]** The Server MUST NOT send more than Receive Maximum QoS 1 and QoS 2 PUBLISH packets for which it has not received PUBACK, PUBCOMP, or PUBREC with a Reason Code of 128 or greater from the Client. | — server obligation | `the_window_counts_pubacks_not_yet_written` (src/connection/read.rs)<br>`qos1_flood_beyond_receive_maximum_is_disconnected` (tests/hostile.rs)<br>`the_broker_keeps_to_the_clients_receive_maximum` (tests/testing.rs) |
 | **[MQTT-3.3.4-10]** The Server MUST NOT delay the sending of any packets other than PUBLISH packets due to having sent Receive Maximum PUBLISH packets without receiving acknowledgements for them. | — server obligation |  |
 
@@ -275,14 +275,14 @@ covered by the statement that binds the client.
 | Statement | Status | Evidence |
 |---|---|---|
 | **[MQTT-3.14.0-1]** A Server MUST NOT send a DISCONNECT until after it has sent a CONNACK with Reason Code of less than 0x80. | — server obligation |  |
-| **[MQTT-3.14.1-1]** The Client or Server MUST validate that reserved bits are set to 0. If they are not zero it sends a DISCONNECT packet with a Reason code of 0x81 (Malformed Packet). | ✅ tested | `read_task_malformed_or_truncated_inbound` (src/connection/io_mock_tests.rs)<br>`malformed_packet_disconnect_always_reaches_the_broker` (src/connection/reconnect_tests.rs) |
+| **[MQTT-3.14.1-1]** The Client or Server MUST validate that reserved bits are set to 0. If they are not zero it sends a DISCONNECT packet with a Reason code of 0x81 (Malformed Packet). | ✅ tested | `read_task_malformed_or_truncated_inbound` (src/connection/io_mock_tests.rs) |
 | **[MQTT-3.14.2-1]** The Client or Server sending the DISCONNECT packet MUST use one of the DISCONNECT Reason Codes. | ✅ tested | The client sends only defined codes; it reads an undefined failure code from a broker (EMQX sends CONNACK codes) as the nearest defined one instead of a malformed packet<br>`test_encode_connect_packets` (src/codec/v5/encode.rs)<br>`protocol_disconnect_is_terminal_no_frames_after` (src/connection/write/tests.rs) |
 | **[MQTT-3.14.2-2]** The Session Expiry Interval MUST NOT be sent on a DISCONNECT by the Server. | — server obligation | src/connection/read.rs |
 | **[MQTT-3.14.2-3]** The sender MUST NOT use this Property if it would increase the size of the DISCONNECT packet beyond the Maximum Packet Size specified by the receiver. | ✅ tested | `reason_string_is_sent_only_when_the_budget_holds_it` (src/codec/v5/encode.rs) |
 | **[MQTT-3.14.2-4]** The sender MUST NOT send this property if it would increase the size of the DISCONNECT packet beyond the Maximum Packet Size specified by the receiver. | ✅ tested | `disconnect_encode_omits_user_property_when_it_exceeds_max_packet_size` (src/codec/v5/packet/disconnect.rs) |
 | **[MQTT-3.14.4-1]** After sending a DISCONNECT packet the sender MUST NOT send any more MQTT Control Packets on that Network Connection. | ✅ tested | `no_puback_after_the_last_disconnect` (src/connection/read.rs)<br>`a_budget_that_runs_out_behind_the_disconnect_still_sends_it_once` (src/connection/write/tests.rs)<br>`coalesced_inbound_acks_keep_a_queued_protocol_disconnect` (src/connection/write/tests.rs)<br>+3 more |
 | **[MQTT-3.14.4-2]** After sending a DISCONNECT packet the sender MUST close the Network Connection. | ✅ tested | `protocol_disconnect_is_terminal_no_frames_after` (src/connection/write/tests.rs) |
-| **[MQTT-3.14.4-3]** On receipt of DISCONNECT with a Reason Code of 0x00 (Success) the Server MUST discard any Will Message associated with the current Connection without publishing it. | — server obligation | `a_disconnect_with_an_error_reason_publishes_the_will` (tests/testing.rs) |
+| **[MQTT-3.14.4-3]** On receipt of DISCONNECT with a Reason Code of 0x00 (Success) the Server MUST discard any Will Message associated with the current Connection without publishing it. | — server obligation | `shutdown_discards_the_will` (tests/testing.rs) |
 
 ## 3.15
 
@@ -335,7 +335,7 @@ covered by the statement that binds the client.
 | Statement | Status | Evidence |
 |---|---|---|
 | **[MQTT-4.4.0-1]** When a Client reconnects with Clean Start set to 0 and a session is present, both the Client and Server MUST resend any unacknowledged PUBLISH packets (where QoS > 0) and PUBREL packets using their original Packet Identifiers. This is the only circumstance where a Client or Server is REQUIRED to resend messages. Clients and Servers MUST NOT resend messages at any other time. | ⚠️ deliberate deviation | Resent, except a publish the broker disconnected on, or left unacknowledged past ack_stall_timeout, in three connections in a row, which fails with PublishRefusedByDisconnect or PublishUnanswered instead of looping for good<br>`unacked_qos1_beyond_a_smaller_receive_maximum_waits_and_is_resent` (src/client.rs)<br>`unacked_qos1_fails_when_broker_lost_the_session` (src/client.rs)<br>`unacked_qos1_is_resent_with_dup_on_session_resume` (src/client.rs)<br>+4 more |
-| **[MQTT-4.4.0-2]** If PUBACK or PUBREC is received containing a Reason Code of 0x80 or greater the corresponding PUBLISH packet is treated as acknowledged, and MUST NOT be retransmitted. | ✅ tested | `rejected_qos1_is_not_resent_on_session_resume` (src/client.rs)<br>`puback_decode_success` (src/codec/v5/packet/pubacks.rs) |
+| **[MQTT-4.4.0-2]** If PUBACK or PUBREC is received containing a Reason Code of 0x80 or greater the corresponding PUBLISH packet is treated as acknowledged, and MUST NOT be retransmitted. | ✅ tested | `rejected_qos1_is_not_resent_on_session_resume` (src/client.rs) |
 
 ## 4.5
 
@@ -406,7 +406,7 @@ covered by the statement that binds the client.
 | Statement | Status | Evidence |
 |---|---|---|
 | **[MQTT-4.13.1-1]** When a Server detects a Malformed Packet or Protocol Error, and a Reason Code is given in the specification, it MUST close the Network Connection. | — server obligation |  |
-| **[MQTT-4.13.2-1]** The CONNACK and DISCONNECT packets allow a Reason Code of 0x80 or greater to indicate that the Network Connection will be closed. If a Reason Code of 0x80 or greater is specified, then the Network Connection MUST be closed whether or not the CONNACK or DISCONNECT is sent. | ✅ tested | `map_broker_disconnect_classifies_error_reason_codes` (src/connection/tests.rs)<br>`a_refused_connect_closes_its_socket_before_the_backoff` (tests/connection.rs)<br>`broker_disconnect_during_resubscribe_keeps_its_reason` (tests/connection.rs) |
+| **[MQTT-4.13.2-1]** The CONNACK and DISCONNECT packets allow a Reason Code of 0x80 or greater to indicate that the Network Connection will be closed. If a Reason Code of 0x80 or greater is specified, then the Network Connection MUST be closed whether or not the CONNACK or DISCONNECT is sent. | ✅ tested | `a_refused_connect_closes_its_socket_before_the_backoff` (tests/connection.rs)<br>`broker_disconnect_during_resubscribe_keeps_its_reason` (tests/connection.rs) |
 
 ## 6.0
 

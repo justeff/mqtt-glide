@@ -129,7 +129,7 @@ MQTT-3.3.4-4	server		If the Server sends a single copy of the message it MUST in
 MQTT-3.3.4-5	server		If the Server sends multiple PUBLISH packets it MUST send, in each of them, the Subscription Identifier of the matching subscription if it has a Subscription Identifier.
 MQTT-3.3.4-6	client		A PUBLISH packet sent from a Client to a Server MUST NOT contain a Subscription Identifier.
 MQTT-3.3.4-7	client		The Client MUST NOT send more than Receive Maximum QoS 1 and QoS 2 PUBLISH packets for which it has not received PUBACK, PUBCOMP, or PUBREC with a Reason Code of 128 or greater from the Server.
-MQTT-3.3.4-8	client		The Client MUST NOT delay the sending of any packets other than PUBLISH packets due to having sent Receive Maximum PUBLISH packets without receiving acknowledgements for them.
+MQTT-3.3.4-8	deviates	The window itself holds back only PUBLISH; once 32 QoS 1 publishes wait behind it with their callers, the command channel that also carries SUBSCRIBE and UNSUBSCRIBE is not read until a PUBACK frees a slot or a caller gives up (application backpressure)	The Client MUST NOT delay the sending of any packets other than PUBLISH packets due to having sent Receive Maximum PUBLISH packets without receiving acknowledgements for them.
 MQTT-3.3.4-9	server		The Server MUST NOT send more than Receive Maximum QoS 1 and QoS 2 PUBLISH packets for which it has not received PUBACK, PUBCOMP, or PUBREC with a Reason Code of 128 or greater from the Client.
 MQTT-3.3.4-10	server		The Server MUST NOT delay the sending of any packets other than PUBLISH packets due to having sent Receive Maximum PUBLISH packets without receiving acknowledgements for them.
 MQTT-3.4.2-1	client		The Client or Server sending the PUBACK packet MUST use one of the PUBACK Reason Codes.

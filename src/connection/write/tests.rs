@@ -203,7 +203,7 @@ where
     }
 }
 
-/// [MQTT-2.2.1-3]: app timeout / cancel after SUBSCRIBE is sent must not drop the waiter —
+/// App timeout / cancel after SUBSCRIBE is sent must not drop the waiter —
 /// late SUBACK still updates the registry and frees the packet id.
 #[tokio::test(start_paused = true)]
 async fn timed_out_subscribe_keeps_waiter_until_suback() {

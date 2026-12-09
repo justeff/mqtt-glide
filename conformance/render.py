@@ -44,7 +44,7 @@ def is_preamble(line, indent):
     stripped = line.strip()
     if not stripped:
         return False
-    if stripped.startswith(("//", "#[", ")]", "]")):
+    if stripped.startswith(("//", "#[", ")]", "]", "})]")):
         return True
     return len(line) - len(line.lstrip()) > len(indent)
 

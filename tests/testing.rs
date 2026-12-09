@@ -315,7 +315,8 @@ async fn dropping_the_last_handle_ends_the_connection_with_the_will() {
     assert_eq!(broker.connect_count(), connects, "no reconnect");
 }
 
-/// `shutdown()` ends the connection with DISCONNECT 0x00: the broker discards the Will.
+/// `shutdown()` ends the connection with DISCONNECT 0x00: the broker discards the Will
+/// ([MQTT-3.14.4-3]).
 #[tokio::test]
 async fn shutdown_discards_the_will() {
     let broker = TestBroker::start().await.expect("broker");
@@ -2180,7 +2181,7 @@ async fn disconnect_all_reaches_the_clients_with_its_reason() {
     assert!(broker.wait_for_connects(2, WAIT).await, "the client reconnected");
 }
 
-/// Only DISCONNECT 0x00 discards the Will ([MQTT-3.14.4-3]): a client that leaves with an
+/// Only DISCONNECT 0x00 discards the Will (§3.14.4): a client that leaves with an
 /// error reason (0x80, as after a failed re-authentication) has its Will published.
 #[tokio::test]
 async fn a_disconnect_with_an_error_reason_publishes_the_will() {

@@ -207,7 +207,7 @@ async fn disconnect_reasons_after(
     reasons
 }
 
-/// [MQTT-3.14.1-1]: the DISCONNECT with the reason reaches the broker every time, also on a
+/// §4.13: the DISCONNECT with the reason reaches the broker every time, also on a
 /// multi-threaded runtime where the supervisor can cancel the write task before it ran.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn malformed_packet_disconnect_always_reaches_the_broker() {
