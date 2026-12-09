@@ -207,10 +207,11 @@ where
         let data = match answered.and_then(|data| check_auth_data(&data).map(|()| data)) {
             Ok(data) => data,
             Err(error) => {
-                let outcome = auth_failed(ConnectionOutcome::Auth(error)).await;
-                return Err(
-                    refuse_after_connect(progress, framed_write, DisconnectReason::UnspecifiedError, outcome).await,
-                );
+                // The DISCONNECT first: invalidating may take up to `connect_timeout`.
+                let outcome = ConnectionOutcome::Auth(error);
+                let outcome =
+                    refuse_after_connect(progress, framed_write, DisconnectReason::UnspecifiedError, outcome).await;
+                return Err(auth_failed(outcome).await);
             }
         };
         // [MQTT-4.12.0-3] Continue authentication, [MQTT-4.12.0-5] with the CONNECT's method.
@@ -255,10 +256,10 @@ where
         )
         .await?
         {
-            let outcome = auth_failed(ConnectionOutcome::Auth(error)).await;
-            return Err(
-                refuse_after_connect(progress, framed_write, DisconnectReason::UnspecifiedError, outcome).await,
-            );
+            let outcome = ConnectionOutcome::Auth(error);
+            let outcome =
+                refuse_after_connect(progress, framed_write, DisconnectReason::UnspecifiedError, outcome).await;
+            return Err(auth_failed(outcome).await);
         }
     } else if ack.auth_method.is_some() || ack.auth_data.is_some() {
         // [MQTT-4.12.0-6] Without a method in CONNECT the broker must not name one, and data

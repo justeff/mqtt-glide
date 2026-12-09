@@ -24,6 +24,8 @@ const WAIT: Duration = Duration::from_secs(5);
 struct Scripted {
     fail_respond: bool,
     delay: Duration,
+    /// `respond` refuses the broker (`NotAuthorized`), and `invalidate` never returns.
+    refuse_and_hang: bool,
 }
 
 struct ScriptedExchange(Scripted);
@@ -38,6 +40,12 @@ impl Authenticator for Scripted {
     async fn start(&self) -> Result<(ScriptedExchange, Option<Bytes>), AuthError> {
         Ok((ScriptedExchange(self.clone()), Some(Bytes::from_static(b"first"))))
     }
+
+    async fn invalidate(&self) {
+        if self.refuse_and_hang {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 impl AuthExchange for ScriptedExchange {
@@ -45,6 +53,9 @@ impl AuthExchange for ScriptedExchange {
         tokio::time::sleep(self.0.delay).await;
         if self.0.fail_respond {
             return Err(AuthError::Provider("cannot sign".into()));
+        }
+        if self.0.refuse_and_hang {
+            return Err(AuthError::NotAuthorized);
         }
         Ok(Some([&b"answer:"[..], &challenge.unwrap_or_default()].concat().into()))
     }
@@ -118,6 +129,39 @@ async fn driver_result(
     driver: tokio::task::JoinHandle<Result<(), ConnectionOutcome>>,
 ) -> Result<(), ConnectionOutcome> {
     timeout(WAIT, driver).await.expect("driver ends").expect("join")
+}
+
+/// An exchange that refuses the broker sends its DISCONNECT at once: invalidating the
+/// credentials, which may take up to `connect_timeout`, comes after it.
+#[tokio::test]
+async fn a_refused_exchange_disconnects_before_it_invalidates() {
+    let (_client, _driver, report) = run(
+        Some(Scripted {
+            refuse_and_hang: true,
+            ..Scripted::default()
+        }),
+        |options| options.connect_timeout(Duration::from_secs(5)),
+        |mut read, mut write| async move {
+            let Some(Packet::Connect(_)) = next(&mut read).await else {
+                return None;
+            };
+            write
+                .send(auth(AuthReasonCode::ContinueAuth, METHOD, b"nonce"))
+                .await
+                .ok()?;
+            let asked = tokio::time::Instant::now();
+            let reason = disconnect_reason(&mut read).await?;
+            Some((reason, asked.elapsed()))
+        },
+    )
+    .await;
+    let (reason, after) = timeout(WAIT * 2, report)
+        .await
+        .expect("script ends")
+        .expect("report")
+        .expect("a DISCONNECT");
+    assert_eq!(reason, DisconnectReason::UnspecifiedError);
+    assert!(after < Duration::from_secs(2), "DISCONNECT after {after:?}");
 }
 
 /// CONNECT carries the method and first data; the challenge is answered with AUTH 0x18 and the
