@@ -156,10 +156,10 @@ What it costs: no MQTT 3.1.1 and no QoS 2. Both are out of scope, not pending; i
 
 The compiler points at the API changes; the [CHANGELOG](CHANGELOG.md) lists each with its replacement. Some behaviour changes without a compile error:
 
-- The default reconnect backs off: up to 1, 2, 4, 8 and 16 s, then 15 to 30 s.
+- The default reconnect backs off: about 1, 2, 4, 8 and 16 s, then 15 to 30 s.
 - A broker that leaves an acknowledgement unanswered for `ack_stall_timeout` (30 s) is reconnected to.
 - Dropping the last handle ends the connection like `shutdown()`, except that the broker publishes the Will.
-- The client enforces its Receive Maximum and refuses control characters in the strings it sends.
+- The client enforces its Receive Maximum and refuses control characters in the strings it sends; `ClientId::from_prefix` panics on them.
 
 ## Before production
 
