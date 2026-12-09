@@ -120,6 +120,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TestBroker` answers a Topic Filter that breaks the rules (a `#` not at the end, a wildcard inside a level, a bad share name) with 0x8F Topic Filter invalid, as a real broker does, instead of granting it
 - `TestBroker` assigns a Client Identifier no other client uses, also when a test chose one like `test-broker-5` itself
 - `TestBroker` sends a new subscription's retained messages before any message published after its SUBACK, and has a publish at the subscribers once `received()` lists it
+- `FaultProxy` holds back a close while stalled, as it holds back data, so a dead-link test is not ended by the close it should not see yet; and it passes an upstream reset on as a reset
+- A `TestBroker` or `FaultProxy` dropped while a client connects no longer serves that one connection on
 - A `PublishWindow::push` or `wait_one` that is cancelled (a timeout, a `select!`) while it waits keeps the publish it waited on in the window, instead of dropping it so that `drain()` reported success without it
 
 ## [0.5.3] - 2026-11-30

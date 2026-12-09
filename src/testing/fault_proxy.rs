@@ -22,6 +22,8 @@ struct Faults {
     epoch: AtomicU64,
     reset: Notify,
     accepted: AtomicUsize,
+    /// The proxy was dropped: a connection accepted meanwhile is reset, not forwarded.
+    stopped: AtomicBool,
 }
 
 /// TCP proxy between a client and a broker that injects network faults on demand.
@@ -146,18 +148,27 @@ impl FaultProxy {
 impl Drop for FaultProxy {
     fn drop(&mut self) {
         self.accept_task.abort();
+        self.faults.stopped.store(true, Ordering::SeqCst);
         self.reset_all();
     }
 }
 
+/// How [`pump`] ended.
+enum PumpEnd {
+    /// The reading side closed, or the writing side is gone.
+    Closed,
+    /// The reading side failed, a reset for one.
+    Failed,
+}
+
 /// Dials `upstream` for `client` and forwards between them until either side closes (passed
-/// on as FIN), or [`FaultProxy::reset_all`] aborts them, also while dialing (RST towards the
-/// client).
+/// on as FIN, an upstream reset as RST), or [`FaultProxy::reset_all`] aborts them, also while
+/// dialing (RST towards the client).
 async fn serve(client: TcpStream, upstream: SocketAddr, faults: Arc<Faults>, epoch: u64) {
     let reset = faults.reset.notified();
     tokio::pin!(reset);
     reset.as_mut().enable();
-    if faults.epoch.load(Ordering::SeqCst) != epoch {
+    if faults.epoch.load(Ordering::SeqCst) != epoch || faults.stopped.load(Ordering::SeqCst) {
         return abort(client);
     }
     let upstream = tokio::select! {
@@ -171,10 +182,13 @@ async fn serve(client: TcpStream, upstream: SocketAddr, faults: Arc<Faults>, epo
     let _ = upstream.set_nodelay(true);
     let (mut client_read, mut client_write) = client.into_split();
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
+    // An upstream that failed (a broker reset) is passed on as a reset too.
     let was_reset = tokio::select! {
         () = &mut reset => true,
-        () = pump(&mut client_read, &mut upstream_write, &faults, &faults.slice_up) => false,
-        () = pump(&mut upstream_read, &mut client_write, &faults, &faults.slice_down) => false,
+        _ = pump(&mut client_read, &mut upstream_write, &faults, &faults.slice_up) => false,
+        end = pump(&mut upstream_read, &mut client_write, &faults, &faults.slice_down) => {
+            matches!(end, PumpEnd::Failed)
+        }
     };
     if was_reset {
         if let Ok(client) = client_read.reunite(client_write) {
@@ -196,17 +210,20 @@ fn abort(client: TcpStream) {
     let _ = client.set_linger(Some(Duration::ZERO));
 }
 
-/// Copies `from` to `to` under the faults, in chunks of `slice` bytes (0: as read).
-async fn pump(from: &mut OwnedReadHalf, to: &mut OwnedWriteHalf, faults: &Faults, slice: &AtomicUsize) {
+/// Copies `from` to `to` under the faults, in chunks of `slice` bytes (0: as read). A stalled
+/// link holds back a close as it holds back data.
+async fn pump(from: &mut OwnedReadHalf, to: &mut OwnedWriteHalf, faults: &Faults, slice: &AtomicUsize) -> PumpEnd {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
-        let read = match from.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => n,
-        };
+        let read = from.read(&mut buf).await;
         while faults.stalled.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        let read = match read {
+            Ok(0) => return PumpEnd::Closed,
+            Err(_) => return PumpEnd::Failed,
+            Ok(n) => n,
+        };
         let latency = faults.latency_ms.load(Ordering::SeqCst);
         if latency > 0 {
             tokio::time::sleep(Duration::from_millis(latency)).await;
@@ -217,7 +234,7 @@ async fn pump(from: &mut OwnedReadHalf, to: &mut OwnedWriteHalf, faults: &Faults
         };
         for chunk in buf[..read].chunks(slice) {
             if to.write_all(chunk).await.is_err() || to.flush().await.is_err() {
-                return;
+                return PumpEnd::Closed;
             }
             if slice < read {
                 tokio::task::yield_now().await;

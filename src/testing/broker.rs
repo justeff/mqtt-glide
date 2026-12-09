@@ -137,6 +137,8 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
+    /// The broker was dropped: a connection accepted meanwhile is closed, not served.
+    stopped: bool,
     next_connection: u64,
     connections: HashMap<u64, Conn>,
     /// Client Identifiers of connections still in their CONNECT (assigned or their own), by
@@ -451,6 +453,10 @@ impl TestBroker {
                     // Registered with its task before it runs, so dropping the connections
                     // aborts it also while it waits for the CONNECT; the CONNECT fills it in.
                     let mut state = lock(&shared);
+                    // Accepted while the broker was dropped: not served.
+                    if state.stopped {
+                        break;
+                    }
                     state.next_connection += 1;
                     let id = state.next_connection;
                     let task = tokio::spawn(serve(Arc::clone(&shared), id, stream));
@@ -734,6 +740,7 @@ impl Drop for TestBroker {
     fn drop(&mut self) {
         self.accept_task.abort();
         let mut state = lock(&self.shared);
+        state.stopped = true;
         for (_, mut conn) in state.connections.drain() {
             if let Some(task) = conn.task.take() {
                 task.abort();

@@ -1685,6 +1685,69 @@ async fn an_id_still_authenticating_is_not_assigned() {
     assert_ne!(&*assigned, "test-broker-2");
 }
 
+/// An upstream that resets the connection reaches the client as a reset, not as a clean
+/// close.
+#[tokio::test]
+async fn fault_proxy_passes_an_upstream_reset_on() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = upstream.local_addr().expect("addr");
+    let crash = tokio::spawn(async move {
+        let (mut socket, _) = upstream.accept().await.expect("accept");
+        let mut byte = [0u8; 1];
+        let _ = socket.read(&mut byte).await;
+        #[allow(deprecated, reason = "the RST is the point")]
+        let _ = socket.set_linger(Some(Duration::ZERO));
+    });
+    let proxy = FaultProxy::start(address).await.expect("proxy");
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .expect("connect");
+    client.write_all(b"x").await.expect("write");
+    crash.await.expect("upstream");
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+        .await
+        .expect("in time");
+    assert!(
+        matches!(&read, Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset),
+        "{read:?}"
+    );
+}
+
+/// A stalled link holds back a close as it holds back data: the client sees it only once the
+/// link flows again.
+#[tokio::test]
+async fn fault_proxy_holds_back_a_close_while_stalled() {
+    use tokio::io::AsyncReadExt;
+
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = upstream.local_addr().expect("addr");
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (socket, _) = upstream.accept().await.expect("accept");
+        let _ = close_rx.await;
+        drop(socket);
+    });
+    let proxy = FaultProxy::start(address).await.expect("proxy");
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", proxy.port()))
+        .await
+        .expect("connect");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    proxy.set_stalled(true);
+    let _ = close_tx.send(());
+    server.await.expect("upstream");
+    let mut buf = [0u8; 1];
+    let early = tokio::time::timeout(Duration::from_millis(200), client.read(&mut buf)).await;
+    assert!(early.is_err(), "nothing while stalled: {early:?}");
+    proxy.set_stalled(false);
+    let late = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+        .await
+        .expect("the close after the stall");
+    assert!(matches!(late, Ok(0)), "{late:?}");
+}
+
 /// A PUBACK's Reason String is left out when it would take the PUBACK past the client's
 /// Maximum Packet Size ([MQTT-3.4.2-2]).
 #[tokio::test]
