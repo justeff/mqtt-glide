@@ -1172,7 +1172,7 @@ mod tests {
         use futures_util::FutureExt;
 
         let (control_tx, control_rx) = mpsc::channel(256);
-        // A spawned task: only those are polled with a budget on every runtime.
+        // A task of its own, like the read task: polled with a cooperative budget.
         tokio::spawn(async move {
             for sent in 0..200 {
                 let outcome = super::send_ack(&control_tx, super::ControlMessage::FlushWrites).now_or_never();
