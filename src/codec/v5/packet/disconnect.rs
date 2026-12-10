@@ -109,8 +109,11 @@ pub enum DisconnectReason {
 /// reported a malformed packet and answered with a DISCONNECT of its own.
 fn lenient_reason_code(byte: u8) -> Result<DisconnectReason, DecodeError> {
     match byte {
-        0x86 | 0x8A => Ok(DisconnectReason::NotAuthorized),
-        _ => super::lenient_failure_code(byte, DisconnectReason::UnspecifiedError),
+        0x86 | 0x8A => {
+            tracing::debug!("undefined DISCONNECT Reason Code {byte:#04x} read as Not authorized");
+            Ok(DisconnectReason::NotAuthorized)
+        }
+        _ => super::lenient_failure_code("DISCONNECT", byte, DisconnectReason::UnspecifiedError),
     }
 }
 

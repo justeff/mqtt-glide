@@ -24,18 +24,22 @@ pub use subscribe::*;
 use crate::codec::error::{DecodeError, UnknownCode};
 
 /// Decodes an acknowledgement Reason Code, reading an undefined failure code (0x80 and up) as
-/// `unspecified` instead of failing the packet as malformed.
+/// `unspecified` instead of failing the packet as malformed, and logging the byte at `debug`.
 ///
 /// The broker has refused either way, and a refusal is final for that request. Rejecting the
 /// packet instead ended the connection, and a refused subscription restored on every reconnect
 /// was refused the same way again. Codes below 0x80 stay strict: they claim success.
 pub(crate) fn lenient_failure_code<T: TryFrom<u8, Error = UnknownCode>>(
+    packet: &'static str,
     byte: u8,
     unspecified: T,
 ) -> Result<T, DecodeError> {
     match T::try_from(byte) {
         Ok(reason) => Ok(reason),
-        Err(_) if byte >= 0x80 => Ok(unspecified),
+        Err(_) if byte >= 0x80 => {
+            tracing::debug!(packet, "undefined Reason Code {byte:#04x} read as Unspecified error");
+            Ok(unspecified)
+        }
         Err(unknown) => Err(unknown.into()),
     }
 }

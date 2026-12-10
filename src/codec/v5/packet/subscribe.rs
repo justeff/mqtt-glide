@@ -290,7 +290,7 @@ impl SubscribeAck {
     pub(crate) fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
         let packet_id = NonZeroU16::decode(src)?;
         let (properties, reason_string) = ack_props::decode(src)?;
-        let status = decode_status(src, SubscribeAckReason::UnspecifiedError)?;
+        let status = decode_status("SUBACK", src, SubscribeAckReason::UnspecifiedError)?;
         Ok(Self {
             packet_id,
             properties,
@@ -337,7 +337,7 @@ impl UnsubscribeAck {
     pub(crate) fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
         let packet_id = NonZeroU16::decode(src)?;
         let (properties, reason_string) = ack_props::decode(src)?;
-        let status = decode_status(src, UnsubscribeAckReason::UnspecifiedError)?;
+        let status = decode_status("UNSUBACK", src, UnsubscribeAckReason::UnspecifiedError)?;
         Ok(Self {
             packet_id,
             properties,
@@ -428,15 +428,16 @@ fn status_ack_encoded_size(
     payload_len + ack_props::encoded_size(properties, reason_string, reduce_limit(limit, payload_len))
 }
 
-/// The Reason Codes of a SUBACK or UNSUBACK: one per Topic Filter, so at least one; an undefined
-/// failure code reads as `unspecified`.
+/// The Reason Codes of a SUBACK or UNSUBACK (`packet`): one per Topic Filter, so at least one; an
+/// undefined failure code reads as `unspecified`.
 fn decode_status<R: TryFrom<u8, Error = UnknownCode> + Copy>(
+    packet: &'static str,
     src: &Bytes,
     unspecified: R,
 ) -> Result<Vec<R>, DecodeError> {
     ensure!(src.has_remaining(), DecodeError::MalformedPacket("invalid encoding"));
     src.iter()
-        .map(|&code| super::lenient_failure_code(code, unspecified))
+        .map(|&code| super::lenient_failure_code(packet, code, unspecified))
         .collect()
 }
 

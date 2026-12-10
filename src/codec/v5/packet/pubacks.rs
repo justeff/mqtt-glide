@@ -166,7 +166,7 @@ impl PublishAck {
             });
         }
 
-        let reason_code = super::lenient_failure_code(src.get_u8(), PublishAckReason::UnspecifiedError)?;
+        let reason_code = super::lenient_failure_code("PUBACK", src.get_u8(), PublishAckReason::UnspecifiedError)?;
         if !src.has_remaining() {
             return Ok(Self {
                 packet_id,

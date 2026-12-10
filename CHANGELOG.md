@@ -55,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ClientError::SubscribeRefused` (with `RefusedSubscription`) and `UnsubscribeRefused`, `TransportError::ProxyRefused`, `AuthError::BadAuthenticationMethod`, `ProtocolError::ReceiveMaximumExceeded`, `ClientIdError::DisallowedCharacter`, `ShutdownError::ClientDropped`
 - `SessionParams::client_id` and `session_expiry`; `TestBroker::refuse_unsubscribe` and `session_expiry`
 - `ConnectOptions::tcp_keepalive` with `TcpKeepalive`, so a connection with MQTT Keep Alive off still notices a dead network path
+- An undefined failure Reason Code the client reads as Unspecified error (or a DISCONNECT 0x86/0x8A as Not authorized) is logged at `debug` with the byte the broker sent
 
 ### Fixed
 
