@@ -416,12 +416,6 @@ impl PublishCompletion {
         } = self;
         wait_ticket(&mut ticket, ack_timeout, &ack_deadlines).await
     }
-
-    /// [`Self::wait`] that leaves the completion in place when the wait is dropped, so a
-    /// cancelled caller can wait on it again ([`PublishWindow`](crate::PublishWindow)).
-    pub(crate) async fn wait_in_place(&mut self) -> Result<PublishResponse, PublishError> {
-        wait_ticket(&mut self.ticket, self.ack_timeout, &self.ack_deadlines).await
-    }
 }
 
 /// Waits for a publish's answer, at most `ack_timeout`.
@@ -1009,13 +1003,31 @@ impl MqttClient {
         publish: Publish,
         ack_timeout: Option<Duration>,
     ) -> Result<PublishCompletion, PublishError> {
+        let ticket = self.start_publish_ticket(publish, ack_timeout).await?;
+        Ok(self.completion(ticket, ack_timeout))
+    }
+
+    /// [`Self::start_publish_with`] without the handle: [`PublishWindow`] keeps the ticket.
+    pub(crate) async fn start_publish_ticket(
+        &self,
+        publish: Publish,
+        ack_timeout: Option<Duration>,
+    ) -> Result<PublishTicket, PublishError> {
         let (command, ticket) = Self::publish_command(publish).map_err(PublishError::not_sent)?;
         if let Some(command) = self.try_send_or_return(command).map_err(PublishError::not_sent)? {
             Box::pin(self.wait_for_room(command, ack_timeout))
                 .await
                 .map_err(PublishError::not_sent)?;
         }
-        Ok(self.completion(ticket, ack_timeout))
+        Ok(ticket)
+    }
+
+    /// Waits on a ticket of [`Self::start_publish_ticket`], at most the acknowledgement timeout.
+    pub(crate) fn wait_window_ticket<'a>(
+        &'a self,
+        ticket: &'a mut PublishTicket,
+    ) -> impl Future<Output = Result<PublishResponse, PublishError>> + Send + 'a {
+        wait_ticket(ticket, Some(self.ack_timeout), &self.ack_deadlines)
     }
 
     fn publish_command(publish: Publish) -> Result<(ClientCommand, PublishTicket), ClientError> {

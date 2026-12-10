@@ -4,18 +4,20 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 
 use crate::ack::{PublishError, PublishResponse};
-use crate::client::{MqttClient, PublishCompletion};
+use crate::client::MqttClient;
+use crate::connection::PublishTicket;
 use crate::publish::Publish;
 
 /// Bounded in-flight window over [`MqttClient::start_publish`](crate::MqttClient::start_publish).
 ///
-/// Keeps at most `capacity` [`PublishCompletion`]s open. [`Self::push`] waits on the oldest
-/// completion when full, then enqueues (waiting for command-channel room). After the
+/// Keeps at most `capacity` publishes open. [`Self::push`] waits on the oldest
+/// one when full, then enqueues (waiting for command-channel room). After the
 /// burst, call [`Self::drain`]. The window may be wider than the broker's Receive
 /// Maximum: QoS 1 publishes beyond it wait inside the driver for a free slot.
 ///
-/// Dropping without [`Self::drain`] discards the open completions (same as dropping
-/// [`PublishCompletion`] without [`PublishCompletion::wait`](crate::PublishCompletion::wait)):
+/// Dropping without [`Self::drain`] discards the open publishes (same as dropping
+/// [`PublishCompletion`](crate::PublishCompletion) without
+/// [`PublishCompletion::wait`](crate::PublishCompletion::wait)):
 /// publishes the write task has already encoded proceed, still-queued ones may be skipped.
 ///
 /// # Example
@@ -43,7 +45,7 @@ use crate::publish::Publish;
 #[derive(Debug)]
 pub struct PublishWindow<'a> {
     client: &'a MqttClient,
-    in_flight: VecDeque<PublishCompletion>,
+    in_flight: VecDeque<PublishTicket>,
     capacity: usize,
 }
 
@@ -54,35 +56,35 @@ impl<'a> PublishWindow<'a> {
         let capacity = capacity.get();
         Self {
             client,
-            // Grows as completions open: a limit far above what is ever in flight (no more
+            // Grows as publishes open: a limit far above what is ever in flight (no more
             // than 65,535 QoS 1 publishes can be) must not allocate up front.
             in_flight: VecDeque::with_capacity(capacity.min(1024)),
             capacity,
         }
     }
 
-    /// Maximum number of open completions.
+    /// Maximum number of open publishes.
     #[inline]
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
-    /// Number of open completions awaiting [`PublishCompletion::wait`](crate::PublishCompletion::wait).
+    /// Number of open publishes awaiting their answer.
     #[inline]
     pub fn len(&self) -> usize {
         self.in_flight.len()
     }
 
-    /// Whether no completions are open.
+    /// Whether no publishes are open.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.in_flight.is_empty()
     }
 
-    /// Enqueues one PUBLISH, waiting on the oldest in-flight completion when the window is full.
+    /// Enqueues one PUBLISH, waiting on the oldest in-flight publish when the window is full.
     ///
     /// Accepts a [`Publish`] (or a [`PublishMessage`](crate::PublishMessage) as QoS 0).
-    /// Errors from the oldest completion surface here; QoS 2 → [`ClientError::Invalid`](crate::ClientError::Invalid);
+    /// Errors from the oldest publish surface here; QoS 2 → [`ClientError::Invalid`](crate::ClientError::Invalid);
     /// no command-channel room within the ack timeout → [`ClientError::Backpressure`](crate::ClientError::Backpressure).
     ///
     /// On an error, `publish` was not enqueued. The error's
@@ -96,12 +98,15 @@ impl<'a> PublishWindow<'a> {
     pub async fn push(&mut self, publish: impl Into<Publish>) -> Result<(), PublishError> {
         let publish = publish.into();
         self.ensure_slot().await?;
-        let completion = self.client.start_publish(publish).await?;
-        self.in_flight.push_back(completion);
+        let ticket = self
+            .client
+            .start_publish_ticket(publish, Some(self.client.ack_timeout))
+            .await?;
+        self.in_flight.push_back(ticket);
         Ok(())
     }
 
-    /// Awaits and removes the oldest in-flight completion: `None` when the window is empty.
+    /// Awaits and removes the oldest in-flight publish: `None` when the window is empty.
     ///
     /// ```no_run
     /// # async fn demo(mut window: mqtt_glide::PublishWindow<'_>) {
@@ -113,18 +118,19 @@ impl<'a> PublishWindow<'a> {
     /// # }
     /// ```
     ///
-    /// Cancel safe: a dropped wait leaves the completion in the window.
+    /// Cancel safe: a dropped wait leaves the publish in the window.
     pub async fn wait_one(&mut self) -> Option<Result<PublishResponse, PublishError>> {
-        let completion = self.in_flight.front_mut()?;
+        let client = self.client;
+        let ticket = self.in_flight.front_mut()?;
         // Popped only once answered: a dropped wait leaves the publish in the window.
-        let result = completion.wait_in_place().await;
+        let result = client.wait_window_ticket(ticket).await;
         self.in_flight.pop_front();
         Some(result)
     }
 
-    /// Awaits all remaining in-flight completions (FIFO). Consumes the window.
+    /// Awaits all remaining in-flight publishes (FIFO). Consumes the window.
     ///
-    /// Stops at the first error; remaining completions are dropped (enqueued publishes continue
+    /// Stops at the first error; remaining publishes are dropped (enqueued publishes continue
     /// in the driver), so the error says nothing about the publishes after the failed one.
     pub async fn drain(mut self) -> Result<(), PublishError> {
         while let Some(result) = self.wait_one().await {

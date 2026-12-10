@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Subscriptions are restored by the running session: messages, publishes and requests flow while the SUBSCRIBEs wait for their answers, and `Connected` follows once all are answered. `fail_fast_when_disconnected` takes commands from the CONNACK on, while `is_connected()` is still `false`
 - TLS without certificate files keeps its configuration across reconnects and resumes the TLS session
 - A publish's `ack_timeout` may end up to about 20 ms late, for less CPU time per QoS 1 publish
+- `PublishWindow` waits on its publishes without a `PublishCompletion` each: about 4 % more throughput and 5 % less CPU per message
 
 ### Removed
 
