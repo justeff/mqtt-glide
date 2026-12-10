@@ -3546,3 +3546,108 @@ async fn a_spent_budget_is_no_blocked_flush() {
     .await
     .expect("write task");
 }
+
+/// A PUBACK that frees a slot of the broker's window while the connection is being lost sends no
+/// parked publish into it: the publish was never written and goes to the next connection as one,
+/// not as an unacknowledged one resent with DUP.
+#[tokio::test(start_paused = true)]
+async fn a_lost_connection_sends_no_parked_publish() {
+    let gate = FlushGate::default();
+    let framed = FramedWrite::new(gate.clone(), V5Codec::with_max_packet_size(0));
+    let carry: SessionCarry = Arc::new(std::sync::Mutex::new(Carry::default()));
+    let harness = spawn_write_task(
+        framed,
+        WriteSessionOverrides {
+            inflight_capacity: nonzero!(1u16),
+            session_carry: Some(Arc::clone(&carry)),
+            ..Default::default()
+        },
+    );
+    let publish = |reply| ClientCommand::Publish {
+        message: PublishMessage {
+            topic: ByteString::from_static("t/parked"),
+            payload: Bytes::from_static(b"x"),
+            properties: Default::default(),
+        },
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        reply,
+    };
+    let (first_tx, mut first) = publish_reply(true);
+    let (second_tx, _second) = publish_reply(true);
+    harness.command_tx.send(publish(first_tx)).await.expect("first");
+    harness.command_tx.send(publish(second_tx)).await.expect("second");
+    tokio::time::sleep(Duration::from_millis(100)).await; // the second waits for the slot
+
+    // The flush after the PUBACK hangs until the connection is lost.
+    gate.close();
+    harness
+        .control_tx
+        .try_send(ControlMessage::PublishAck {
+            ack: PublishAck {
+                packet_id: nonzero!(1u16),
+                reason_code: PublishAckReason::Success,
+                properties: Vec::new(),
+                reason_string: None,
+            },
+            generation: Generation(1),
+        })
+        .expect("PUBACK");
+    let acked = timeout(Duration::from_secs(2), &mut first.rx).await.expect("answered");
+    assert!(matches!(acked, Ok(Ok(_))), "{acked:?}");
+    harness.cancel.cancel();
+    gate.open();
+
+    let outcome = timeout(Duration::from_secs(2), harness.join)
+        .await
+        .expect("ends")
+        .expect("join");
+    assert_eq!(outcome, WriteOutcome::Cancelled);
+    let slot = carry.lock().expect("test value");
+    assert_eq!(slot.unsent.len(), 1, "the parked publish was never sent");
+    assert!(slot.unacked.is_empty(), "nothing to resend");
+}
+
+/// A writer whose flush hangs while the gate is closed.
+#[derive(Clone, Default)]
+struct FlushGate(Arc<std::sync::Mutex<(bool, Option<std::task::Waker>)>>);
+
+impl FlushGate {
+    fn close(&self) {
+        self.0.lock().expect("gate").0 = true;
+    }
+
+    fn open(&self) {
+        let waker = {
+            let mut gate = self.0.lock().expect("gate");
+            gate.0 = false;
+            gate.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl AsyncWrite for FlushGate {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let mut gate = self.0.lock().expect("gate");
+        if gate.0 {
+            gate.1 = Some(cx.waker().clone());
+            return std::task::Poll::Pending;
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}

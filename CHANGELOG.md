@@ -74,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With one runtime worker, publishes awaited by many tasks share a write: up to four times the throughput on the mock broker
 - A publish to a one- or two-byte topic that fits the Maximum Packet Size only without its Topic Alias goes out with the topic instead of failing
 - A cancelled `PublishWindow::push` or `wait_one` keeps its publish in the window
+- A publish waiting for the broker's Receive Maximum is no longer sent into a connection being lost when a PUBACK frees its slot: it goes to the next connection as never sent, instead of failing with `Delivery::Unknown` or being resent with DUP
 - A panicking `LifecycleHook` no longer aborts the process; `ClientStats::inbound` no longer counts a refused QoS 2 publish
 - Broker texts in error messages have their control characters escaped; the proxy credentials are wiped from every buffer
 - An HTTP proxy's interim 1xx responses are skipped; a WebSocket Close is answered with a Close

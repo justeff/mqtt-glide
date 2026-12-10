@@ -1285,8 +1285,12 @@ where
         let mut gate_recheck_armed = false;
 
         loop {
-            // A PUBACK handled in the previous iteration may have freed window slots.
-            if task.publish_waiters.waiting_for_window() > 0 && task.inflight.has_publish_capacity() {
+            // A PUBACK handled in the previous iteration may have freed window slots; not into a
+            // connection being lost, where a parked publish stays a never-sent one.
+            if task.publish_waiters.waiting_for_window() > 0
+                && task.inflight.has_publish_capacity()
+                && !links.stopping()
+            {
                 let mut framed = lock_writer(&links.shared).await;
                 step!('exit, framed, task.send_window(&mut framed).await);
             }
