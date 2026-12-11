@@ -417,7 +417,7 @@ pub(super) struct AckTargets<'a> {
 
 impl AckTargets<'_> {
     /// Completes the request `message` acknowledges, and returns the reason of a DISCONNECT the
-    /// read task asked for. Other control messages are dropped: the session is ending.
+    /// read task asked for.
     fn apply(&mut self, message: ControlMessage) -> Result<Option<DisconnectReason>, WriteOutcome> {
         match message {
             ControlMessage::PublishAck {
@@ -467,7 +467,12 @@ impl AckTargets<'_> {
                 ack,
             )?,
             ControlMessage::ProtocolDisconnect(reason) => return Ok(Some(reason)),
-            _ => {}
+            // Fed and flushed with the last DISCONNECT, if one goes out.
+            ControlMessage::AcksPending | ControlMessage::FlushWrites => {}
+            // Dropped: a re-authentication or QoS 2 refusal is moot on a session that is ending.
+            ControlMessage::Auth(_) | ControlMessage::RefuseQos2(_) => {}
+            #[cfg(test)]
+            ControlMessage::PingReq => {}
         }
         Ok(None)
     }
@@ -639,6 +644,7 @@ where
             match deferred {
                 Some(ControlMessage::Auth(outbound)) => buffer_awaited(ctx.framed, Packet::Auth(outbound.auth)),
                 Some(ControlMessage::RefuseQos2(packet)) => buffer_awaited(ctx.framed, packet),
+                // A protocol DISCONNECT is owed above; a test PINGREQ is moot.
                 _ => {}
             }
         }
