@@ -731,7 +731,15 @@ pub(super) fn validate_unsubscribe_request(filters: &[ByteString]) -> Result<(),
     if filters.is_empty() {
         return Err(ClientError::Invalid("unsubscribe requires at least one filter".into()));
     }
-    filters.iter().try_for_each(validate_filter)
+    filters.iter().try_for_each(|filter| {
+        validate_filter(filter)?;
+        // A malformed shared filter cannot have been subscribed; a broker may treat it as a
+        // Protocol Error.
+        if is_shared_subscription_filter(filter) {
+            validate_shared_subscription_filter(filter)?;
+        }
+        Ok(())
+    })
 }
 
 /// A filter of at least one character that keeps the topic filter rules.

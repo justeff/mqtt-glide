@@ -504,6 +504,11 @@ fn validate_subscribe_request_rejects_invalid_share_name(#[case] filter: &str) {
 #[rstest]
 #[case::hash_glued("sport/tennis#")]
 #[case::plus_glued("sport+")]
+#[case::share_name_empty("$share//t")]
+#[case::share_name_wildcard("$share/+/t")]
+#[case::share_name_hash("$share/#")]
+#[case::share_without_filter("$share/g")]
+#[case::share_filter_empty("$share/g/")]
 fn validate_request_rejects_misplaced_wildcards(#[case] filter: &str) {
     let sub = [(ByteString::from(filter), SubscriptionOptions::default())];
     let sub_err = validate_subscribe_request(&sub).expect_err(filter);
