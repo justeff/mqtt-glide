@@ -1123,7 +1123,8 @@ impl MqttClient {
     /// reason code the broker would give
     /// ([`WildcardSubscriptionsNotSupported`](crate::SubscribeAckReason::WildcardSubscriptionsNotSupported),
     /// [`SharedSubscriptionNotSupported`](crate::SubscribeAckReason::SharedSubscriptionNotSupported))
-    /// in its place in the list, and the other filters go out as usual.
+    /// in its place in the list, and the other filters go out as usual;
+    /// [`ConnectOptions::enforce_server_subscription_capabilities`] turns this off.
     ///
     /// Accepts any [`IntoIterator`] of values convertible to [`Subscription`] — for example
     /// `[("topic", QoS::AtLeastOnce)]`, `[Subscription::new(...)]`, or a `Vec`.
@@ -1149,7 +1150,8 @@ impl MqttClient {
     /// subscriptions keep it).
     ///
     /// `id` is at most 268 435 455 (the largest Variable Byte Integer); a larger one, or a
-    /// broker that announced no support for identifiers (CONNACK), makes this fail with
+    /// broker that announced no support for identifiers (CONNACK; see
+    /// [`ConnectOptions::enforce_server_subscription_capabilities`]), makes this fail with
     /// [`ClientError::Invalid`]. It has the type of the identifiers on inbound messages, so the
     /// same constant matches them.
     ///

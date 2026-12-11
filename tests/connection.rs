@@ -12,6 +12,7 @@ use common::{
     spawn_peer_broker, static_credentials, wait_for_phase, wait_until,
 };
 use std::num::NonZeroU16;
+use std::num::NonZeroU32;
 
 use futures_util::{SinkExt, StreamExt};
 use mqtt_glide::codec::{ConnectAck, DecodedFrame, Packet, PublishDelivery, SubscribeAckReason, encode_publish};
@@ -556,6 +557,81 @@ async fn subscribe_refuses_filters_the_broker_does_not_offer() {
         .expect("nothing but the DISCONNECT followed the one SUBSCRIBE");
 }
 
+/// A broker can announce 0 for a feature it has. Not enforcing the CONNACK's subscription
+/// capabilities, the client sends what it is asked for, identifier included, and the broker's
+/// SUBACK answers.
+#[tokio::test]
+async fn subscribe_sends_what_the_broker_rules_out_when_not_enforcing() {
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let (port, peer) = spawn_peer_broker(move |broker| async move {
+        let mut session = broker.accept_session().await;
+        session.expect_connect().await;
+        session
+            .send_connack(ConnectAck {
+                wildcard_subscription_available: false,
+                shared_subscription_available: false,
+                subscription_identifiers_available: false,
+                ..ConnectAck::default()
+            })
+            .await;
+        let subscribe = session.next_subscribe().await.expect("SUBSCRIBE");
+        session.grant_qos1(&subscribe).await;
+        let sent: Vec<String> = subscribe.topic_filters.iter().map(|(f, _)| f.to_string()).collect();
+        let _ = sent_tx.send((sent, subscribe.id));
+        session.expect_disconnect(DisconnectReason::NormalDisconnection).await;
+    })
+    .await;
+
+    let (tx, _rx) = mpsc::channel(4);
+    let started = TestClient::connected(
+        local_options(port, "not-enforcing").enforce_server_subscription_capabilities(false),
+        static_credentials(),
+        quick_retry(),
+        tx,
+    )
+    .await;
+    match &*started.phase.borrow() {
+        SessionPhase::Connected { session, .. } => assert!(
+            !session.wildcard_subscription_available
+                && !session.shared_subscription_available
+                && !session.subscription_identifiers_available,
+            "SessionParams shows what the broker announced"
+        ),
+        other => panic!("not connected: {other:?}"),
+    }
+    let response = started
+        .client
+        .subscribe_with_id(
+            NonZeroU32::new(7).expect("id"),
+            [
+                ("sensors/+/temp", QoS::AtLeastOnce),
+                ("$share/group/jobs", QoS::AtLeastOnce),
+            ],
+        )
+        .await
+        .expect("subscribe");
+    assert_eq!(
+        response.reasons,
+        [SubscribeAckReason::GrantedQos1, SubscribeAckReason::GrantedQos1]
+    );
+    let (sent, id) = timeout(Duration::from_secs(2), sent_rx)
+        .await
+        .expect("in time")
+        .expect("peer alive");
+    assert_eq!(
+        sent,
+        ["sensors/+/temp", "$share/group/jobs"],
+        "both filters reach the broker"
+    );
+    assert_eq!(id, NonZeroU32::new(7), "and the identifier with them");
+
+    started.shutdown().await;
+    timeout(Duration::from_secs(3), peer)
+        .await
+        .expect("peer done")
+        .expect("the broker saw the SUBSCRIBE and the DISCONNECT");
+}
+
 /// A QoS 1 publish the broker answers with a DISCONNECT each time (an ACL refusal) is given up
 /// after three sends instead of being resent on every reconnect for ever, and the publishes
 /// behind it go on. The broker acknowledges in order, so the oldest unacknowledged publish is
@@ -681,7 +757,7 @@ async fn slow_but_progressing_publish_keeps_the_connection() {
 
     let options = local_options(port, "slow-out")
         .keep_alive(1)
-        .tcp_send_buffer_size(std::num::NonZeroU32::new(16 * 1024).expect("nz"));
+        .tcp_send_buffer_size(NonZeroU32::new(16 * 1024).expect("nz"));
     let (tx, _rx) = mpsc::channel(4);
     let mut started = TestClient::connected(options, static_credentials(), NoReconnect, tx).await;
 
@@ -742,7 +818,7 @@ async fn slow_but_progressing_inbound_publish_keeps_the_connection() {
 
     let options = local_options(port, "slow-in")
         .keep_alive(1)
-        .maximum_packet_size(std::num::NonZeroU32::new(4 * 1024 * 1024).expect("nz"));
+        .maximum_packet_size(NonZeroU32::new(4 * 1024 * 1024).expect("nz"));
     let (tx, mut rx) = mpsc::channel(4);
     let started = TestClient::connected(options, static_credentials(), NoReconnect, tx).await;
 
@@ -1444,6 +1520,62 @@ async fn restore_leaves_out_filters_the_broker_does_not_accept() {
         ]
     );
     assert!(started.client.is_connected(), "the restore kept the connection");
+    started.shutdown().await;
+    peer.abort();
+}
+
+/// Not enforcing, the restore on a broker that announces none of the SUBSCRIBE features sends
+/// every filter and the identifier as subscribed.
+#[tokio::test]
+async fn restore_sends_what_the_broker_rules_out_when_not_enforcing() {
+    let (restored_tx, restored_rx) = tokio::sync::oneshot::channel();
+    let (port, peer) = spawn_peer_broker(move |broker| async move {
+        broker.accept_connected().await.expect_subscribe_grant_qos0().await;
+
+        let mut session = broker.accept_session().await;
+        session.expect_connect().await;
+        session
+            .send_connack(ConnectAck {
+                wildcard_subscription_available: false,
+                shared_subscription_available: false,
+                subscription_identifiers_available: false,
+                ..ConnectAck::default()
+            })
+            .await;
+        let subscribe = session.next_subscribe().await.expect("restored SUBSCRIBE");
+        session
+            .send_suback_qos0(subscribe.packet_id, subscribe.topic_filters.len())
+            .await;
+        let filters: Vec<String> = subscribe.topic_filters.iter().map(|(f, _)| f.to_string()).collect();
+        let _ = restored_tx.send((filters, subscribe.id));
+        session.hold().await;
+    })
+    .await;
+
+    let (tx, _rx) = mpsc::channel(4);
+    let started = TestClient::connected(
+        local_options(port, "not-enforcing-restore").enforce_server_subscription_capabilities(false),
+        static_credentials(),
+        quick_retry(),
+        tx,
+    )
+    .await;
+    started
+        .client
+        .subscribe_with_id(
+            NonZeroU32::new(7).expect("id"),
+            [("wild/#", QoS::AtMostOnce), ("$share/group/jobs", QoS::AtMostOnce)],
+        )
+        .await
+        .expect("subscribe");
+
+    let (mut restored, id) = timeout(Duration::from_secs(5), restored_rx)
+        .await
+        .expect("restore in time")
+        .expect("peer alive");
+    restored.sort(); // the restore order is not the subscribe order
+    assert_eq!(restored, ["$share/group/jobs", "wild/#"]);
+    assert_eq!(id, NonZeroU32::new(7));
     started.shutdown().await;
     peer.abort();
 }

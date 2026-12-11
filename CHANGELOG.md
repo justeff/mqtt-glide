@@ -53,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mqtt_glide::bytes` and `mqtt_glide::bytestring`: the crates behind `Bytes` payloads and `ByteString` topics, at the versions the API uses
 - `ConnectionOutcome` implements `std::error::Error`; `ConnectError` is `Clone`, `PartialEq` and `Eq`
 - `ReconnectContext`, `StandardReconnectPolicy::backoff` (the policy is `Copy`), `DEFAULT_FIRST_DELAY`, `DEFAULT_MAX_DELAY`
+- `ConnectOptions::enforce_server_subscription_capabilities(false)` sends shared and wildcard filters and Subscription Identifiers a broker's CONNACK rules out, for a broker that announces 0 for a feature it has; by default they are still answered on the client
 - `ConnectOptions::ack_stall_timeout`, `DEFAULT_ACK_STALL_TIMEOUT`, `ClientError::PublishUnanswered`, `TransportError::Unresponsive` with `Awaited`
 - `ClientError::SubscribeRefused` (with `RefusedSubscription`) and `UnsubscribeRefused`, `TransportError::ProxyRefused`, `AuthError::BadAuthenticationMethod`, `ProtocolError::ReceiveMaximumExceeded`, `ClientIdError::DisallowedCharacter`, `ShutdownError::ClientDropped`
 - `SessionParams::client_id` and `session_expiry_interval`; `TestBroker::refuse_unsubscribe` and `session_expiry_interval`

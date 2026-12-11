@@ -208,6 +208,8 @@ pub struct ConnectOptions {
     pub(crate) fail_fast_when_disconnected: bool,
     /// Follow a broker's redirect (§4.11).
     pub(crate) follow_server_redirects: bool,
+    /// Answer SUBSCRIBEs the CONNACK rules out on the client.
+    pub(crate) enforce_server_subscription_capabilities: bool,
     /// Ask for Response Information in CONNACK.
     pub(crate) request_response_information: bool,
     /// HTTP proxy to reach the broker through.
@@ -247,6 +249,7 @@ impl ConnectOptions {
             max_packet_size: DEFAULT_MAXIMUM_PACKET_SIZE,
             fail_fast_when_disconnected: false,
             follow_server_redirects: false,
+            enforce_server_subscription_capabilities: true,
             request_response_information: false,
             http_proxy: None,
             topic_alias_maximum: 0,
@@ -302,6 +305,28 @@ impl ConnectOptions {
     /// Server Reference is in the error text).
     pub fn follow_server_redirects(mut self, follow: bool) -> Self {
         self.follow_server_redirects = follow;
+        self
+    }
+
+    /// Hold back what the broker's CONNACK says it cannot take in a SUBSCRIBE: a shared filter
+    /// (Shared Subscription Available 0), a wildcard filter (Wildcard Subscription Available 0)
+    /// or a Subscription Identifier (Subscription Identifiers Available 0).
+    ///
+    /// Such a SUBSCRIBE is a Protocol Error for the broker, which ends the connection over it
+    /// (§3.2.2.3.11 to §3.2.2.3.13), and the restore after the reconnect would send it again.
+    /// So by default [`MqttClient::subscribe`](crate::MqttClient::subscribe) answers such a
+    /// filter itself with the reason code the broker would give,
+    /// [`MqttClient::subscribe_with_id`](crate::MqttClient::subscribe_with_id) fails with
+    /// [`ClientError::Invalid`](crate::ClientError::Invalid), and the restore leaves the
+    /// filter, or the identifier, out.
+    ///
+    /// `false` sends every SUBSCRIBE as asked and leaves the answer to the broker: for a broker
+    /// that announces 0 for a feature it has. No normative statement binds the client here;
+    /// Appendix C calls using such a feature an error.
+    ///
+    /// Default `true`.
+    pub fn enforce_server_subscription_capabilities(mut self, enforce: bool) -> Self {
+        self.enforce_server_subscription_capabilities = enforce;
         self
     }
 

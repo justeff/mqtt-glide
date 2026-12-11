@@ -672,10 +672,13 @@ impl<H: InboundSink> Connection<H> {
         self.generation = self.generation.next();
         let keep_alive = session.keep_alive;
         let session_expiry = session.session_expiry_interval;
-        let subscription_identifiers_available = session.subscription_identifiers_available;
+        // Not enforcing, the client treats every SUBSCRIBE feature as offered; `SessionParams`
+        // still shows what the broker announced.
+        let enforce = self.options.enforce_server_subscription_capabilities;
+        let subscription_identifiers_available = session.subscription_identifiers_available || !enforce;
         let filter_support = subscriptions::FilterSupport {
-            wildcard: session.wildcard_subscription_available,
-            shared: session.shared_subscription_available,
+            wildcard: session.wildcard_subscription_available || !enforce,
+            shared: session.shared_subscription_available || !enforce,
         };
         // Topic Aliases are per network connection ([MQTT-3.3.2-7]): fresh maps every time.
         let inbound_topic_aliases = topic_alias::InboundTopicAliases::new(self.options.topic_alias_maximum);
