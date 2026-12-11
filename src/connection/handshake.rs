@@ -277,7 +277,7 @@ pub(crate) fn apply_connack(
         keep_alive,
         shared_subscription_available: ack.shared_subscription_available,
         wildcard_subscription_available: ack.wildcard_subscription_available,
-        // The decoder refuses 0, so `None` only when the property is absent.
+        // The decoder reads 0 as absent: `None` is no limit.
         maximum_packet_size: ack.max_packet_size.and_then(NonZeroU32::new),
         maximum_qos: ack.max_qos,
         retain_available: ack.retain_available,

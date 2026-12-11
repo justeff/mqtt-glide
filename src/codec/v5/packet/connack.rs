@@ -283,33 +283,21 @@ impl ConnectAck {
         while prop_src.has_remaining() {
             match prop_src.get_u8() {
                 pt::SESS_EXPIRY_INT => session_expiry_interval.read_value(prop_src)?,
-                // §3.2.2.3.3: a Receive Maximum of 0 is a Protocol Error.
-                pt::RECEIVE_MAX => utils::read_nonzero_value(
-                    &mut receive_max,
-                    prop_src,
-                    NonZeroU16::new,
-                    "Receive Maximum 0 is not allowed",
-                )?,
+                // A Receive Maximum or Maximum Packet Size of 0 (§3.2.2.3.3, §3.2.2.3.6) and a
+                // Maximum QoS of 2 (§3.2.2.3.4) are Protocol Errors, on which a client SHOULD
+                // close (§4.13.1). A broker sending one means no limit: read as absent below.
+                pt::RECEIVE_MAX => receive_max.read_value(prop_src)?,
                 pt::MAX_QOS => {
-                    // Duplicate property identifier (§2.2.2.2); only 0 and 1 may be sent
-                    // (§3.2.2.3.4): an absent property means QoS 2.
+                    // Duplicate property identifier (§2.2.2.2).
                     utils::ensure_unset(&max_qos)?;
                     ensure!(prop_src.has_remaining(), DecodeError::InvalidLength);
-                    // Any value but 0 or 1 is a Protocol Error, 3 to 255 as much as 2.
+                    // 3 to 255 have no meaning to read.
                     let qos = QoS::try_from(prop_src.get_u8())
-                        .ok()
-                        .filter(|qos| *qos != QoS::ExactlyOnce)
-                        .ok_or(DecodeError::ProtocolViolation("CONNACK Maximum QoS must be 0 or 1"))?;
+                        .map_err(|_| DecodeError::ProtocolViolation("CONNACK Maximum QoS must be 0 or 1"))?;
                     max_qos = Some(qos);
                 }
                 pt::RETAIN_AVAIL => retain_available.read_value(prop_src)?,
-                pt::MAX_PACKET_SIZE => {
-                    max_packet_size.read_value(prop_src)?;
-                    // §3.2.2.3.6: Maximum Packet Size of 0 is a Protocol Error (no Appendix-B
-                    // ID); the codec treats limit 0 as "unbounded", so accepting it would
-                    // silently disable enforcement.
-                    ensure!(max_packet_size != Some(0), DecodeError::InvalidProtocol);
-                }
+                pt::MAX_PACKET_SIZE => max_packet_size.read_value(prop_src)?,
                 pt::ASSND_CLIENT_ID => assigned_client_id.read_value(prop_src)?,
                 pt::TOPIC_ALIAS_MAX => topic_alias_max.read_value(prop_src)?,
                 pt::REASON_STRING => reason_string.read_value(prop_src)?,
@@ -331,14 +319,22 @@ impl ConnectAck {
             DecodeError::ProtocolViolation("Authentication Data without Authentication Method")
         );
         ensure!(!src.has_remaining(), DecodeError::InvalidLength);
+        if receive_max == Some(0) || max_packet_size == Some(0) || max_qos == Some(QoS::ExactlyOnce) {
+            tracing::debug!(
+                ?receive_max,
+                ?max_packet_size,
+                ?max_qos,
+                "reading a CONNACK limit the spec does not allow as absent"
+            );
+        }
 
         Ok(ConnectAck {
             session_present: flags.contains(ConnectAckFlags::SESSION_PRESENT),
             reason_code,
             session_expiry_interval,
-            receive_max: receive_max.unwrap_or(RECEIVE_MAX_DEFAULT),
+            receive_max: receive_max.and_then(NonZeroU16::new).unwrap_or(RECEIVE_MAX_DEFAULT),
             max_qos: max_qos.unwrap_or(QoS::ExactlyOnce),
-            max_packet_size,
+            max_packet_size: max_packet_size.filter(|&size| size != 0),
             assigned_client_id,
             topic_alias_max: topic_alias_max.unwrap_or(0u16),
             retain_available: retain_available.unwrap_or(true),
@@ -448,13 +444,12 @@ mod tests {
     /// Well-formed CONNACKs the spec calls a Protocol Error: the client answers them with
     /// DISCONNECT 0x82, not 0x81 Malformed Packet.
     #[rstest::rstest]
-    #[case::receive_maximum_zero(&[0x00, 0x00, 0x03, 0x21, 0x00, 0x00])] // §3.2.2.3.3
-    #[case::maximum_qos_two(&[0x00, 0x00, 0x02, 0x24, 0x02])] // §3.2.2.3.4
     #[case::maximum_qos_three(&[0x00, 0x00, 0x02, 0x24, 0x03])] // §3.2.2.3.4
     #[case::retain_available_two(&[0x00, 0x00, 0x02, 0x25, 0x02])] // §3.2.2.3.5
     #[case::wildcard_available_two(&[0x00, 0x00, 0x02, 0x28, 0x02])] // §3.2.2.3.11
     #[case::shared_available_two(&[0x00, 0x00, 0x02, 0x2A, 0x02])] // §3.2.2.3.13
     #[case::duplicate_property(&[0x00, 0x00, 0x04, 0x25, 0x01, 0x25, 0x01])] // §2.2.2.2
+    #[case::duplicate_receive_maximum_zero(&[0x00, 0x00, 0x06, 0x21, 0x00, 0x00, 0x21, 0x00, 0x00])] // §2.2.2.2
     fn connack_protocol_errors_map_to_reason_0x82(#[case] wire: &'static [u8]) {
         let error = ConnectAck::decode(&mut Bytes::from_static(wire)).expect_err("Protocol Error");
         assert!(matches!(error, DecodeError::ProtocolViolation(_)), "{error:?}");
@@ -471,17 +466,19 @@ mod tests {
         assert_eq!(error.to_reason_code(), DisconnectReason::ProtocolError, "{error:?}");
     }
 
-    #[test]
-    fn connack_rejects_zero_max_packet_size() {
-        // §3.2.2.3.6: Maximum Packet Size of 0 is a Protocol Error; the codec uses
-        // limit 0 as "unbounded", so accepting it would silently disable size enforcement.
-        let mut src = Bytes::from_static(&[0x00, 0x00, 0x05, 0x27, 0x00, 0x00, 0x00, 0x00]);
-        assert!(matches!(
-            ConnectAck::decode(&mut src),
-            Err(DecodeError::InvalidProtocol)
-        ));
+    /// Limits the spec does not allow, which a broker means as no limit, read as absent.
+    #[rstest::rstest]
+    #[case::receive_maximum_zero(&[0x00, 0x00, 0x03, 0x21, 0x00, 0x00])] // §3.2.2.3.3
+    #[case::maximum_qos_two(&[0x00, 0x00, 0x02, 0x24, 0x02])] // §3.2.2.3.4
+    #[case::maximum_packet_size_zero(&[0x00, 0x00, 0x05, 0x27, 0x00, 0x00, 0x00, 0x00])] // §3.2.2.3.6
+    fn connack_reads_a_limit_meaning_none_as_absent(#[case] wire: &'static [u8]) {
+        let ack = ConnectAck::decode(&mut Bytes::from_static(wire)).expect("read as absent");
+        let absent = ConnectAck::decode(&mut Bytes::from_static(&[0x00, 0x00, 0x00])).expect("no properties");
+        assert_eq!(ack, absent);
+    }
 
-        // Non-zero still parses.
+    #[test]
+    fn connack_reads_max_packet_size() {
         let mut src = Bytes::from_static(&[0x00, 0x00, 0x05, 0x27, 0x00, 0x00, 0x04, 0x00]);
         let ack = ConnectAck::decode(&mut src).unwrap();
         assert_eq!(ack.max_packet_size, Some(1024));

@@ -627,9 +627,8 @@ async fn connect_ends_when_the_broker_never_answers(#[case] mute: Mute) {
 /// A CONNACK that breaks the spec in its properties is refused: the client answers with
 /// DISCONNECT 0x82 and ends the session.
 #[rstest]
-#[case::receive_maximum_zero(prop::u16(0x21, 0))]
-#[case::maximum_packet_size_zero(prop::u32(0x27, 0))]
-#[case::maximum_qos_two(prop::u8(0x24, 2))]
+#[case::maximum_qos_three(prop::u8(0x24, 3))]
+#[case::retain_available_two(prop::u8(0x25, 2))]
 #[tokio::test]
 async fn invalid_connack_property_is_refused(#[case] property: Vec<u8>) {
     let (port, broker) = evil(move |l| async move {
@@ -646,6 +645,36 @@ async fn invalid_connack_property_is_refused(#[case] property: Vec<u8>) {
     let err = result.expect_err("driver should end with an error");
     assert!(!is_task_join(&err), "driver task failed (panic?): {err:?}");
     assert_no_library_panic();
+}
+
+/// A limit the spec does not allow but a broker means as none (Receive Maximum 0, Maximum
+/// Packet Size 0, Maximum QoS 2) is read as absent: the session comes up and carries QoS 1.
+#[rstest]
+#[case::receive_maximum_zero(prop::u16(0x21, 0))]
+#[case::maximum_packet_size_zero(prop::u32(0x27, 0))]
+#[case::maximum_qos_two(prop::u8(0x24, 2))]
+#[tokio::test]
+async fn connack_limit_meaning_none_is_read_as_absent(#[case] property: Vec<u8>) {
+    let (port, broker) = evil(move |l| async move {
+        let mut p = l.accept().await;
+        p.handshake(&[property]).await;
+        let publish = loop {
+            let r = p.next_skip_ping().await.expect("PUBLISH");
+            if r.kind() == 3 {
+                break r;
+            }
+        };
+        p.send(&puback(parse_publish(&publish).pid)).await;
+        p
+    })
+    .await;
+    let mut h = Harness::plain(port);
+    h.connected().await;
+    within(10, h.client.publish("t", "x").qos(QoS::AtLeastOnce))
+        .await
+        .expect("QoS 1 publish answered");
+    let _peer = within(15, broker).await.unwrap();
+    h.close().await;
 }
 
 // ---- Requests the broker's limits rule out ----
