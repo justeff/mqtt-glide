@@ -32,7 +32,7 @@ impl BenchBrokerBackend {
                 "eclipse-mosquitto:2.1.2-alpine (anonymous, nodelay, flow control off: inflight/queue unlimited, no $SYS/persistence; testcontainers)"
             }
             Self::Mock => {
-                "out-of-process mock MQTT 5 (honours client Receive Maximum, multi-thread, Arc fanout, nodelay, publish counter; MQTT_COMPARE_BROKER=mock)"
+                "out-of-process mock MQTT 5 (honours client Receive Maximum, one worker, forwards PUBLISHes without properties undecoded, nodelay, publish counter; MQTT_COMPARE_BROKER=mock)"
             }
             Self::External => "external broker (MQTT_COMPARE_BROKER=external)",
         }

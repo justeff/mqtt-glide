@@ -61,7 +61,7 @@ Default: `glide,rumqttc,mqtt5`. Versions are written to each run's `meta.json` (
 |-------|---------|----------|
 | `mosquitto` (default) | eclipse-mosquitto `2.1.2-alpine` via testcontainers with its stock flow control (`max_inflight_messages 20` / `max_queued_messages 1000`, CONNACK Receive Maximum 20), `set_tcp_nodelay`, no persistence/`$SYS`/logs | Podman or Docker |
 | `mosquitto-tuned` | Same image with the flow control switched off (`max_inflight_messages 0`, `max_queued_messages 0`, CONNACK Receive Maximum 65 535): the cross-check | Podman or Docker |
-| `mock` | Out-of-process minimal MQTT 5 broker (multi-thread Tokio, Arc fanout, `TCP_NODELAY`, inbound PUBLISH counter on a stats port, announces `MQTT_COMPARE_MOCK_RM`, delivers at the lower of publish and subscription QoS, honours the client's Receive Maximum for QoS 1 deliveries, handles every frame already in its read buffer before writing, so PUBACKs to a publisher and deliveries freed by a subscriber's PUBACKs go out one write per batch, as a real broker does) | None |
+| `mock` | Out-of-process minimal MQTT 5 broker (one Tokio worker, PUBLISHes without properties forwarded undecoded, `TCP_NODELAY`, inbound PUBLISH counter on a stats port, announces `MQTT_COMPARE_MOCK_RM`, delivers at the lower of publish and subscription QoS, honours the client's Receive Maximum for QoS 1 deliveries, handles every frame already in its read buffer before writing, so PUBACKs to a publisher and deliveries freed by a subscriber's PUBACKs go out one write per batch, as a real broker does) | None |
 | `external` | A broker that is already running on `127.0.0.1:$MQTT_COMPARE_BROKER_PORT`, described in reports by `MQTT_COMPARE_BROKER_LABEL`. The published Mosquitto numbers use this with Mosquitto containers in the same Podman pod (see [Reproduce](../BENCHMARKS.md#reproduce)); the bench neither starts nor pins it | A running broker |
 
 ### Matrix filters and knobs
@@ -110,46 +110,15 @@ Pin the client, broker and publisher to disjoint cores when you can; on hybrid C
 - Shared fixtures: broker, payload pattern, window 64, the same client Receive Maximum for every client (1024 unless `MQTT_COMPARE_CLIENT_RM`), 50 000-message bursts.
 - **Ingress publisher:** keeps up to `MQTT_COMPARE_INGRESS_WINDOW` QoS 1 PUBLISHes in flight (capped by the broker's Receive Maximum) and writes up to 64 per syscall, so at QoS 1 the client's Receive Maximum, not the load generator, limits ingress.
 - **Harness on the runtime:** the whole matrix runs in a spawned task, so callers, the rate generator and the ingress consumer are tasks on the client's runtime, as an application's are. On the `block_on` thread, every message a waiting consumer got cost the producing client a futex wake-up, and how often depended on the client's timing.
-- **Clients take turns:** every run of a cell measures all clients once, starting with a different client each run (`ingress_fanin` does the same for the sinks of a row). This cancels host drift over minutes, which is large on a VM under macOS.
+- **Clients take turns:** every run of a cell measures all clients once, starting with a different client each run. This cancels host drift over minutes, which is large on a VM under macOS.
 - Client adapters use idiomatic APIs (not a lowest-common-denominator path).
 - Unsupported caps are `n/a`: no fake queues / fake manual ack.
-- **Ingress is always handoff:** every ingress cell uses decode, bounded app queue (`tokio::sync::mpsc`), consumer task. QoS 1 `after_enqueue` vs `before` only moves PUBACK relative to that handoff. See [`BENCHMARKS.md`](../BENCHMARKS.md).
+- **Ingress is always handoff:** every ingress cell uses decode, bounded app queue (`tokio::sync::mpsc`), consumer task taking up to 64 messages per `recv_many`. QoS 1 `after_enqueue` vs `before` only moves PUBACK relative to that handoff. See [`BENCHMARKS.md`](../BENCHMARKS.md).
 - **CPU ns/msg** is `getrusage` of the whole bench process (client, runtime and harness tasks). Ingress load excludes the publisher child.
-- **Outbound wire stopwatch (mock):** after the burst, the parent sends `WAIT N` on the mock stats port; the mock replies `RECEIVED <count>` when it has decoded N PUBLISH frames (or `TIMEOUT <count>` after 60 s). A count mismatch fails the cell.
+- **Outbound wire stopwatch (mock):** after the burst, the parent sends `WAIT N` on the mock stats port; the mock replies `RECEIVED <count>` when it has read N PUBLISH frames (or `TIMEOUT <count>` after 60 s). A count mismatch fails the cell.
 - **Outbound QoS 0 on Mosquitto:** not run (no wire counter). Use the mock for QoS 0; Mosquitto outbound uses QoS 1 (PUBACK).
 - **Outbound rate:** open loop. The generator releases a task per message on a fixed schedule and never waits on the client; latency is measured from release.
 - **`publish().await` semantics differ at QoS 0:** rumqttc returns on event-loop channel accept, glide after write-buffer encode, mqtt5 after encode and write on the caller.
-
-## Multi-broker fan-in (`ingress_fanin`)
-
-mqtt-glide only. N clients, each connected to its own mock broker child with its own publisher child, hand inbound messages to one shared handoff that M consumer tasks drain. Each consumer touches the message and spins `FANIN_WORK_NS` per message to stand in for application work. This is the shape of an application that subscribes on several brokers and processes everything in one worker pool.
-
-| `FANIN_SINKS` value | Consumers | Handoff |
-|---|---|---|
-| `mpsc` | 1 | `tokio::sync::mpsc` (single consumer) |
-| `flume` | M | `flume::Sender` through the library's `flume` feature (MPMC, mutex inside) |
-| `async_channel` | M | `async_channel::Sender` through the library's `async-channel` feature (MPMC, lock-free queue) |
-| `shard` | M | one `tokio::sync::mpsc` per consumer; the sink starts round-robin and tries each shard once before reporting full. No per-topic order |
-| `inline` | N | `on_inbound`: the work runs on each connection's read task |
-
-The total handoff capacity is the same for every sink (10 000; `shard` splits it across consumers). Reported per cell: msg/s (clock starts at the first consumed message), process CPU per message, and the clients' `handoff_stalls` (`ClientStats`) per 1000 messages. Results: `<out>/fanin.jsonl` and `meta.json` (default `target/ingress_fanin/<ts>`).
-
-```shell
-cargo bench --features __bench,stats,flume,async-channel --bench ingress_fanin
-FANIN_BROKERS=2 FANIN_CONSUMERS=4 FANIN_SINKS=async_channel,shard MQTT_COMPARE_RUNS=1 \
-  cargo bench --features __bench,stats,flume,async-channel --bench ingress_fanin
-```
-
-| Env | Default | Meaning |
-|-----|---------|---------|
-| `FANIN_BROKERS` | `1,2,4` | Broker connections N |
-| `FANIN_CONSUMERS` | `1,2,4` | Consumer tasks M (`flume`, `async_channel`, `shard`) |
-| `FANIN_SINKS` | all | See above |
-| `FANIN_WORK_NS` | `0,1000` | Busy work per message in the consumer |
-| `FANIN_MSGS` | 2000000 | Messages per run, split across the brokers |
-| `FANIN_PAYLOAD` | 64 | Payload bytes |
-
-`MQTT_COMPARE_QOS`, `MQTT_COMPARE_RUNS`, `MQTT_COMPARE_CLIENT_RM`, `MQTT_COMPARE_INGRESS_WINDOW`, `MQTT_COMPARE_BROKER_CPUS`, `MQTT_COMPARE_PUBLISHER_CPUS` and `MQTT_COMPARE_OUT` apply as for `mqtt_compare`. On macOS the many unpinned processes (N brokers, N publishers, the client) compete for cores and QoS 1 with several brokers can fall into small-batch ping-pong; use pinned Linux numbers.
 
 ## codec_throughput
 

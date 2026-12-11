@@ -7,9 +7,8 @@ bench run, named as in benches/run_all.sh:
   peers-mock, peers-mosquitto, peers-mosquitto-stock   mqtt_compare, all clients
   capped-mock                                          mqtt_compare, mock capping deliveries at 32
   payload                                              mqtt_compare, payload sizes (mock)
-  fanin                                                ingress_fanin
 
-BENCHMARKS.md and benches/results/inbound-sinks.md keep their prose; only blocks between `<!-- bench:NAME:start -->` and
+BENCHMARKS.md and the pages in benches/results/ keep their prose; only blocks between `<!-- bench:NAME:start -->` and
 `<!-- bench:NAME:end -->` are replaced. Missing runs render as "not measured".
 
 Usage:
@@ -43,7 +42,6 @@ LEVEL_LABEL = {
     "outbound_rate": lambda lv: f"{fmt_int(lv)} msg/s offered",
     "ingress_rate": lambda lv: f"{fmt_int(lv)} msg/s offered",
 }
-SINKS = ("mpsc", "flume", "async_channel", "shard", "inline")
 
 
 # ---------------------------------------------------------------- loading
@@ -63,16 +61,6 @@ def load_run(path: Path) -> tuple[dict, dict] | None:
     meta_path = path / "meta.json"
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
     return index, meta
-
-
-def load_fanin(path: Path) -> list[dict] | None:
-    file = path / "fanin.jsonl"
-    if not file.exists():
-        return None
-    return [json.loads(line) for line in file.read_text().splitlines() if line.strip()]
-
-
-# ---------------------------------------------------------------- formatting
 
 
 def fmt_int(value: float) -> str:
@@ -342,44 +330,6 @@ def block_payload(payload, mock) -> str:
     return "\n".join(out) + "\n"
 
 
-def block_fanin(rows: list[dict] | None) -> str:
-    if not rows:
-        return NOT_MEASURED
-    out = []
-    by = {(r["qos"], r["work_ns"], r["brokers"], r["consumers"], r["sink"]): r for r in rows}
-    for qos in sorted({r["qos"] for r in rows}):
-        for work in sorted({r["work_ns"] for r in rows}):
-            sub = [r for r in rows if r["qos"] == qos and r["work_ns"] == work]
-            if not sub:
-                continue
-            out += [f"**QoS {qos}, {work} ns work per message:**", ""]
-            out += ["| Brokers × consumers | " + " | ".join(f"`{s}`" for s in SINKS) + " |", "|---|" + "---:|" * len(SINKS)]
-            pairs = sorted({(r["brokers"], r["consumers"]) for r in sub if r["sink"] != "inline"} | {(r["brokers"], r["consumers"]) for r in sub if r["sink"] == "inline"})
-            for n, m in pairs:
-                cells = {s: by.get((qos, work, n, m, s)) for s in SINKS}
-                present = {s: r for s, r in cells.items() if r}
-                best = max((r["msg_s"] for r in present.values()), default=None)
-                texts = []
-                for s in SINKS:
-                    r = cells[s]
-                    if not r:
-                        texts.append("")
-                        continue
-                    t = bold_if(fmt_rate(r["msg_s"]), r["msg_s"] == best) + spread(r.get("msg_s_runs"))
-                    t += f" · {fmt_int(r['cpu_ns_per_msg'])}"
-                    if r.get("stalls_per_kmsg", 0) >= 0.05:
-                        t += f" · {r['stalls_per_kmsg']:.1f}"
-                    texts.append(t)
-                out.append(f"| {n} × {m} | " + " | ".join(texts) + " |")
-            out.append("")
-    out.append(
-        "Cells: msg/s ±spread · CPU ns/msg · handoff stalls per 1000 messages (omitted when ~0). "
-        "**Bold** = fastest sink in the row. `mpsc` only runs with one consumer; `inline` runs the work on each "
-        "connection's read task, so its consumer count is the broker count."
-    )
-    return "\n".join(out) + "\n"
-
-
 def patch_blocks(path: Path, blocks: dict[str, str]) -> None:
     text = path.read_text()
     for name, body in blocks.items():
@@ -414,14 +364,13 @@ def main() -> None:
         },
     )
     args.detail.mkdir(parents=True, exist_ok=True)
-    patch_blocks(args.detail / "inbound-sinks.md", {"fanin": block_fanin(load_fanin(r / "fanin"))})
     pages = (
         ("mosquitto-stock.md", "Peer comparison: stock Mosquitto (Receive Maximum 20)", stock,
          "eclipse-mosquitto 2.1.2-alpine with its default flow control: `max_inflight_messages 20` (CONNACK Receive Maximum 20), `max_queued_messages 1000`; `set_tcp_nodelay`, no persistence. Outbound QoS 0 is not run: without a wire counter the end of a burst is unknown."),
         ("mosquitto.md", "Peer comparison: Mosquitto without flow control (tuned)", mosq,
          "Same image with the flow control switched off: `max_inflight_messages 0` (CONNACK Receive Maximum 65 535), `max_queued_messages 0`. Outbound QoS 0 is not run: without a wire counter the end of a burst is unknown."),
         ("mock.md", "Peer comparison: mock broker (client ceiling)", mock,
-         "Out-of-process mock MQTT 5 broker: multi-thread, honours the client's Receive Maximum, handles every buffered frame before it writes, counts decoded PUBLISH frames so outbound QoS 0 has a wire-complete end. It is faster than every client, so these tables show what each client can do."),
+         "Out-of-process mock MQTT 5 broker: one worker thread, honours the client's Receive Maximum, handles every buffered frame before it writes, forwards a PUBLISH without properties without decoding it, counts PUBLISH frames so outbound QoS 0 has a wire-complete end. It is faster than every client, so these tables show what each client can do."),
     )
     for name, title, run, intro in pages:
         (args.detail / name).write_text(render_detail(title, run, intro))

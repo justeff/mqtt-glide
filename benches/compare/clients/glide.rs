@@ -72,6 +72,8 @@ impl BenchClient for GlideClient {
 
 struct GlideIngress {
     handoff_rx: mpsc::Receiver<InboundMessage>,
+    /// Taken with `recv_many`, newest first, popped from the end.
+    batch: Vec<InboundMessage>,
     handed_off: Arc<AtomicUsize>,
     acked: Arc<AtomicUsize>,
     qos: BenchQos,
@@ -111,6 +113,7 @@ async fn setup_ingress(cfg: &SessionCfg) -> GlideIngress {
         .expect("glide subscribe");
     GlideIngress {
         handoff_rx,
+        batch: Vec::with_capacity(64),
         handed_off,
         acked,
         qos: cfg.qos,
@@ -174,11 +177,16 @@ impl IngressSession for GlideIngress {
     }
 
     fn drain(&mut self) {
+        self.batch.clear();
         while self.handoff_rx.try_recv().is_ok() {}
     }
 
     async fn recv_touch(&mut self) -> u64 {
-        let msg = self.handoff_rx.recv().await.expect("glide handoff");
+        if self.batch.is_empty() {
+            self.handoff_rx.recv_many(&mut self.batch, 64).await;
+            self.batch.reverse();
+        }
+        let msg = self.batch.pop().expect("glide handoff");
         touch_publish(&msg);
         self.handed_off.fetch_add(1, Ordering::Relaxed);
         payload_stamp(&msg.payload)

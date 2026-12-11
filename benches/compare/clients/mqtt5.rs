@@ -48,6 +48,8 @@ impl BenchClient for Mqtt5Client {
 
 struct PeerIngress {
     handoff_rx: mpsc::Receiver<BenchHandoff>,
+    /// Taken with `recv_many`, newest first, popped from the end.
+    batch: Vec<BenchHandoff>,
     handed_off: Arc<AtomicUsize>,
     topic: String,
     client: MqttClient,
@@ -135,6 +137,7 @@ async fn setup_ingress(cfg: &SessionCfg) -> PeerIngress {
 
     PeerIngress {
         handoff_rx,
+        batch: Vec::with_capacity(64),
         handed_off,
         topic,
         client,
@@ -174,11 +177,16 @@ impl IngressSession for PeerIngress {
     }
 
     fn drain(&mut self) {
+        self.batch.clear();
         while self.handoff_rx.try_recv().is_ok() {}
     }
 
     async fn recv_touch(&mut self) -> u64 {
-        let msg = self.handoff_rx.recv().await.expect("peer mqtt5 handoff");
+        if self.batch.is_empty() {
+            self.handoff_rx.recv_many(&mut self.batch, 64).await;
+            self.batch.reverse();
+        }
+        let msg = self.batch.pop().expect("peer mqtt5 handoff");
         msg.touch();
         payload_stamp(&msg.payload)
     }

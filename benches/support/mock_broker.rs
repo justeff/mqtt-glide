@@ -1,4 +1,4 @@
-//! Minimal MQTT 5 broker for benches (production V5 codec on the wire).
+//! Minimal MQTT 5 broker for benches (production V5 codec on the wire, except for PUBLISHes without properties).
 //!
 //! Bench parent spawns this as a child process (`MQTT_COMPARE_ROLE=mock_broker`) so
 //! `getrusage(RUSAGE_SELF)` excludes broker encode/decode/fanout.
@@ -14,9 +14,12 @@
 //! PUBLISH counter used as the outbound wire-load stopwatch (`RECEIVED` / `TIMEOUT`).
 //!
 //! Performance knobs (ceiling attribution, not a production broker):
-//! - multi-thread Tokio runtime
+//! - Tokio runtime with one worker thread
 //! - `TCP_NODELAY`
-//! - subscriber list under a short `std` mutex; fanout sends `Arc` payloads outside the lock
+//! - a PUBLISH without properties is forwarded as the bytes it came in, its QoS and Packet
+//!   Identifier rewritten and DUP and RETAIN cleared as on the decoded path; one with
+//!   properties is decoded and encoded again
+//! - subscriber list behind an `ArcSwap`; fanout sends one batch per read to each subscriber
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Write as _};
@@ -27,7 +30,7 @@ use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use bytes::BytesMut;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use mqtt_glide::codec::{
     ConnectAck, DecodedFrame, Packet, PublishAck, PublishDelivery, PublishPacket, SubscribeAck, V5Codec, encode_publish,
@@ -38,7 +41,7 @@ use mqtt_glide::{
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc};
-use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio_util::codec::{Decoder, FramedRead, FramedWrite};
 
 type FramedWr = FramedWrite<tokio::net::tcp::OwnedWriteHalf, V5Codec>;
 
@@ -66,14 +69,14 @@ pub struct MockBrokerReady {
 #[derive(Clone)]
 struct Subscriber {
     conn_id: u16,
-    sender: mpsc::UnboundedSender<(Arc<PublishMessage>, QoS)>,
+    sender: mpsc::UnboundedSender<Vec<(Outgoing, QoS)>>,
 }
 
 struct BrokerState {
     /// Read lock-free on every PUBLISH; replaced on (un)subscribe.
     subscribers: ArcSwap<Vec<Subscriber>>,
     next_conn_id: AtomicU16,
-    /// Inbound PUBLISH frames decoded (QoS 0 and 1), for wire-load stopwatches.
+    /// Inbound PUBLISH frames read (QoS 0 and 1), for wire-load stopwatches.
     publishes_received: AtomicU64,
     /// Wakes `WAIT` stats clients when the counter advances.
     publish_notify: Notify,
@@ -89,7 +92,7 @@ impl BrokerState {
         }
     }
 
-    /// Counts `count` decoded PUBLISHes at once: `notify_waiters` takes a lock, so it runs once
+    /// Counts `count` PUBLISHes read at once: `notify_waiters` takes a lock, so it runs once
     /// per batch of frames, not per message.
     fn note_publishes_received(&self, count: u64) {
         self.publishes_received.fetch_add(count, Ordering::Relaxed);
@@ -110,7 +113,7 @@ impl BrokerState {
         self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn register_subscriber(&self, conn_id: u16, sender: mpsc::UnboundedSender<(Arc<PublishMessage>, QoS)>) {
+    fn register_subscriber(&self, conn_id: u16, sender: mpsc::UnboundedSender<Vec<(Outgoing, QoS)>>) {
         let subscriber = Subscriber { conn_id, sender };
         self.subscribers.rcu(|subs| {
             let mut subs = Vec::clone(subs);
@@ -127,15 +130,14 @@ impl BrokerState {
         });
     }
 
-    /// Forward to every subscribed connection (no topic matching), sharing one [`Arc`] payload.
-    fn fanout(&self, message: PublishMessage, qos: QoS) {
+    /// Forward a batch to every subscribed connection (no topic matching), sharing the payloads.
+    fn fanout(&self, messages: Vec<(Outgoing, QoS)>) {
         let subs = self.subscribers.load();
-        if subs.is_empty() {
-            return;
-        }
-        let shared = Arc::new(message);
-        for sub in subs.iter() {
-            let _ = sub.sender.send((Arc::clone(&shared), qos));
+        if let Some((last, others)) = subs.split_last() {
+            for sub in others {
+                let _ = sub.sender.send(messages.clone());
+            }
+            let _ = last.sender.send(messages);
         }
     }
 }
@@ -149,7 +151,11 @@ async fn run_mock_broker(listener: TcpListener, state: Arc<BrokerState>, receive
         let conn_id = state.next_conn_id();
         let conn_state = Arc::clone(&state);
         tokio::spawn(async move {
-            if let Err(error) = serve_connection(stream, conn_state, conn_id, receive_max).await {
+            let ended = serve_connection(stream, Arc::clone(&conn_state), conn_id, receive_max).await;
+            // On every exit: a subscriber left behind by a reset connection would get a copy of
+            // every later batch, and slow the mock for the rest of the bench.
+            conn_state.unregister_conn(conn_id);
+            if let Err(error) = ended {
                 eprintln!("mock broker connection {conn_id} ended: {error}");
             }
         });
@@ -348,7 +354,10 @@ pub fn run_mock_broker_process() {
         .parse()
         .expect("MQTT_COMPARE_RECEIVE_MAX u16");
 
+    // One worker, whatever `TOKIO_WORKER_THREADS` this child inherits from the client's run:
+    // its fanout then crosses no thread.
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .thread_name("mock-broker")
         .build()
@@ -439,7 +448,7 @@ async fn serve_connection(
 ) -> Result<(), &'static str> {
     stream.set_nodelay(true).map_err(|_| "tcp_nodelay")?;
     let (read_half, write_half) = stream.into_split();
-    let mut framed_read = FramedRead::new(read_half, V5Codec::with_max_packet_size(0));
+    let mut framed_read = FramedRead::new(read_half, MockCodec(V5Codec::with_max_packet_size(0)));
     let mut framed_write = FramedWrite::new(write_half, V5Codec::with_max_packet_size(0));
 
     let first = framed_read
@@ -449,7 +458,9 @@ async fn serve_connection(
         .map_err(|_| "decode CONNECT")?;
     // Absent Receive Maximum means 65 535 (§3.1.2.11.3).
     let client_receive_max = match first {
-        (DecodedFrame::Control(Packet::Connect(connect)), _) => connect.receive_max.map_or(u16::MAX, NonZeroU16::get),
+        MockFrame::Decoded(DecodedFrame::Control(Packet::Connect(connect))) => {
+            connect.receive_max.map_or(u16::MAX, NonZeroU16::get)
+        }
         _ => return Err("expected CONNECT"),
     };
 
@@ -463,7 +474,7 @@ async fn serve_connection(
         .await
         .map_err(|_| "send CONNACK")?;
 
-    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<(Arc<PublishMessage>, QoS)>();
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Vec<(Outgoing, QoS)>>();
     let mut subscribed = false;
     let mut delivery = Delivery {
         granted: QoS::AtMostOnce,
@@ -486,19 +497,19 @@ async fn serve_connection(
                     let frame = match inbound {
                         None => {
                             batch.finish(&mut framed_write, &state, &mut delivery).await?;
-                            state.unregister_conn(conn_id);
                             return Ok(());
                         }
                         Some(Err(_)) => return Err("decode client frame"),
-                        Some(Ok((frame, _))) => frame,
+                        Some(Ok(frame)) => frame,
                     };
                     match frame {
-                        DecodedFrame::Publish(publish) => batch.publish(&mut framed_write, &state, publish).await?,
-                        DecodedFrame::Control(Packet::PublishAck(_)) => {
+                        MockFrame::Publish(raw) => batch.publish_raw(&mut framed_write, raw).await?,
+                        MockFrame::Decoded(DecodedFrame::Publish(publish)) => batch.publish(&mut framed_write, publish).await?,
+                        MockFrame::Decoded(DecodedFrame::Control(Packet::PublishAck(_))) => {
                             delivery.in_flight = delivery.in_flight.saturating_sub(1);
                             batch.acked = true;
                         }
-                        DecodedFrame::Control(Packet::Subscribe(subscribe)) => {
+                        MockFrame::Decoded(DecodedFrame::Control(Packet::Subscribe(subscribe))) => {
                             let mut status = Vec::with_capacity(subscribe.topic_filters.len());
                             for (_filter, options) in &subscribe.topic_filters {
                                 status.push(granted_qos(options.qos));
@@ -516,15 +527,14 @@ async fn serve_connection(
                             };
                             framed_write.send(Packet::SubscribeAck(suback)).await.map_err(|_| "send SUBACK")?;
                         }
-                        DecodedFrame::Control(Packet::PingRequest) => {
+                        MockFrame::Decoded(DecodedFrame::Control(Packet::PingRequest)) => {
                             framed_write.send(Packet::PingResponse).await.map_err(|_| "send PINGRESP")?;
                         }
-                        DecodedFrame::Control(Packet::Disconnect(_)) => {
+                        MockFrame::Decoded(DecodedFrame::Control(Packet::Disconnect(_))) => {
                             batch.finish(&mut framed_write, &state, &mut delivery).await?;
-                            state.unregister_conn(conn_id);
                             return Ok(());
                         }
-                        DecodedFrame::Control(_) => {}
+                        MockFrame::Decoded(DecodedFrame::Control(_)) => {}
                     }
                     handled += 1;
                     if handled < FRAME_BATCH {
@@ -536,16 +546,15 @@ async fn serve_connection(
             // Parked deliveries wait for PUBACKs; take no more until they are out.
             outbound = outbound_rx.recv(), if delivery.parked.is_empty() => {
                 let Some(first) = outbound else { break };
-                delivery.parked.push_back(first);
+                delivery.parked.extend(first);
                 while let Ok(next) = outbound_rx.try_recv() {
-                    delivery.parked.push_back(next);
+                    delivery.parked.extend(next);
                 }
                 delivery.flush(&mut framed_write).await?;
             }
         }
     }
 
-    state.unregister_conn(conn_id);
     Ok(())
 }
 
@@ -555,22 +564,19 @@ const FRAME_BATCH: usize = 64;
 /// What one batch of inbound frames leaves to write.
 #[derive(Default)]
 struct FrameBatch {
-    /// PUBLISHes decoded (counted toward the stats port once per batch).
+    /// PUBLISHes read (counted toward the stats port once per batch).
     received: u64,
     /// PUBACKs to publishers fed into the write buffer, not yet flushed.
     pubacks_fed: bool,
     /// The subscriber PUBACKed deliveries, so parked ones may fit its window now.
     acked: bool,
+    /// PUBLISHes to fan out, one channel send per batch.
+    outgoing: Vec<(Outgoing, QoS)>,
 }
 
 impl FrameBatch {
-    /// PUBACKs a QoS 1 publish (fed, flushed with the batch) and fans it out.
-    async fn publish(
-        &mut self,
-        framed_write: &mut FramedWr,
-        state: &BrokerState,
-        publish: PublishPacket,
-    ) -> Result<(), &'static str> {
+    /// PUBACKs a QoS 1 publish (fed, flushed with the batch) and queues it for the fanout in [`Self::finish`].
+    async fn publish(&mut self, framed_write: &mut FramedWr, publish: PublishPacket) -> Result<(), &'static str> {
         self.received += 1;
         let qos = delivery_qos(publish.meta.qos);
         if publish.meta.qos == QoS::AtLeastOnce {
@@ -587,7 +593,29 @@ impl FrameBatch {
                 .map_err(|_| "send PUBACK to publisher")?;
             self.pubacks_fed = true;
         }
-        state.fanout(publish.into_message(), qos);
+        self.outgoing
+            .push((Outgoing::Message(Arc::new(publish.into_message())), qos));
+        Ok(())
+    }
+
+    /// [`Self::publish`] for one forwarded as it came.
+    async fn publish_raw(&mut self, framed_write: &mut FramedWr, raw: RawPublish) -> Result<(), &'static str> {
+        self.received += 1;
+        if let Some(packet_id) = raw.packet_id {
+            let puback = PublishAck {
+                packet_id,
+                reason_code: PublishAckReason::Success,
+                properties: Vec::new(),
+                reason_string: None,
+            };
+            framed_write
+                .feed(Packet::PublishAck(puback))
+                .await
+                .map_err(|_| "send PUBACK to publisher")?;
+            self.pubacks_fed = true;
+        }
+        let qos = raw.qos;
+        self.outgoing.push((Outgoing::Raw(raw), qos));
         Ok(())
     }
 
@@ -600,6 +628,9 @@ impl FrameBatch {
     ) -> Result<(), &'static str> {
         if self.received > 0 {
             state.note_publishes_received(self.received);
+        }
+        if !self.outgoing.is_empty() {
+            state.fanout(std::mem::take(&mut self.outgoing));
         }
         // Before deliveries: those bypass the framed write buffer.
         if self.pubacks_fed {
@@ -636,7 +667,7 @@ struct Delivery {
     /// The subscriber's CONNECT Receive Maximum.
     receive_max: u16,
     /// Queued deliveries, in order.
-    parked: VecDeque<(Arc<PublishMessage>, QoS)>,
+    parked: VecDeque<(Outgoing, QoS)>,
 }
 
 impl Delivery {
@@ -662,7 +693,10 @@ impl Delivery {
                     Some(id)
                 };
                 let (message, _) = self.parked.pop_front().expect("front checked");
-                encode_delivery(message.as_ref(), qos, packet_id, &mut buf)?;
+                match &message {
+                    Outgoing::Message(message) => encode_delivery(message, qos, packet_id, &mut buf)?,
+                    Outgoing::Raw(raw) => raw.encode(qos, packet_id, &mut buf),
+                }
                 batched += 1;
             }
             if batched == 0 {
@@ -703,5 +737,123 @@ fn granted_qos(qos: QoS) -> SubscribeAckReason {
         QoS::AtLeastOnce => SubscribeAckReason::GrantedQos1,
         // Mock never runs PUBREL/PUBCOMP; grant QoS1 so clients stay on the bench path.
         QoS::ExactlyOnce => SubscribeAckReason::GrantedQos1,
+    }
+}
+
+/// What the mock forwards to a subscriber.
+#[derive(Clone)]
+enum Outgoing {
+    /// Decoded: it had properties.
+    Message(Arc<PublishMessage>),
+    /// As it came.
+    Raw(RawPublish),
+}
+
+/// A PUBLISH without properties, forwarded as the bytes it came in: no decode, no re-encode,
+/// so the mock is not the ceiling of the clients it serves.
+#[derive(Clone)]
+struct RawPublish {
+    /// Variable header and payload.
+    body: Bytes,
+    /// End of the Topic Name in `body`.
+    topic_end: usize,
+    /// Start of the Property Length in `body`, after the Packet Identifier if there is one.
+    props_start: usize,
+    qos: QoS,
+    packet_id: Option<NonZeroU16>,
+}
+
+impl RawPublish {
+    /// Takes a whole PUBLISH without properties off the front of `src`; anything else stays for
+    /// the codec.
+    fn split_from(src: &mut BytesMut) -> Option<Self> {
+        let first = *src.first()?;
+        if first >> 4 != 3 {
+            return None;
+        }
+        let qos = match (first >> 1) & 3 {
+            0 => QoS::AtMostOnce,
+            1 => QoS::AtLeastOnce,
+            _ => return None,
+        };
+        let (header, len) = remaining_length(src)?;
+        let body = src.get(header..header + len)?;
+        let topic_end = 2 + usize::from(u16::from_be_bytes([*body.first()?, *body.get(1)?]));
+        let (packet_id, props_start) = match qos {
+            QoS::AtMostOnce => (None, topic_end),
+            _ => (
+                Some(NonZeroU16::new(u16::from_be_bytes([
+                    *body.get(topic_end)?,
+                    *body.get(topic_end + 1)?,
+                ]))?),
+                topic_end + 2,
+            ),
+        };
+        if *body.get(props_start)? != 0 {
+            return None;
+        }
+        let mut frame = src.split_to(header + len);
+        frame.advance(header);
+        Some(Self {
+            body: frame.freeze(),
+            topic_end,
+            props_start,
+            qos,
+            packet_id,
+        })
+    }
+
+    /// The PUBLISH as delivered at `qos` with `packet_id`.
+    fn encode(&self, qos: QoS, packet_id: Option<NonZeroU16>, buf: &mut BytesMut) {
+        let tail = &self.body[self.props_start..];
+        let mut len = self.topic_end + packet_id.map_or(0, |_| 2) + tail.len();
+        buf.put_u8(0x30 | ((qos as u8) << 1));
+        loop {
+            let byte = (len % 128) as u8;
+            len /= 128;
+            if len == 0 {
+                buf.put_u8(byte);
+                break;
+            }
+            buf.put_u8(byte | 0x80);
+        }
+        buf.put_slice(&self.body[..self.topic_end]);
+        if let Some(packet_id) = packet_id {
+            buf.put_u16(packet_id.get());
+        }
+        buf.put_slice(tail);
+    }
+}
+
+/// Header length and Remaining Length of the frame at the front of `src`, once both are there.
+fn remaining_length(src: &[u8]) -> Option<(usize, usize)> {
+    let mut value = 0;
+    for (index, &byte) in src.iter().enumerate().skip(1).take(4) {
+        value |= usize::from(byte & 0x7F) << (7 * (index - 1));
+        if byte & 0x80 == 0 {
+            return Some((index + 1, value));
+        }
+    }
+    None
+}
+
+/// A frame read by the mock.
+enum MockFrame {
+    Publish(RawPublish),
+    Decoded(DecodedFrame),
+}
+
+/// [`V5Codec`] that leaves PUBLISHes without properties undecoded.
+struct MockCodec(V5Codec);
+
+impl Decoder for MockCodec {
+    type Item = MockFrame;
+    type Error = <V5Codec as Decoder>::Error;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<MockFrame>, Self::Error> {
+        if let Some(raw) = RawPublish::split_from(src) {
+            return Ok(Some(MockFrame::Publish(raw)));
+        }
+        Ok(self.0.decode(src)?.map(|(frame, _)| MockFrame::Decoded(frame)))
     }
 }

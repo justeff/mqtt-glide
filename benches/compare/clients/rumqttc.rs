@@ -50,6 +50,8 @@ impl BenchClient for RumqttcClient {
 
 struct RumqttcIngress {
     handoff_rx: mpsc::Receiver<BenchHandoff>,
+    /// Taken with `recv_many`, newest first, popped from the end.
+    batch: Vec<BenchHandoff>,
     handed_off: Arc<AtomicUsize>,
     acked: Arc<AtomicUsize>,
     after_enqueue: bool,
@@ -153,6 +155,7 @@ async fn setup_ingress(cfg: &SessionCfg) -> RumqttcIngress {
 
     RumqttcIngress {
         handoff_rx,
+        batch: Vec::with_capacity(64),
         handed_off,
         acked,
         after_enqueue,
@@ -200,11 +203,16 @@ impl IngressSession for RumqttcIngress {
     }
 
     fn drain(&mut self) {
+        self.batch.clear();
         while self.handoff_rx.try_recv().is_ok() {}
     }
 
     async fn recv_touch(&mut self) -> u64 {
-        let msg = self.handoff_rx.recv().await.expect("rumqttc handoff");
+        if self.batch.is_empty() {
+            self.handoff_rx.recv_many(&mut self.batch, 64).await;
+            self.batch.reverse();
+        }
+        let msg = self.batch.pop().expect("rumqttc handoff");
         msg.touch();
         payload_stamp(&msg.payload)
     }

@@ -31,7 +31,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"]
 |---------|------|
 | `tls-rustls-aws-lc` (default), `tls-rustls-ring` | The rustls crypto provider for `mqtts://`; with both on, ring is used. Without aws-lc-rs: `default-features = false, features = ["tls-rustls-ring"]` |
 | `websocket` | `ws://` and `wss://` broker URLs, for networks that only let HTTP(S) out |
-| `async-channel`, `flume` | An `InboundSink` for that crate's `Sender`, for several consumers draining one queue ([which one](benches/results/inbound-sinks.md)). Ties your build to that crate's version |
+| `async-channel`, `flume` | An `InboundSink` for that crate's `Sender`, for several consumers draining one queue; cheap work per message can run in `.on_inbound` on the read task, without a queue. Ties your build to that crate's version |
 | `testing` | An in-process test broker and fault proxy for your tests; see [Testing your application](#testing-your-application) |
 | `stats` | `client.stats()`: counters to hand to your metrics system; compiled out without the feature |
 

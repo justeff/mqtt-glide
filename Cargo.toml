@@ -100,13 +100,6 @@ harness = false
 required-features = ["__bench"]
 
 [[bench]]
-name = "ingress_fanin"
-path = "benches/ingress_fanin.rs"
-harness = false
-# flume and async-channel: the library's own sinks are the candidates.
-required-features = ["__bench", "stats", "flume", "async-channel"]
-
-[[bench]]
 name = "alloc_profile"
 path = "benches/alloc_profile.rs"
 harness = false

@@ -171,7 +171,7 @@ async fn outbound_session(
     (session, payload)
 }
 
-/// Mock: waits until the broker decoded all `messages` (QoS 0 completes before the wire).
+/// Mock: waits until the broker read all `messages` (QoS 0 completes before the wire).
 async fn wait_wire(ctx: MatrixCtx, messages: usize, label: &str) {
     if let Some(stats) = ctx.mock_stats {
         stats

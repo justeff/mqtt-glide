@@ -3,19 +3,19 @@
 # Mosquitto and a Rust container sharing its network and PIDs, so the bench pins the broker with
 # taskset and connects over loopback. Client on CPUs 0-3, broker 4-7, publisher 8-11 (12 CPUs).
 #
-#   benches/run_all.sh                  # all runs: peers-mock peers-mosquitto peers-mosquitto-stock
-#                                       #           capped-mock payload fanin
-#   benches/run_all.sh peers-mock fanin # only these
+#   benches/run_all.sh                    # all runs: peers-mock peers-mosquitto peers-mosquitto-stock
+#                                         #           capped-mock payload
+#   benches/run_all.sh peers-mock payload # only these
 #
 # Run from the repository root. Results land in target/bench-results/<run>/, next to host.txt
 # (commit, toolchain, kernel, CPUs) and run.log, all packed into target/bench-results.tar.gz to
 # send back; `python3 benches/render_benchmarks.py` then rewrites BENCHMARKS.md and benches/results/.
 set -eu
 
-RUNS="${*:-peers-mock peers-mosquitto peers-mosquitto-stock capped-mock payload fanin}"
+RUNS="${*:-peers-mock peers-mosquitto peers-mosquitto-stock capped-mock payload}"
 for run in $RUNS; do
   case $run in
-    peers-mock | peers-mosquitto | peers-mosquitto-stock | capped-mock | payload | fanin) ;;
+    peers-mock | peers-mosquitto | peers-mosquitto-stock | capped-mock | payload) ;;
     *) echo "unknown run: $run" >&2; exit 2 ;;
   esac
 done
@@ -50,7 +50,7 @@ podman run -d --pod glidebench --name mosqstock \
   for pid in $(pgrep -x mosquitto); do taskset -a -p -c 4-7 "$pid" >/dev/null; done
   git config --global --add safe.directory "*"
   echo "commit $(git rev-parse --short HEAD)"
-  cargo bench --no-run --features __bench,stats,flume,async-channel --bench mqtt_compare --bench ingress_fanin
+  cargo bench --no-run --features __bench --bench mqtt_compare
 
   base="TOKIO_WORKER_THREADS=4 MQTT_COMPARE_QOS=0,1 MQTT_COMPARE_LOAD_MSGS=1000000 MQTT_COMPARE_BROKER_CPUS=4-7 MQTT_COMPARE_PUBLISHER_CPUS=8-11"
   bench() {
@@ -58,7 +58,7 @@ podman run -d --pod glidebench --name mosqstock \
     echo "== $out $(date +%T)"
     rm -rf "target/bench-results/$out"
     env $base "$@" MQTT_COMPARE_OUT="target/bench-results/$out" \
-      taskset -c 0-3 cargo bench --features __bench,stats,flume,async-channel --bench "$target"
+      taskset -c 0-3 cargo bench --features __bench --bench "$target"
   }
 
   for run in $RUNS; do
@@ -72,7 +72,6 @@ podman run -d --pod glidebench --name mosqstock \
         MQTT_COMPARE_MOCK_DELIVERY_INFLIGHT=32 MQTT_COMPARE_SCENARIOS=ingress_load,ingress_rate ;;
       payload) bench $run mqtt_compare MQTT_COMPARE_BROKER=mock MQTT_COMPARE_LOAD_MSGS=500000 \
         MQTT_COMPARE_SCENARIOS=ingress_load,outbound_pipelined MQTT_COMPARE_PAYLOADS=16,1024,16384 ;;
-      fanin) bench $run ingress_fanin ;;
     esac
   done
   echo "== done $(date +%T)"

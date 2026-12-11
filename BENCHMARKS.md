@@ -2,7 +2,7 @@
 
 mqtt-glide against rumqttc-v5-next and LabOverWire mqtt5: same broker, payload, harness and pinning, every client with its default settings apart from the [shared knobs](#fairness-rules), clients taking turns run by run. Numbers are absolute and only hold under the conditions in [Setup](#setup).
 
-Detail pages with every scenario and level: [stock Mosquitto](benches/results/mosquitto-stock.md), [Mosquitto without flow control](benches/results/mosquitto.md), [mock broker](benches/results/mock.md), [which inbound sink](benches/results/inbound-sinks.md) (mqtt-glide only). Running the harness and its env knobs: [`benches/README.md`](benches/README.md).
+Detail pages with every scenario and level: [stock Mosquitto](benches/results/mosquitto-stock.md), [Mosquitto without flow control](benches/results/mosquitto.md), [mock broker](benches/results/mock.md). Running the harness and its env knobs: [`benches/README.md`](benches/README.md).
 
 ## Verdict
 
@@ -210,23 +210,23 @@ Client versions: each detail page (`meta.json` of the run).
 |--------|--------|
 | Stock Mosquitto | Mosquitto's default flow control (CONNACK Receive Maximum 20, 1000 queued), `set_tcp_nodelay true`, no persistence, `$SYS` or logs |
 | Mosquitto without flow control | The same plus `max_inflight_messages 0` (CONNACK Receive Maximum 65 535) and `max_queued_messages 0` |
-| Mock | Out-of-process MQTT 5 broker built for the bench: multi-thread, `TCP_NODELAY`, honours the client's Receive Maximum, one write per batch of PUBACKs or deliveries, counts decoded PUBLISH frames. Faster than every client, so it shows each client's ceiling. Not a broker claim |
+| Mock | Out-of-process MQTT 5 broker built for the bench: one worker thread, `TCP_NODELAY`, honours the client's Receive Maximum, one write per batch of PUBACKs or deliveries, forwards a PUBLISH without properties without decoding it, counts PUBLISH frames. Faster than every client, so it shows each client's ceiling. Not a broker claim |
 
 ## Fairness rules
 
 - **Same knobs, otherwise defaults.** Every client announces Receive Maximum 1024 (the defaults differ: glide 256, the others 65 535) and uses `TCP_NODELAY` (the default of glide and mqtt5, set for rumqttc). rumqttc also gets a 1 MiB packet limit, because its 10 KiB default rejects the 16 KiB payloads. Nothing else is tuned for any client.
 - **The harness runs where application code runs:** callers, rate generator and consumer are tasks on the client's Tokio runtime, the same code for every client.
-- **Load generator and mock are not the limit.** Both are separate pinned processes; on Mosquitto the broker limits ingress.
-- **Ingress is always a handoff:** decode → bounded app queue → consumer task, for every client.
+- **Load generator and mock are not the limit.** Both are separate pinned processes; the mock forwards a PUBLISH without properties without decoding it and runs one worker, so on the mock the client sets the ceiling. On Mosquitto the broker limits ingress.
+- **Ingress is always a handoff:** decode → bounded app queue → consumer task, for every client. The consumer takes up to 64 messages per `recv_many`, as a high-rate application would.
 - **Both ack policies are shown;** a client is compared only with clients running the same policy.
-- **Outbound ends on the wire.** On the mock a burst ends when the mock has decoded all N PUBLISH frames; on Mosquitto only QoS 1 runs outbound (PUBACK proves delivery).
+- **Outbound ends on the wire.** On the mock a burst ends when the mock has read all N PUBLISH frames; on Mosquitto only QoS 1 runs outbound (PUBACK proves delivery).
 - **Idiomatic APIs.** Pipelined uses `publish_window` (glide), the notice future (rumqttc), spawned publishes (mqtt5). Unsupported capabilities are `n/a`, never emulated.
 - **QoS 0 `publish().await` returns at different points:** glide once its write task has encoded the message, rumqttc when the request is on its event-loop channel, mqtt5 after encode and write on the caller. QoS 0 latency measures that point; throughput is always wire-complete.
 - **Clients take turns.** Each run of a cell measures every client once, the first client rotating, so host drift hits all clients alike.
 
 ## x86 cross-check
 
-The core cells on native Linux x86: Intel Core Ultra 7 258V, Fedora 44 (kernel 7.2), client on P-cores 0-3, mock on 4-5, publisher on 6-7, 256 B, median of 3, clients taking turns. Same versions as above. glide is ahead in every cell it runs except receiving QoS 0, a tie at about half rumqttc's CPU per message (279 vs 490 ns). That tie is the load generator's limit on this host (glide receives QoS 1 faster than QoS 0 there), so read that row by CPU per message.
+The core cells on native Linux x86: Intel Core Ultra 7 258V, Fedora 44 (kernel 7.2), client on P-cores 0-3, mock on 4-5, publisher on 6-7, 256 B, median of 3, clients taking turns. Same versions as above. glide is ahead in every cell it runs except receiving QoS 0, a tie at about half rumqttc's CPU per message (279 vs 490 ns).
 
 | Cell (msg/s) | glide | rumqttc | mqtt5 |
 |---|---:|---:|---:|
@@ -243,7 +243,7 @@ The core cells on native Linux x86: Intel Core Ultra 7 258V, Fedora 44 (kernel 7
 All published numbers come from [`benches/run_all.sh`](benches/run_all.sh) on the [host above](#host). It starts a Podman pod with tuned (1883) and stock (1884) Mosquitto and a Rust container that shares the pod's network and PID namespaces, so the bench can pin the broker with `taskset` and connect over loopback; it needs 12 CPUs (client 0-3, broker 4-7, publisher 8-11). Next to the results it writes `host.txt` (commit, toolchain, kernel, CPUs) and `run.log`, and packs them into `target/bench-results.tar.gz`.
 
 ```shell
-benches/run_all.sh                    # every run below; or name some: benches/run_all.sh peers-mock fanin
+benches/run_all.sh                    # every run below; or name some: benches/run_all.sh peers-mock payload
 python3 benches/render_benchmarks.py  # rewrites the blocks above and benches/results/*.md
 ```
 
@@ -256,6 +256,5 @@ Every run uses 4 Tokio workers, QoS 0 and 1 and 1 000 000 messages unless noted:
 | `peers-mosquitto-stock` | stock Mosquitto (port 1884), 200 000 messages |
 | `capped-mock` | QoS 1, `MQTT_COMPARE_MOCK_DELIVERY_INFLIGHT=32`, `MQTT_COMPARE_SCENARIOS=ingress_load,ingress_rate` |
 | `payload` | 500 000 messages, `MQTT_COMPARE_SCENARIOS=ingress_load,outbound_pipelined`, `MQTT_COMPARE_PAYLOADS=16,1024,16384` |
-| `fanin` | `ingress_fanin`, default matrix |
 
 The Mosquitto configs are [`benches/mosquitto/tuned.conf`](benches/mosquitto/tuned.conf) and [`benches/mosquitto/stock.conf`](benches/mosquitto/stock.conf); the stock one only drops the two flow-control lines, so it falls back to Mosquitto's defaults (inflight 20, 1000 queued).
