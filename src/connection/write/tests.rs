@@ -3058,10 +3058,20 @@ async fn frames_on(peer_end: tokio::io::DuplexStream) -> Vec<String> {
 
 /// The session is cancelled (the read task ended on the protocol error) while the flush in
 /// front of the protocol DISCONNECT waits for a full socket: the DISCONNECT still goes out
-/// with its reason once the socket moves.
+/// with its reason once the socket moves, and the transport is closed after it, as a shutdown
+/// does: TLS sends its close_notify and WebSocket its Close frame, which brokers otherwise log
+/// as an abrupt end.
 #[tokio::test(start_paused = true)]
 async fn a_cancel_during_the_flush_before_a_protocol_disconnect_still_sends_it() {
-    let (framed, peer_end) = duplex_framed_write();
+    let (task_end, peer_end) = tokio::io::duplex(DUPLEX_BUFFER);
+    let closed = Arc::new(AtomicBool::new(false));
+    let framed = FramedWrite::new(
+        ShutdownSeen {
+            inner: task_end,
+            closed: Arc::clone(&closed),
+        },
+        V5Codec::with_max_packet_size(0),
+    );
     let harness = spawn_write_task(framed, WriteSessionOverrides::default());
     let (reply, _ticket) = publish_reply(true);
     harness
@@ -3089,6 +3099,10 @@ async fn a_cancel_during_the_flush_before_a_protocol_disconnect_still_sends_it()
         .expect("write task ends")
         .expect("join");
     assert_eq!(outcome, WriteOutcome::Cancelled);
+    assert!(
+        closed.load(Ordering::Acquire),
+        "the transport stays open after the DISCONNECT"
+    );
 }
 
 /// `shutdown()` cuts short the flush in front of a re-authentication AUTH, which the write
@@ -3850,6 +3864,34 @@ async fn a_qos2_refusal_survives_a_shutdown_that_cuts_its_flush_short() {
         frames,
         ["PUBLISH", "PUBACK(7)", "80", "DISCONNECT(NormalDisconnection)"]
     );
+}
+
+/// Records whether the transport was closed (TLS close_notify, WebSocket Close).
+struct ShutdownSeen<W> {
+    inner: W,
+    closed: Arc<AtomicBool>,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for ShutdownSeen<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.closed.store(true, Ordering::Release);
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// The resend of carried publishes waits in a mid-way flush when the connection ends, and the

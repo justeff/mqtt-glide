@@ -382,7 +382,7 @@ pub(super) const PENDING_DISCONNECT_BUDGET: Duration = Duration::from_secs(1);
 
 /// The connection's last DISCONNECT, best effort within `budget`: `reason` (without one nothing
 /// is sent), unless one is in the buffer already ([`PendingAcks::is_closed`]): that one is only
-/// flushed, nothing may follow it ([MQTT-3.14.4-1]).
+/// flushed, nothing may follow it ([MQTT-3.14.4-1]). The transport is closed after it.
 pub(super) async fn send_last_disconnect<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     reason: Option<DisconnectReason>,
@@ -396,7 +396,12 @@ pub(super) async fn send_last_disconnect<W>(
             let Some(reason) = reason else { return Ok(()) };
             feed_last_disconnect(framed, reason, FlushAbort::Graceful, pending_acks).await?;
         }
-        flush_writes(framed, FlushAbort::Graceful).await
+        flush_writes(framed, FlushAbort::Graceful).await?;
+        // As after a drained shutdown: TLS sends its close_notify and WebSocket its Close frame,
+        // which brokers otherwise log as an abrupt end. Nothing may follow the DISCONNECT, so a
+        // failure here changes nothing.
+        let _ = SinkExt::<Packet>::close(framed).await;
+        Ok::<(), WriteOutcome>(())
     };
     let _ = tokio::time::timeout(budget, last).await;
 }
