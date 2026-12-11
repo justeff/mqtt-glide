@@ -986,11 +986,13 @@ impl<H: InboundSink> Connection<H> {
             return false;
         }
         if self.redirects_in_row >= redirect::MAX_REDIRECTS_IN_ROW {
-            tracing::warn!(reference = %redirect.reference, "too many redirects in a row; not following");
+            let reference = crate::util::printable(&redirect.reference, BROKER_TEXT_MAX);
+            tracing::warn!(%reference, "too many redirects in a row; not following");
             return false;
         }
         let Some(target) = self.options.broker_url.redirected(&redirect.reference) else {
-            tracing::warn!(reference = %redirect.reference, "unusable Server Reference; not following");
+            let reference = crate::util::printable(&redirect.reference, BROKER_TEXT_MAX);
+            tracing::warn!(%reference, "unusable Server Reference; not following");
             return false;
         };
         tracing::info!(
@@ -1321,7 +1323,7 @@ pub(crate) fn broker_detail(reason_string: Option<&str>, server_reference: Optio
 }
 
 /// The longest part of a broker's Reason String or Server Reference that goes into an error.
-const BROKER_TEXT_MAX: usize = 512;
+pub(crate) const BROKER_TEXT_MAX: usize = 512;
 
 /// Ends the requests still waiting for a response when the driver stops (see [`Connection::run`]).
 struct FailRequestsOnDrop(Arc<crate::request::ResponseRouter>);

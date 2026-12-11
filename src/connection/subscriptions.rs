@@ -222,7 +222,7 @@ impl SubscriptionRegistry {
                 tracing::warn!(
                     filter = %filter,
                     reason = ?reason,
-                    reason_string = reason_string.map(|text| &**text),
+                    reason_string = reason_string.map(|text| crate::util::printable(text, crate::connection::BROKER_TEXT_MAX)),
                     "broker refused to restore a subscription; retrying on this connection"
                 );
                 Some((*reason, crate::connection::own_text(reason_string)))

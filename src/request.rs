@@ -118,7 +118,10 @@ impl ResponseRouter {
                 drop(state);
                 let _ = reply.send(message);
             }
-            None => tracing::debug!(topic = %message.topic, "dropping response nobody waits for (late or unknown)"),
+            None => tracing::debug!(
+                topic = %crate::util::printable(&message.topic, crate::connection::BROKER_TEXT_MAX),
+                "dropping response nobody waits for (late or unknown)"
+            ),
         }
         None
     }
