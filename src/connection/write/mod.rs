@@ -767,12 +767,6 @@ where
         outcome
     }
 
-    /// [`Exit::Done`] for `outcome`, the queued acknowledgements applied first (best effort).
-    fn finish_after_queued_acks(&mut self, outcome: WriteOutcome) -> Exit {
-        let _ = self.apply_queued_acks();
-        Exit::Done(self.finish(outcome))
-    }
-
     fn apply_queued_acks(&mut self) -> Result<Option<DisconnectReason>, WriteOutcome> {
         apply_queued_acks(
             &mut self.control_rx,
@@ -888,9 +882,7 @@ where
     }
 
     async fn on_ping_tick(&mut self, framed: &mut FramedWrite<W, V5Codec>) -> Result<(), Exit> {
-        if let Err(outcome) = self.check_pingresp() {
-            return Err(self.finish_after_queued_acks(outcome));
-        }
+        self.check_pingresp()?;
         send_packet(framed, Packet::PingRequest, self.flush_abort).await?;
         self.publish_waiters.stats.ping_sent();
         self.awaiting_pingresp = true;
@@ -970,9 +962,7 @@ where
                 if self.links.stopping() {
                     return Ok(());
                 }
-                if let Err(outcome) = self.check_pingresp() {
-                    return Err(Exit::Done(self.finish(outcome)));
-                }
+                self.check_pingresp()?;
                 send_packet(framed, Packet::PingRequest, self.flush_abort).await?;
                 self.awaiting_pingresp = true;
             }
@@ -1037,10 +1027,7 @@ where
                 let mut fed = 0;
                 if matches!(message, ControlMessage::AcksPending) {
                     let pending_acks = self.links.shared.pending_acks();
-                    match pending_acks.feed(framed, self.links.inbound_publish_ack_counter.as_ref()) {
-                        Ok(count) => fed = count,
-                        Err(outcome) => return Err(Exit::Done(self.finish(outcome))),
-                    }
+                    fed = pending_acks.feed(framed, self.links.inbound_publish_ack_counter.as_ref())?;
                 }
                 // The queued PUBACKs just fed count toward the coalesce budget.
                 self.coalesce_control(framed, command_rx, fed).await?;
@@ -1051,8 +1038,8 @@ where
         Ok(())
     }
 
-    /// The ack watchdog's look: ends the connection when the broker left a request unanswered
-    /// for too long, with the waiters failed. Rearms `ack_look`, or disarms it when nothing is
+    /// The ack watchdog's look: the outcome that ends the connection when the broker left a
+    /// request unanswered for too long. Rearms `ack_look`, or disarms it when nothing is
     /// outstanding.
     fn on_ack_look(&mut self, ack_look: Pin<&mut tokio::time::Sleep>, armed: &mut bool) -> Option<WriteOutcome> {
         let mut ack_look = ack_look;
@@ -1080,8 +1067,7 @@ where
             return None;
         }
         tracing::warn!(%awaited, ?after, "broker unresponsive: ending the connection");
-        let _ = self.apply_queued_acks();
-        Some(self.finish(WriteOutcome::Transport(TransportError::Unresponsive { awaited, after })))
+        Some(WriteOutcome::Transport(TransportError::Unresponsive { awaited, after }))
     }
 
     async fn on_command(
@@ -1388,7 +1374,8 @@ where
                 // After the control arm: acknowledgements already queued are applied first.
                 () = &mut ack_look, if ack_look_armed => {
                     if let Some(outcome) = task.on_ack_look(ack_look.as_mut(), &mut ack_look_armed) {
-                        return outcome;
+                        let framed = lock_writer(&links.shared).await;
+                        break 'exit (framed, outcome);
                     }
                 }
                 exit = stub_exit => {
