@@ -3651,3 +3651,42 @@ impl AsyncWrite for FlushGate {
         std::task::Poll::Ready(Ok(()))
     }
 }
+
+/// Carried publishes are not written to a connection that ended before the write task first
+/// ran: they stay in the carry for the next one.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_connection_gets_no_carried_publish() {
+    let (task_end, _peer) = tokio::io::duplex(1 << 20);
+    let framed = FramedWrite::new(task_end, V5Codec::with_max_packet_size(0));
+    let mut tickets = Vec::new();
+    let unsent = (0..2)
+        .map(|_| {
+            let (reply, ticket) = publish_reply(true);
+            tickets.push(ticket);
+            PendingOutboundPublish {
+                message: message_of(10),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                reply,
+            }
+        })
+        .collect();
+    let carry = carry_with(Vec::new(), unsent);
+    let harness = spawn_write_task(
+        framed,
+        WriteSessionOverrides {
+            inflight_capacity: nonzero!(16u16),
+            session_carry: Some(Arc::clone(&carry)),
+            ..Default::default()
+        },
+    );
+    harness.cancel.cancel(); // before the task's first poll
+    let outcome = timeout(Duration::from_secs(2), harness.join)
+        .await
+        .expect("ends")
+        .expect("join");
+    assert_eq!(outcome, WriteOutcome::Cancelled);
+    let slot = carry.lock().expect("test value");
+    assert_eq!(slot.unsent.len(), 2, "still never sent");
+    assert!(slot.unacked.is_empty(), "nothing was written");
+}

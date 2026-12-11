@@ -1256,15 +1256,17 @@ where
     let (mut framed, outcome) = 'exit: {
         let mut framed = lock_writer(&links.shared).await;
         // What the previous connection still owed: unacknowledged QoS-1 PUBLISHes first (resumed
-        // session; original ids, DUP set, [MQTT-4.4.0-1]), then publishes it never sent.
-        if let Err(outcome) = resend_carried(
-            &mut framed,
-            &mut task.inflight,
-            &mut task.publish_waiters,
-            links.publish_limits,
-            flush_abort,
-        )
-        .await
+        // session; original ids, DUP set, [MQTT-4.4.0-1]), then publishes it never sent. Not to
+        // a connection that ended before this task first ran: the carry waits for the next one.
+        if !links.cancel.is_cancelled()
+            && let Err(outcome) = resend_carried(
+                &mut framed,
+                &mut task.inflight,
+                &mut task.publish_waiters,
+                links.publish_limits,
+                flush_abort,
+            )
+            .await
         {
             break 'exit (framed, outcome);
         }
