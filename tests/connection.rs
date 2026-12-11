@@ -16,7 +16,7 @@ use std::num::NonZeroU16;
 use futures_util::{SinkExt, StreamExt};
 use mqtt_glide::codec::{ConnectAck, DecodedFrame, Packet, PublishDelivery, SubscribeAckReason, encode_publish};
 use mqtt_glide::{
-    AuthError, ClientId, ConnectAckReason, ConnectOptions, ConnectionOutcome, DEFAULT_MAX_PACKET_SIZE,
+    AuthError, ClientId, ConnectAckReason, ConnectOptions, ConnectionOutcome, DEFAULT_MAXIMUM_PACKET_SIZE,
     DisconnectReason, InboundMessage, NoopLifecycle, ProtocolError, Publish, PublishMessage, QoS, SessionPhase,
     StandardReconnectPolicy, WillMessage, connect,
 };
@@ -440,7 +440,7 @@ async fn first_connect_resumes_an_existing_broker_session() {
         encode_publish(
             &PublishMessage::new("queued/while/offline", "hello"),
             delivery,
-            DEFAULT_MAX_PACKET_SIZE.get(),
+            DEFAULT_MAXIMUM_PACKET_SIZE.get(),
             session.write.write_buffer_mut(),
         )
         .expect("encode");
@@ -456,7 +456,7 @@ async fn first_connect_resumes_an_existing_broker_session() {
     let options = ConnectOptions::new(local_url(port))
         .client_id(ClientId::try_new("restarted-service").expect("client id"))
         .clean_start(false)
-        .session_expiry(60)
+        .session_expiry_interval(60)
         .connect_timeout(Duration::from_secs(1));
     let (tx, mut rx) = mpsc::channel(4);
     let mut started = TestClient::spawn(options, static_credentials(), NoReconnect, tx);
@@ -604,7 +604,7 @@ async fn publish_the_broker_disconnects_on_is_given_up() {
     let options = ConnectOptions::new(local_url(port))
         .client_id(ClientId::try_new("refused-publish").expect("client id"))
         .clean_start(false)
-        .session_expiry(3600);
+        .session_expiry_interval(3600);
     let (tx, _rx) = mpsc::channel(4);
     let started = TestClient::connected(options, static_credentials(), quick_retry(), tx).await;
     let client = &started.client;
@@ -742,7 +742,7 @@ async fn slow_but_progressing_inbound_publish_keeps_the_connection() {
 
     let options = local_options(port, "slow-in")
         .keep_alive(1)
-        .max_packet_size(std::num::NonZeroU32::new(4 * 1024 * 1024).expect("nz"));
+        .maximum_packet_size(std::num::NonZeroU32::new(4 * 1024 * 1024).expect("nz"));
     let (tx, mut rx) = mpsc::channel(4);
     let started = TestClient::connected(options, static_credentials(), NoReconnect, tx).await;
 
@@ -1754,7 +1754,7 @@ async fn interrupted_restore_is_finished_on_a_resumed_session() {
 
     let options = local_options(port, "half-restored")
         .clean_start(false)
-        .session_expiry(60)
+        .session_expiry_interval(60)
         .connect_timeout(Duration::from_secs(1));
     let (tx, _rx) = mpsc::channel(4);
     let started = TestClient::connected(options, static_credentials(), quick_retry(), tx).await;

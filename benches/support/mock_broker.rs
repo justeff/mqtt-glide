@@ -33,7 +33,7 @@ use mqtt_glide::codec::{
     ConnectAck, DecodedFrame, Packet, PublishAck, PublishDelivery, PublishPacket, SubscribeAck, V5Codec, encode_publish,
 };
 use mqtt_glide::{
-    ConnectAckReason, DEFAULT_MAX_PACKET_SIZE, PublishAckReason, PublishMessage, QoS, SubscribeAckReason,
+    ConnectAckReason, DEFAULT_MAXIMUM_PACKET_SIZE, PublishAckReason, PublishMessage, QoS, SubscribeAckReason,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -689,7 +689,7 @@ fn encode_delivery(
         qos,
         packet_id,
     };
-    encode_publish(message, delivery, DEFAULT_MAX_PACKET_SIZE.get(), buf).map_err(|_| "encode PUBLISH")
+    encode_publish(message, delivery, DEFAULT_MAXIMUM_PACKET_SIZE.get(), buf).map_err(|_| "encode PUBLISH")
 }
 
 /// QoS the mock delivers at: it never runs PUBREL/PUBCOMP, so QoS 2 becomes QoS 1.

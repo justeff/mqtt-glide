@@ -59,7 +59,7 @@
 //!   messages the broker may leave unacknowledged. The `PUBACK` follows your sink, so inbound
 //!   QoS 1 throughput is at most this window per round trip. Raise it for a distant broker,
 //!   lower it for shared subscriptions with slow members. Memory is bounded by the sink and
-//!   [`ConnectOptions::max_packet_size`], not by this window.
+//!   [`ConnectOptions::maximum_packet_size`], not by this window.
 //! - **Outbound inflight:** the broker's Receive Maximum from CONNACK. Publishes beyond it
 //!   wait in order and go out as `PUBACK`s free slots. How many you keep in flight is up to
 //!   you; [`PublishWindow`] keeps a fixed number.
@@ -192,7 +192,7 @@ pub use error::{
 pub use inbound_sink::{InboundSink, InboundSinkClosed, InboundTrySendError, OnInboundSink};
 pub use options::{
     ConnectOptions, DEFAULT_ACK_STALL_TIMEOUT, DEFAULT_ACK_TIMEOUT, DEFAULT_COMMAND_CHANNEL_CAPACITY,
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT, DEFAULT_MAX_PACKET_SIZE, DEFAULT_RECEIVE_MAXIMUM,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAXIMUM_PACKET_SIZE, DEFAULT_RECEIVE_MAXIMUM, DEFAULT_SHUTDOWN_TIMEOUT,
     TcpKeepalive,
 };
 pub use policies::{DEFAULT_FIRST_DELAY, DEFAULT_MAX_DELAY, StandardReconnectPolicy};

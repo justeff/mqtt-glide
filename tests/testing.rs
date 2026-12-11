@@ -525,7 +525,7 @@ async fn persistent_client(url: &str, id: &str) -> (MqttClient, mpsc::Receiver<I
             Duration::from_millis(20),
             Duration::from_millis(200),
         ))
-        .options(|options| options.clean_start(false).session_expiry(60))
+        .options(|options| options.clean_start(false).session_expiry_interval(60))
         .connect()
         .await
         .expect("connect");
@@ -1045,7 +1045,7 @@ async fn watched_client(url: &str, id: &str, resumable: bool) -> MqttClient {
                 .ack_timeout(Duration::from_millis(500))
                 .ack_stall_timeout(Some(Duration::from_secs(1)));
             if resumable {
-                options.clean_start(false).session_expiry(60)
+                options.clean_start(false).session_expiry_interval(60)
             } else {
                 options
             }
@@ -1906,10 +1906,10 @@ async fn retain_as_published_keeps_the_retain_flag() {
 #[tokio::test]
 async fn the_broker_can_set_the_session_expiry() {
     let broker = TestBroker::start().await.expect("broker");
-    broker.session_expiry(Some(0));
+    broker.session_expiry_interval(Some(0));
     let (short, _rx) = persistent_client(&broker.url(), "short").await;
     short.shutdown().await;
-    broker.session_expiry(Some(60));
+    broker.session_expiry_interval(Some(60));
     let (kept, _rx) = client(&broker.url(), "kept").await;
     kept.shutdown().await;
     wait_while(WAIT, "both gone", || !broker.connected_clients().is_empty()).await;
@@ -1927,7 +1927,7 @@ async fn a_client_without_an_id_keeps_the_assigned_one_and_resumes_its_session()
     let broker = TestBroker::start().await.expect("broker");
     let options = ConnectOptions::new(BrokerUrl::parse(&broker.url()).expect("url"))
         .clean_start(false)
-        .session_expiry(60);
+        .session_expiry_interval(60);
     let (tx, _rx) = mpsc::channel(16);
     let (client, connection, mut phase) = mqtt_glide::connect(
         options,
@@ -1987,7 +1987,7 @@ async fn the_session_expiry_from_the_connack_decides_the_resend(
     use mqtt_glide::SessionPhase;
 
     let broker = TestBroker::start().await.expect("broker");
-    broker.session_expiry(granted);
+    broker.session_expiry_interval(granted);
     let (tx, _rx) = mpsc::channel(16);
     let client = ClientBuilder::new(broker.url())
         .expect("url")
@@ -1998,7 +1998,7 @@ async fn the_session_expiry_from_the_connack_decides_the_resend(
             Duration::from_millis(20),
             Duration::from_millis(20),
         ))
-        .options(|options| options.clean_start(false).session_expiry(asked))
+        .options(|options| options.clean_start(false).session_expiry_interval(asked))
         .connect()
         .await
         .expect("connect");
@@ -2006,7 +2006,7 @@ async fn the_session_expiry_from_the_connack_decides_the_resend(
     let SessionPhase::Connected { session, .. } = phase else {
         panic!("{phase:?}")
     };
-    assert_eq!(session.session_expiry, granted.unwrap_or(0));
+    assert_eq!(session.session_expiry_interval, granted.unwrap_or(0));
 
     broker.withhold_pubacks(true);
     let publish = client
@@ -2072,7 +2072,7 @@ async fn device_with(broker: &TestBroker, id: &str, will: WillMessage, expiry: u
         .will(will)
         .inbound_sink(tx)
         .reconnect(mqtt_glide::NoReconnect)
-        .options(|options| options.clean_start(false).session_expiry(expiry))
+        .options(|options| options.clean_start(false).session_expiry_interval(expiry))
         .connect()
         .await
         .expect("connect")
@@ -2132,7 +2132,7 @@ async fn a_message_too_large_for_the_client_is_not_sent_to_it() {
         .client_id("small")
         .expect("client id")
         .inbound_sink(tx)
-        .options(|options| options.max_packet_size(std::num::NonZeroU32::new(256).expect("nz")))
+        .options(|options| options.maximum_packet_size(std::num::NonZeroU32::new(256).expect("nz")))
         .connect()
         .await
         .expect("connect");

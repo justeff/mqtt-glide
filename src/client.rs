@@ -526,7 +526,7 @@ pub struct MqttClient {
     link_up: Arc<AtomicBool>,
     /// [`ConnectOptions::fail_fast_when_disconnected`].
     fail_fast_when_disconnected: bool,
-    /// [`ConnectOptions::graceful_disconnect_timeout`] plus [`SHUTDOWN_WAIT_GRACE`].
+    /// [`ConnectOptions::shutdown_timeout`] plus [`SHUTDOWN_WAIT_GRACE`].
     shutdown_wait: Duration,
     /// Session phase watch (the same one [`connect`] returns), for [`Self::session_phase`].
     phase: watch::Receiver<SessionPhase>,
@@ -1249,7 +1249,7 @@ impl MqttClient {
     ///
     /// From this call on, every client command fails with [`ClientError::ShuttingDown`]. An
     /// active session then drains, bounded by
-    /// [`ConnectOptions::graceful_disconnect_timeout`]: queued publishes are sent (queued
+    /// [`ConnectOptions::shutdown_timeout`]: queued publishes are sent (queued
     /// subscribes and unsubscribes fail with [`ClientError::ShuttingDown`]), QoS 1 publishes get
     /// their `PUBACK`s, a SUBSCRIBE or UNSUBSCRIBE already sent its acknowledgement, and the
     /// read task keeps delivering (and acknowledging) inbound messages until that is done.
@@ -1445,7 +1445,7 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     // Read before the options move into the driver.
     let ack_timeout = options.ack_timeout;
     let fail_fast_when_disconnected = options.fail_fast_when_disconnected;
-    let shutdown_wait = options.graceful_disconnect_timeout.saturating_add(SHUTDOWN_WAIT_GRACE);
+    let shutdown_wait = options.shutdown_timeout.saturating_add(SHUTDOWN_WAIT_GRACE);
 
     let channels = ConnectionChannels {
         control_tx,
@@ -2729,7 +2729,7 @@ mod tests {
         options_for(port)
             .client_id(crate::ClientId::try_new("resume-test").expect("client id"))
             .clean_start(false)
-            .session_expiry(60)
+            .session_expiry_interval(60)
     }
 
     /// Session Present after reconnect: both PUBLISHes are resent in order, with their
@@ -3264,7 +3264,7 @@ mod tests {
         .await;
         let options = client_options(port)
             .keep_alive(1)
-            .graceful_disconnect_timeout(Duration::from_millis(1500));
+            .shutdown_timeout(Duration::from_millis(1500));
         let (client, _rx, run) = start(options).await;
 
         // The session's first PINGREQ is due a second after the CONNECT.
@@ -3287,7 +3287,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn shutdown_does_not_wait_for_a_driver_that_never_runs() {
         let url = BrokerUrl::parse("mqtt://127.0.0.1:9").expect("url");
-        let options = ConnectOptions::new(url).graceful_disconnect_timeout(Duration::from_secs(2));
+        let options = ConnectOptions::new(url).shutdown_timeout(Duration::from_secs(2));
         let (tx, _rx) = flume::bounded::<InboundMessage>(1);
         let (client, _connection, _phase) =
             connect(options, AnonymousCredentials, NoReconnect, tx, NoopLifecycle).expect("connect");
@@ -3364,7 +3364,7 @@ mod tests {
     async fn shutdown_drain_is_bounded_by_graceful_budget(#[case] on_the_wire: bool) {
         let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let port = spawn_drain_broker(0, Duration::ZERO, true, Arc::clone(&events)).await;
-        let options = options_for(port).graceful_disconnect_timeout(Duration::from_millis(200));
+        let options = options_for(port).shutdown_timeout(Duration::from_millis(200));
         let (client, _rx, run) = start(options).await;
 
         let completion = client
@@ -3773,7 +3773,7 @@ mod tests {
             }
         })
         .await;
-        let options = options_for(port).outbound_topic_aliases(8);
+        let options = options_for(port).outbound_topic_alias_maximum(8);
         let (client, _rx, run) = start(options).await;
 
         for topic in ["dev/a", "dev/a", "dev/b", "dev/a", "dev/c", "dev/c"] {
@@ -3815,7 +3815,7 @@ mod tests {
             }
         })
         .await;
-        let options = options_for(port).outbound_topic_aliases(8);
+        let options = options_for(port).outbound_topic_alias_maximum(8);
         let (client, _rx, run) = start(options).await;
 
         for _ in 0..2 {
@@ -4543,7 +4543,7 @@ mod tests {
         let client = ClientBuilder::new(format!("mqtt://127.0.0.1:{port}"))
             .expect("url")
             .credentials(static_test_credentials())
-            .options(|options| options.clean_start(false).session_expiry(60))
+            .options(|options| options.clean_start(false).session_expiry_interval(60))
             .reconnect(ImmediateReconnect)
             .wait_connected(false) // the broker drops the first connections at once
             .discard_inbound()

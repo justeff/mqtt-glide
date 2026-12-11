@@ -131,7 +131,7 @@ async fn reset_mid_burst_resumed_session_delivers_everything() {
         options(proxy.port())
             .client_id(ClientId::try_new("faults-resume").expect("client id"))
             .clean_start(false)
-            .session_expiry(60),
+            .session_expiry_interval(60),
     )
     .await;
 
@@ -370,8 +370,8 @@ async fn reset_with_topic_aliases_rebinds_on_the_new_connection() {
         options(proxy.port())
             .client_id(ClientId::try_new("faults-alias").expect("client id"))
             .clean_start(false)
-            .session_expiry(60)
-            .outbound_topic_aliases(4),
+            .session_expiry_interval(60)
+            .outbound_topic_alias_maximum(4),
     )
     .await;
 
@@ -473,7 +473,7 @@ async fn websocket_reset_mid_burst_resumed_session_delivers_everything() {
         ConnectOptions::new(url)
             .client_id(ClientId::try_new("faults-ws-resume").expect("client id"))
             .clean_start(false)
-            .session_expiry(60),
+            .session_expiry_interval(60),
     )
     .await;
 

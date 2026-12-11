@@ -642,14 +642,14 @@ impl<H: InboundSink> Connection<H> {
 
     /// Ends a connection the tasks never took over with DISCONNECT 0x00, which tells the broker
     /// not to publish the Will, or with 0x04 when the last client handle was dropped and a Will
-    /// is configured (only `shutdown()` discards it); bounded by the graceful disconnect timeout.
+    /// is configured (only `shutdown()` discards it); bounded by the shutdown timeout.
     async fn disconnect_normally<W>(&self, framed_write: &mut FramedWrite<W, V5Codec>)
     where
         W: AsyncWrite + Unpin,
     {
         let reason = closing_reason(self.options.will_message.is_some() && self.handles_dropped());
         let disconnect = framed_write.send(Packet::Disconnect(Disconnect::new(reason)));
-        let _ = tokio::time::timeout(self.options.graceful_disconnect_timeout, disconnect).await;
+        let _ = tokio::time::timeout(self.options.shutdown_timeout, disconnect).await;
     }
 
     /// Post-handshake session: resubscribe, spawn read/write tasks, supervise until exit.
@@ -671,7 +671,7 @@ impl<H: InboundSink> Connection<H> {
         } = link;
         self.generation = self.generation.next();
         let keep_alive = session.keep_alive;
-        let session_expiry = session.session_expiry;
+        let session_expiry = session.session_expiry_interval;
         let subscription_identifiers_available = session.subscription_identifiers_available;
         let filter_support = subscriptions::FilterSupport {
             wildcard: session.wildcard_subscription_available,
@@ -683,8 +683,8 @@ impl<H: InboundSink> Connection<H> {
             .options
             .outbound_topic_aliases
             .min(session.server_topic_alias_maximum);
-        let max_qos = session.max_qos;
-        let broker_max_packet_size = session.max_packet_size.map(std::num::NonZeroU32::get);
+        let max_qos = session.maximum_qos;
+        let broker_max_packet_size = session.maximum_packet_size.map(std::num::NonZeroU32::get);
         let retain_available = session.retain_available;
         self.inflight.set_publish_capacity(session.server_receive_maximum);
 
@@ -820,7 +820,7 @@ impl<H: InboundSink> Connection<H> {
             subscription_registry: Arc::clone(&self.subscription_registry),
             cancel: write_cancel.clone(),
             shutdown_notify: self.shutdown_notify.clone(),
-            graceful_disconnect_timeout: self.options.graceful_disconnect_timeout,
+            shutdown_timeout: self.options.shutdown_timeout,
             max_qos,
             retain_available,
             handoff_stalled,

@@ -166,23 +166,23 @@ The compiler points at the API changes; the [CHANGELOG](CHANGELOG.md) lists each
 The defaults are chosen for a predictable first run, not for a long-lived service:
 
 - **A new client ID every process.** For broker-side session resume across restarts, set a stable one (`.client_id("my-service")?`). Two processes must not share one: the broker ends the older connection with 0x8E Session taken over.
-- **No session.** `clean_start` is `true` and `session_expiry` is `0`, so the broker forgets your subscriptions and anything queued for you when the connection ends. Resuming needs `clean_start(false)` and a non-zero `session_expiry`; after a restart also the stable client ID.
+- **No session.** `clean_start` is `true` and `session_expiry_interval` is `0`, so the broker forgets your subscriptions and anything queued for you when the connection ends. Resuming needs `clean_start(false)` and a non-zero `session_expiry_interval`; after a restart also the stable client ID.
 - **Publishes wait out an outage.** A publish made while disconnected is sent once the connection is back, if its caller still waits for it (`ack_timeout`, 5 s; `.ack_timeout(None)` waits as long as it takes). That holds for QoS 0 too, and subscribers take a late value for current. With `fail_fast_when_disconnected(true)` publishes fail with `ClientError::NotConnected` instead.
 
 | Setting | Default | Change it when |
 |---------|--------:|----------------|
 | reconnect policy | backoff from 1 s, doubling up to 30 s, with jitter; the first connect fails at once | other bounds (`StandardReconnectPolicy::backoff`), or `NoReconnect` for a one-shot tool |
 | `client_id` | random UUID | you need session resume across restarts |
-| `clean_start` / `session_expiry` | `true` / `0` | same (needs the stable `client_id` too) |
+| `clean_start` / `session_expiry_interval` | `true` / `0` | same (needs the stable `client_id` too) |
 | `fail_fast_when_disconnected` | `false` (queue) | a publish that cannot go out now is worthless |
 | `command_channel_capacity` | `32` | you keep more publishes in flight than that; see [`publish_window`](https://docs.rs/mqtt-glide/latest/mqtt_glide/struct.PublishWindow.html) |
 | `receive_maximum` | `256` | the broker is far away or messages arrive in large bursts (raise it); slow members of a shared subscription should not hold many messages (lower it) |
 | `keep_alive` | 60 s | your broker or NAT expects otherwise; with `0` set `tcp_keepalive` |
 | `connect_timeout` / `ack_timeout` | 5 s / 5 s | links are slow or the broker is far |
 | `ack_stall_timeout` | 30 s | your broker can take longer than that to acknowledge anything (`None` turns the check off) |
-| `graceful_disconnect_timeout` | 2 s | shutdown must flush a large backlog |
-| `max_packet_size` (inbound) | 1 MiB | you accept larger payloads |
-| `topic_alias_maximum` / `outbound_topic_aliases` | `0` / `0` | long topics published or received often |
+| `shutdown_timeout` | 2 s | shutdown must flush a large backlog |
+| `maximum_packet_size` (inbound) | 1 MiB | you accept larger payloads |
+| `topic_alias_maximum` / `outbound_topic_alias_maximum` | `0` / `0` | long topics published or received often |
 
 `ClientBuilder` sets the reconnect policy, client ID, credentials, authenticator, lifecycle hook, Will and `wait_connected`; everything else is a [`ConnectOptions`](https://docs.rs/mqtt-glide/latest/mqtt_glide/struct.ConnectOptions.html) setter, reached through `.options`:
 
@@ -195,7 +195,7 @@ let client = ClientBuilder::new("mqtt://127.0.0.1:1883")?
     .options(|options| {
         options
             .clean_start(false)
-            .session_expiry(3600)
+            .session_expiry_interval(3600)
             .fail_fast_when_disconnected(true)
     })
     .discard_inbound()
@@ -290,7 +290,7 @@ Legend: ✅ supported · ❌ not implemented (out of scope)
 | Enhanced authentication | ✅ opt-in | `Authenticator`, `client.reauthenticate()`; the mechanism is yours |
 | Server redirection | ✅ opt-in | `follow_server_redirects(true)` |
 | Reason Strings, User Properties | ✅ | On every acknowledgement; the Reason String also on a broker `DISCONNECT` or refused `CONNACK` |
-| Graceful shutdown | ✅ | Drain, then `DISCONNECT`, within `graceful_disconnect_timeout` |
+| Graceful shutdown | ✅ | Drain, then `DISCONNECT`, within `shutdown_timeout` |
 | TCP keepalive, socket buffers | ✅ opt-in | `tcp_keepalive`, `tcp_send_buffer_size` / `tcp_recv_buffer_size` |
 | Client counters | ✅ opt-in | `stats` feature |
 | Test helpers | ✅ opt-in | `testing` feature |

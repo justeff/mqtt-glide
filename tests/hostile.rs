@@ -377,7 +377,7 @@ fn base_options(port: u16) -> ConnectOptions {
         .keep_alive(60)
         .ack_timeout(Duration::from_secs(5))
         .connect_timeout(Duration::from_secs(5))
-        .graceful_disconnect_timeout(Duration::from_secs(1))
+        .shutdown_timeout(Duration::from_secs(1))
 }
 
 struct Harness {
@@ -444,7 +444,7 @@ fn is_task_join(outcome: &ConnectionOutcome) -> bool {
 fn attack_options(port: u16) -> ConnectOptions {
     base_options(port)
         .topic_alias_maximum(3)
-        .max_packet_size(std::num::NonZeroU32::new(1000).unwrap())
+        .maximum_packet_size(std::num::NonZeroU32::new(1000).unwrap())
 }
 
 const SENTINEL_PID: u16 = 4242;
@@ -1255,7 +1255,7 @@ async fn shutdown_towards_silent_broker(
     })
     .await;
     let mut h = Harness::start(
-        base_options(port).graceful_disconnect_timeout(Duration::from_millis(300)),
+        base_options(port).shutdown_timeout(Duration::from_millis(300)),
         Reconnect::never(),
         16,
     );
@@ -1823,7 +1823,7 @@ async fn shutdown_during_a_flood_past_receive_maximum_drains_at_once() {
     let mut h = Harness::start(
         base_options(port)
             .receive_maximum(std::num::NonZeroU16::new(2).unwrap())
-            .graceful_disconnect_timeout(Duration::from_secs(4)),
+            .shutdown_timeout(Duration::from_secs(4)),
         Reconnect::never(),
         usize::from(N) + 8,
     );

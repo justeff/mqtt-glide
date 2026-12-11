@@ -645,8 +645,8 @@ pub(crate) struct WriteSession {
     /// The client's graceful shutdown, selected before [`Self::cancel`]. Only this task may await
     /// it ([`StopSignal`] holds one waker); write tasks of successive sessions never overlap.
     pub shutdown_notify: StopSignal,
-    /// Budget for pending inbound PUBACK + DISCONNECT flush ([`crate::DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT`]).
-    pub graceful_disconnect_timeout: Duration,
+    /// Budget for pending inbound PUBACK + DISCONNECT flush ([`crate::DEFAULT_SHUTDOWN_TIMEOUT`]).
+    pub shutdown_timeout: Duration,
     /// Broker Maximum QoS from CONNACK ([MQTT-3.2.2-11]).
     pub max_qos: QoS,
     /// Broker Retain Available from CONNACK ([MQTT-3.2.2-14]).
@@ -696,7 +696,7 @@ struct Links<W> {
     registry: Arc<RwLock<SubscriptionRegistry>>,
     cancel: StopSignal,
     shutdown_notify: StopSignal,
-    graceful_disconnect_timeout: Duration,
+    shutdown_timeout: Duration,
     keep_alive: Duration,
     handoff_stalled: Arc<crate::connection::read::HandoffStall>,
     inbound_activity: Arc<AtomicBool>,
@@ -1130,7 +1130,7 @@ where
                     waiters: &mut self.waiters,
                     publish_waiters: &mut self.publish_waiters,
                     inflight: &mut self.inflight,
-                    flush_budget: links.graceful_disconnect_timeout,
+                    flush_budget: links.shutdown_timeout,
                     ping,
                     command_rx,
                     publish_limits: links.publish_limits,
@@ -1183,7 +1183,7 @@ where
         registry: session.subscription_registry,
         cancel: session.cancel,
         shutdown_notify: session.shutdown_notify,
-        graceful_disconnect_timeout: session.graceful_disconnect_timeout,
+        shutdown_timeout: session.shutdown_timeout,
         keep_alive: session.keep_alive,
         handoff_stalled: session.handoff_stalled,
         inbound_activity: session.inbound_activity,

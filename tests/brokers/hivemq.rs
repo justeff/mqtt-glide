@@ -177,7 +177,7 @@ pub(crate) async fn outbound_aliases_roundtrip(port: u16, topic_prefix: &str) {
         .expect("subscribe");
 
     let publisher = connected(
-        ConnectOptions::new(tcp_url(port)).outbound_topic_aliases(64),
+        ConnectOptions::new(tcp_url(port)).outbound_topic_alias_maximum(64),
         NoReconnect,
         16,
     )

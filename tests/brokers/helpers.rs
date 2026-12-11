@@ -16,7 +16,7 @@ use bytestring::ByteString;
 use futures_util::{SinkExt, StreamExt};
 use mqtt_glide::codec::{Connect, DecodedFrame, Disconnect, Packet, PublishDelivery, V5Codec, encode_publish};
 use mqtt_glide::{
-    BrokerUrl, ConnectAckReason, ConnectOptions, ConnectionOutcome, DEFAULT_MAX_PACKET_SIZE, InboundMessage,
+    BrokerUrl, ConnectAckReason, ConnectOptions, ConnectionOutcome, DEFAULT_MAXIMUM_PACKET_SIZE, InboundMessage,
     MqttClient, NoopLifecycle, PublishMessage, QoS, ReconnectPolicy, SessionParams, SessionPhase, connect,
 };
 use testcontainers::ContainerAsync;
@@ -464,7 +464,7 @@ pub async fn publish_qos0_via_raw_session(port: u16, client_id: &str, topic: &st
         packet_id: None,
     };
     let mut buf = BytesMut::new();
-    encode_publish(&message, delivery, DEFAULT_MAX_PACKET_SIZE.get(), &mut buf).expect("encode QoS0 publish");
+    encode_publish(&message, delivery, DEFAULT_MAXIMUM_PACKET_SIZE.get(), &mut buf).expect("encode QoS0 publish");
     framed_write
         .get_mut()
         .write_all(&buf)
@@ -525,7 +525,7 @@ pub async fn publish_qos1_via_raw_session(port: u16, client_id: &str, topic: &st
         packet_id: Some(NonZeroU16::new(1).expect("nz")),
     };
     let mut buf = BytesMut::new();
-    encode_publish(&message, delivery, DEFAULT_MAX_PACKET_SIZE.get(), &mut buf).expect("encode QoS1 publish");
+    encode_publish(&message, delivery, DEFAULT_MAXIMUM_PACKET_SIZE.get(), &mut buf).expect("encode QoS1 publish");
     framed_write
         .get_mut()
         .write_all(&buf)

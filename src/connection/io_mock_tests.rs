@@ -156,7 +156,7 @@ where
         subscription_registry: Arc::new(RwLock::new(SubscriptionRegistry::default())),
         cancel: cancel.clone(),
         shutdown_notify: shutdown_notify.clone(),
-        graceful_disconnect_timeout: Duration::from_millis(200),
+        shutdown_timeout: Duration::from_millis(200),
         max_qos: QoS::AtLeastOnce,
         retain_available: true,
         handoff_stalled: Arc::default(),

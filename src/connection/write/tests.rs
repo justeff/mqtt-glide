@@ -157,7 +157,7 @@ where
         subscription_registry: Arc::clone(&subscription_registry),
         cancel: cancel.clone(),
         shutdown_notify: shutdown_notify.clone(),
-        graceful_disconnect_timeout: Duration::from_secs(2),
+        shutdown_timeout: Duration::from_secs(2),
         max_qos: overrides.max_qos,
         retain_available: overrides.retain_available,
         handoff_stalled: overrides.handoff_stalled,

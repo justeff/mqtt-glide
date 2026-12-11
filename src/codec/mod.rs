@@ -18,9 +18,9 @@ pub mod publish;
 pub mod types;
 pub mod v5;
 
-/// [`crate::DEFAULT_MAX_PACKET_SIZE`] as the codec takes it.
+/// [`crate::DEFAULT_MAXIMUM_PACKET_SIZE`] as the codec takes it.
 #[cfg(any(test, feature = "__internals"))]
-pub const DEFAULT_MAX_PACKET_SIZE: u32 = crate::options::DEFAULT_MAX_PACKET_SIZE.get();
+pub const DEFAULT_MAX_PACKET_SIZE: u32 = crate::options::DEFAULT_MAXIMUM_PACKET_SIZE.get();
 
 pub use error::{DecodeError, EncodeError, UnknownCode};
 #[cfg_attr(

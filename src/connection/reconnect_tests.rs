@@ -268,7 +268,7 @@ async fn outbound_topic_aliases_are_reset_on_reconnect() {
     })
     .await;
 
-    let options = crate::test_util::options_for(port).outbound_topic_aliases(4);
+    let options = crate::test_util::options_for(port).outbound_topic_alias_maximum(4);
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
     let reconnect = DelayedReconnect {
         delay: Duration::from_millis(50),

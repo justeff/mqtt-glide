@@ -8,7 +8,7 @@ use bytes::BytesMut;
 use bytestring::ByteString;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use mqtt_glide::codec::{Connect, DecodedFrame, Disconnect, Packet, PublishDelivery, V5Codec, encode_publish};
-use mqtt_glide::{ConnectAckReason, DEFAULT_MAX_PACKET_SIZE, PublishMessage, QoS};
+use mqtt_glide::{ConnectAckReason, DEFAULT_MAXIMUM_PACKET_SIZE, PublishMessage, QoS};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -123,7 +123,7 @@ impl PersistentPublisher {
                 qos,
                 packet_id,
             };
-            encode_publish(&message, delivery, DEFAULT_MAX_PACKET_SIZE.get(), &mut buf).expect("encode publish");
+            encode_publish(&message, delivery, DEFAULT_MAXIMUM_PACKET_SIZE.get(), &mut buf).expect("encode publish");
         }
         self.framed_write
             .get_mut()
@@ -185,7 +185,7 @@ impl PersistentPublisher {
             packet_id,
         };
         let mut buf = BytesMut::new();
-        encode_publish(&message, delivery, DEFAULT_MAX_PACKET_SIZE.get(), &mut buf).expect("encode publish");
+        encode_publish(&message, delivery, DEFAULT_MAXIMUM_PACKET_SIZE.get(), &mut buf).expect("encode publish");
         self.framed_write
             .get_mut()
             .write_all(&buf)

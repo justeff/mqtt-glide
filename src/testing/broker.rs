@@ -687,7 +687,7 @@ impl TestBroker {
     /// Answers every following CONNECT with this Session Expiry Interval in CONNACK and keeps
     /// sessions that long, whatever the client asked for, like a broker that caps or raises it
     /// (§3.2.2.3.2), in seconds. `None`: the client's value again.
-    pub fn session_expiry(&self, seconds: Option<u32>) {
+    pub fn session_expiry_interval(&self, seconds: Option<u32>) {
         lock(&self.shared).session_expiry = seconds;
     }
 

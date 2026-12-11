@@ -25,14 +25,14 @@ use crate::util::{BrokerUrl, ClientId, HttpProxy};
 pub const DEFAULT_COMMAND_CHANNEL_CAPACITY: NonZeroUsize = nonzero!(32usize);
 
 /// Default Maximum Packet Size (1 MiB) the client advertises in CONNECT and enforces on inbound
-/// packets ([`ConnectOptions::max_packet_size`]).
-pub const DEFAULT_MAX_PACKET_SIZE: NonZeroU32 = nonzero!(1_048_576u32);
+/// packets ([`ConnectOptions::maximum_packet_size`]).
+pub const DEFAULT_MAXIMUM_PACKET_SIZE: NonZeroU32 = nonzero!(1_048_576u32);
 
 /// Default inbound QoS-1 pipelining window ([`ConnectOptions::receive_maximum`]).
 ///
 /// Inbound QoS 1 throughput is at most this window per round trip to the broker (256 at 1 ms
 /// is 256 000 msg/s, at 20 ms 12 800 msg/s). It does not bound client memory; the
-/// [`crate::InboundSink`] capacity and [`ConnectOptions::max_packet_size`] do. Kept below the
+/// [`crate::InboundSink`] capacity and [`ConnectOptions::maximum_packet_size`] do. Kept below the
 /// protocol's default of 65 535 (what applies when CONNECT leaves the property out) so one slow member of a shared subscription cannot take a large share of
 /// the group's messages.
 pub const DEFAULT_RECEIVE_MAXIMUM: NonZeroU16 = nonzero!(256u16);
@@ -50,9 +50,9 @@ pub const DEFAULT_ACK_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// one shared deadline; a timeout names the stage (TCP / TLS / CONNACK).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Default [`ConnectOptions::graceful_disconnect_timeout`]: the budget of the
+/// Default [`ConnectOptions::shutdown_timeout`]: the budget of the
 /// [`crate::MqttClient::shutdown`] drain.
-pub const DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// TCP keepalive probe timing for [`ConnectOptions::tcp_keepalive`].
 ///
@@ -186,8 +186,8 @@ pub struct ConnectOptions {
     /// ([`DEFAULT_CONNECT_TIMEOUT`] when unset). Stage-specific timeout messages still apply.
     pub(crate) connect_timeout: Duration,
     /// Budget for the [`crate::MqttClient::shutdown`] drain; see
-    /// [`Self::graceful_disconnect_timeout`](Self::graceful_disconnect_timeout()).
-    pub(crate) graceful_disconnect_timeout: Duration,
+    /// [`Self::shutdown_timeout`](Self::shutdown_timeout()).
+    pub(crate) shutdown_timeout: Duration,
     /// Capacity of the application → write-task command channel.
     pub(crate) command_channel_capacity: NonZeroUsize,
     /// Optional Will Message published by the broker on abnormal disconnect (§3.1.2.5).
@@ -197,7 +197,7 @@ pub struct ConnectOptions {
     /// (the Will is already on the wire before CONNACK).
     pub(crate) will_message: Option<WillMessage>,
     /// Client **Maximum Packet Size** advertised in CONNECT and enforced on the inbound decoder
-    /// ([MQTT-3.1.2-24]). Default: [`DEFAULT_MAX_PACKET_SIZE`] (1 MiB). Broker CONNACK limits
+    /// ([MQTT-3.1.2-24]). Default: [`DEFAULT_MAXIMUM_PACKET_SIZE`] (1 MiB). Broker CONNACK limits
     /// still apply only to outbound encode.
     pub(crate) max_packet_size: NonZeroU32,
     /// Inbound Topic Alias Maximum advertised in CONNECT.
@@ -241,10 +241,10 @@ impl ConnectOptions {
             ack_timeout: DEFAULT_ACK_TIMEOUT,
             ack_stall_timeout: Some(DEFAULT_ACK_STALL_TIMEOUT),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            graceful_disconnect_timeout: DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             command_channel_capacity: DEFAULT_COMMAND_CHANNEL_CAPACITY,
             will_message: None,
-            max_packet_size: DEFAULT_MAX_PACKET_SIZE,
+            max_packet_size: DEFAULT_MAXIMUM_PACKET_SIZE,
             fail_fast_when_disconnected: false,
             follow_server_redirects: false,
             request_response_information: false,
@@ -269,7 +269,7 @@ impl ConnectOptions {
     /// CONNACK Topic Alias Maximum. Default 0 (off). The least recently used topic is
     /// rebound when all are taken; worth it for long topics published often. Aliases belong to
     /// one connection and start over after a reconnect.
-    pub fn outbound_topic_aliases(mut self, count: u16) -> Self {
+    pub fn outbound_topic_alias_maximum(mut self, count: u16) -> Self {
         self.outbound_topic_aliases = count;
         self
     }
@@ -381,20 +381,20 @@ impl ConnectOptions {
 
     /// Sets the client **Maximum Packet Size** advertised in CONNECT / enforced inbound.
     ///
-    /// Default: [`DEFAULT_MAX_PACKET_SIZE`] (1 MiB).
+    /// Default: [`DEFAULT_MAXIMUM_PACKET_SIZE`] (1 MiB).
     ///
     /// Together with the capacity of the inbound sink this bounds the memory inbound messages
     /// can pin. A decoded message costs about its wire size, except that every User Property
     /// costs about 70 bytes however short it is: a PUBLISH of this size made of empty User
     /// Properties decodes to roughly 14 times as much.
-    pub fn max_packet_size(mut self, max_packet_size: NonZeroU32) -> Self {
-        self.max_packet_size = max_packet_size;
+    pub fn maximum_packet_size(mut self, maximum_packet_size: NonZeroU32) -> Self {
+        self.max_packet_size = maximum_packet_size;
         self
     }
 
     /// Sets the MQTT v5 **Clean Start** flag.
     ///
-    /// `false` together with a non-zero [`Self::session_expiry`] makes the session outlive the
+    /// `false` together with a non-zero [`Self::session_expiry_interval`] makes the session outlive the
     /// connection: unacknowledged QoS 1 publishes are resent after a reconnect into it
     /// ([MQTT-4.4.0-1]; held in memory, not across restarts) and subscriptions are re-issued
     /// when the broker answers `session_present = false`. The session lives as long as its
@@ -419,7 +419,7 @@ impl ConnectOptions {
     /// Sets the **Session Expiry Interval** in seconds (§3.1.2.11.2): how long the broker keeps
     /// the session after the connection ends. `0` (the default) ends it with the connection,
     /// `u32::MAX` keeps it for good.
-    pub fn session_expiry(mut self, seconds: u32) -> Self {
+    pub fn session_expiry_interval(mut self, seconds: u32) -> Self {
         self.session_expiry = seconds;
         self
     }
@@ -503,13 +503,13 @@ impl ConnectOptions {
     }
 
     /// Sets the budget for the [`crate::MqttClient::shutdown`] drain (default:
-    /// [`DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT`]).
+    /// [`DEFAULT_SHUTDOWN_TIMEOUT`]).
     ///
     /// The drain sends the queued commands, waits for the `PUBACK`s of outbound QoS 1
     /// publishes, then sends `DISCONNECT`; what is still unacknowledged when the budget
     /// runs out fails with [`crate::ClientError::ConnectionLost`].
-    pub fn graceful_disconnect_timeout(mut self, graceful_disconnect_timeout: Duration) -> Self {
-        self.graceful_disconnect_timeout = graceful_disconnect_timeout;
+    pub fn shutdown_timeout(mut self, shutdown_timeout: Duration) -> Self {
+        self.shutdown_timeout = shutdown_timeout;
         self
     }
 
@@ -569,12 +569,12 @@ mod tests {
         assert_eq!(options.connect_timeout, DEFAULT_CONNECT_TIMEOUT);
         assert_eq!(DEFAULT_CONNECT_TIMEOUT, Duration::from_secs(5));
 
-        assert_eq!(options.graceful_disconnect_timeout, DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT);
-        assert_eq!(DEFAULT_GRACEFUL_DISCONNECT_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(options.shutdown_timeout, DEFAULT_SHUTDOWN_TIMEOUT);
+        assert_eq!(DEFAULT_SHUTDOWN_TIMEOUT, Duration::from_secs(2));
 
         assert_eq!(options.command_channel_capacity, DEFAULT_COMMAND_CHANNEL_CAPACITY);
         assert_eq!(DEFAULT_COMMAND_CHANNEL_CAPACITY.get(), 32);
-        assert_eq!(options.max_packet_size, DEFAULT_MAX_PACKET_SIZE);
+        assert_eq!(options.max_packet_size, DEFAULT_MAXIMUM_PACKET_SIZE);
     }
 
     /// Each setter overrides its own field: every value differs from its default.
@@ -587,7 +587,7 @@ mod tests {
             .receive_maximum(receive_maximum)
             .ack_timeout(Duration::from_millis(50))
             .connect_timeout(Duration::from_millis(25))
-            .graceful_disconnect_timeout(Duration::from_millis(100))
+            .shutdown_timeout(Duration::from_millis(100))
             .command_channel_capacity(command_channel_capacity)
             .tcp_send_buffer_size(nonzero!(65_536u32))
             .tcp_recv_buffer_size(nonzero!(131_072u32));
@@ -596,7 +596,7 @@ mod tests {
         assert_eq!(options.tcp_recv_buffer_size, Some(nonzero!(131_072u32)));
         assert_eq!(options.ack_timeout, Duration::from_millis(50));
         assert_eq!(options.connect_timeout, Duration::from_millis(25));
-        assert_eq!(options.graceful_disconnect_timeout, Duration::from_millis(100));
+        assert_eq!(options.shutdown_timeout, Duration::from_millis(100));
         assert_eq!(options.command_channel_capacity, command_channel_capacity);
     }
 

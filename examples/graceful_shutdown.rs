@@ -11,7 +11,7 @@
 //!    persistent session skip this step: it would delete the subscription the next process
 //!    wants to resume.
 //! 2. `shutdown()`: queued publishes are sent and their `PUBACK`s awaited, inbound is still
-//!    delivered and acknowledged, then `DISCONNECT`; bounded by `graceful_disconnect_timeout`.
+//!    delivered and acknowledged, then `DISCONNECT`; bounded by `shutdown_timeout`.
 //! 3. Keep handling messages until the channel ends: it closes once the driver has finished,
 //!    so nothing acknowledged is left unhandled. Then flush your own buffers.
 //!

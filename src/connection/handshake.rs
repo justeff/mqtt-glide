@@ -27,16 +27,16 @@ pub struct SessionParams {
     /// client asked for (§3.2.2.3.2). Zero: the session ends with the connection; `u32::MAX`:
     /// it never expires. Unacknowledged QoS 1 publishes are resent after a reconnect only when
     /// it is above zero and Clean Start is 0.
-    pub session_expiry: u32,
+    pub session_expiry_interval: u32,
     /// Broker Shared Subscription Available flag from CONNACK.
     pub shared_subscription_available: bool,
     /// Broker Wildcard Subscription Available flag from CONNACK (`true` when the property is
     /// absent).
     pub wildcard_subscription_available: bool,
     /// Broker Maximum Packet Size from CONNACK (`None` = unlimited / absent).
-    pub max_packet_size: Option<NonZeroU32>,
+    pub maximum_packet_size: Option<NonZeroU32>,
     /// Broker Maximum QoS from CONNACK (`ExactlyOnce` when the property is absent).
-    pub max_qos: QoS,
+    pub maximum_qos: QoS,
     /// Broker Retain Available from CONNACK (`true` when the property is absent).
     pub retain_available: bool,
     /// Server Receive Maximum from CONNACK (outbound QoS-1 window).
@@ -273,13 +273,13 @@ pub(crate) fn apply_connack(
     }
     Ok(SessionParams {
         client_id,
-        session_expiry,
+        session_expiry_interval: session_expiry,
         keep_alive,
         shared_subscription_available: ack.shared_subscription_available,
         wildcard_subscription_available: ack.wildcard_subscription_available,
         // The decoder refuses 0, so `None` only when the property is absent.
-        max_packet_size: ack.max_packet_size.and_then(NonZeroU32::new),
-        max_qos: ack.max_qos,
+        maximum_packet_size: ack.max_packet_size.and_then(NonZeroU32::new),
+        maximum_qos: ack.max_qos,
         retain_available: ack.retain_available,
         server_receive_maximum: ack.receive_max,
         server_topic_alias_maximum: ack.topic_alias_max,
@@ -435,7 +435,7 @@ mod tests {
             .keep_alive(45)
             .receive_maximum(nonzero!(512u16))
             .clean_start(true)
-            .session_expiry(120)
+            .session_expiry_interval(120)
     }
 
     fn sample_credentials() -> ConnectCredentials {
@@ -593,9 +593,9 @@ mod tests {
         let long = "x".repeat(65_535);
         let options = ConnectOptions::new(BrokerUrl::parse("mqtt://127.0.0.1").expect("url"))
             .clean_start(false)
-            .session_expiry(60)
+            .session_expiry_interval(60)
             .receive_maximum(nonzero!(10u16))
-            .max_packet_size(nonzero!(1_000_000u32))
+            .maximum_packet_size(nonzero!(1_000_000u32))
             .topic_alias_maximum(5)
             .request_response_information(true);
         let credentials = ConnectCredentials {
@@ -664,8 +664,8 @@ mod tests {
         let session = apply_connack(60, 0, "", &ack).expect("success CONNACK");
 
         assert!(!session.shared_subscription_available);
-        assert_eq!(session.max_packet_size, NonZeroU32::new(1_048_576));
-        assert_eq!(session.max_qos, QoS::AtLeastOnce);
+        assert_eq!(session.maximum_packet_size, NonZeroU32::new(1_048_576));
+        assert_eq!(session.maximum_qos, QoS::AtLeastOnce);
         assert!(session.retain_available);
         assert_eq!(session.server_receive_maximum, nonzero!(512u16));
         assert_eq!(session.response_information, None);
