@@ -8,13 +8,13 @@ use crate::codec::v5::body_encode::WireBodyEncode;
 use crate::codec::error::EncodeError;
 use crate::codec::properties::{
     encode_property, encode_property_default, encoded_property_size, encoded_property_size_default, var_int_len,
-    var_int_len_from_size, var_int_len_u32,
+    var_int_len_from_size,
 };
 use crate::codec::publish::{PublishDelivery, PublishMessage, PublishProperties};
 use crate::codec::types::QoS;
 use crate::codec::types::packet_type;
 use crate::codec::utils::{
-    DISALLOWED_CHARACTERS, Encode, MAX_VARIABLE_LENGTH, capped_size_sum, topic_name_problem, user_property_invalid,
+    DISALLOWED_CHARACTERS, Encode, capped_size_sum, frame_len, topic_name_problem, user_property_invalid,
     utf8_disallowed, write_variable_length,
 };
 use crate::codec::v5::property_type as pt;
@@ -197,20 +197,7 @@ fn publish_wire_plan(
         delivery,
         alias,
     };
-    let body_len = body.encoded_body_len(max_packet_size)?;
-    // Bodies beyond the Remaining Length ceiling (§2.1.4) cannot be framed at all;
-    // reject before the u32 cast below can truncate (e.g. multi-GiB payloads).
-    if body_len > MAX_VARIABLE_LENGTH as usize {
-        return Err(EncodeError::InvalidLength);
-    }
-    let body_len = body_len as u32;
-    let wire_len = 1 + var_int_len_u32(body_len) + body_len;
-    if max_packet_size != 0 && wire_len > max_packet_size {
-        return Err(EncodeError::OverMaxPacketSize {
-            size: wire_len,
-            max: max_packet_size,
-        });
-    }
+    let (body_len, wire_len) = frame_len(body.encoded_body_len(max_packet_size)?, max_packet_size)?;
     Ok(PublishWirePlan {
         wire_len: wire_len as usize,
         body_len,
@@ -323,6 +310,7 @@ mod tests {
     use super::*;
     use crate::codec::publish::{PublishDelivery, PublishMessage, PublishProperties};
     use crate::codec::types::QoS;
+    use crate::codec::utils::MAX_VARIABLE_LENGTH;
     use crate::codec::utils::MAX_VARIABLE_LENGTH as MAX_PACKET_SIZE;
     use crate::codec::v5::UserProperties;
     use rstest::rstest;

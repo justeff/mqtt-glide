@@ -118,6 +118,25 @@ pub(crate) fn write_variable_length(len: u32, dst: &mut BytesMut) -> Result<(), 
     Ok(())
 }
 
+/// The Remaining Length and the whole wire length of a packet whose body is `body_len` bytes.
+/// Refuses a body the Remaining Length cannot carry (§2.1.4) and a packet over the peer's
+/// Maximum Packet Size (`0`: none), before a `u32` cast could truncate either.
+#[inline]
+pub(crate) fn frame_len(body_len: usize, max_packet_size: u32) -> Result<(u32, u32), EncodeError> {
+    if body_len > MAX_VARIABLE_LENGTH as usize {
+        return Err(EncodeError::InvalidLength);
+    }
+    let body_len = body_len as u32;
+    let wire_len = 1 + crate::codec::properties::var_int_len_u32(body_len) + body_len;
+    if max_packet_size != 0 && wire_len > max_packet_size {
+        return Err(EncodeError::OverMaxPacketSize {
+            size: wire_len,
+            max: max_packet_size,
+        });
+    }
+    Ok((body_len, wire_len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

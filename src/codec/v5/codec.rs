@@ -5,9 +5,8 @@ use tokio_util::codec::{Decoder, Encoder};
 
 use super::{DecodedFrame, Packet, PublishAck, decode::decode_packet};
 use crate::codec::error::{DecodeError, EncodeError};
-use crate::codec::properties::var_int_len_u32;
 use crate::codec::types::packet_type;
-use crate::codec::utils::{MAX_VARIABLE_LENGTH, MINIMAL_PACKET_ID_ACK_WIRE_LEN, decode_variable_length};
+use crate::codec::utils::{MAX_VARIABLE_LENGTH, MINIMAL_PACKET_ID_ACK_WIRE_LEN, decode_variable_length, frame_len};
 
 /// How far the decoder reserves ahead of the bytes buffered for an incomplete frame.
 const READ_AHEAD_MAX: usize = 1024 * 1024;
@@ -22,11 +21,6 @@ fn outbound_body_budget(wire_limit: u32) -> u32 {
     } else {
         wire_limit.saturating_sub(WIRE_HEADER_BUDGET)
     }
-}
-
-/// Total on-wire packet size for a body of `body_len` bytes.
-fn mqtt_wire_len(body_len: usize) -> u32 {
-    1 + var_int_len_u32(body_len as u32) + body_len as u32
 }
 
 /// MQTT 5.0 `tokio_util::codec` adapter for framing and control-packet encode/decode.
@@ -102,8 +96,7 @@ impl V5Codec {
 
     /// Whether a packet whose body (after the fixed header) is `body_len` bytes may be sent.
     pub(crate) fn fits_outbound_body(&self, body_len: usize) -> bool {
-        body_len <= MAX_VARIABLE_LENGTH as usize
-            && (self.max_out_size == 0 || mqtt_wire_len(body_len) <= self.max_out_size)
+        frame_len(body_len, self.max_out_size).is_ok()
     }
 
     /// Encode one control [`Packet`] by appending to `buf`.
@@ -187,26 +180,10 @@ impl Encoder<Packet> for V5Codec {
     type Error = EncodeError;
 
     fn encode(&mut self, item: Packet, dst: &mut BytesMut) -> Result<(), EncodeError> {
-        let wire_limit = self.max_out_size;
-        let body_budget = outbound_body_budget(wire_limit);
-        let body_len = item.encoded_body_len(body_budget)?;
-        // Bodies beyond the Remaining Length ceiling (§2.1.4) cannot be framed at all;
-        // reject before `mqtt_wire_len` / `encode_wire` can truncate the u32 cast.
-        if body_len > MAX_VARIABLE_LENGTH as usize {
-            return Err(EncodeError::InvalidLength);
-        }
-        if wire_limit != 0 {
-            let wire_size = mqtt_wire_len(body_len);
-            if wire_size > wire_limit {
-                return Err(EncodeError::OverMaxPacketSize {
-                    size: wire_size,
-                    max: wire_limit,
-                });
-            }
-        }
-        dst.reserve(mqtt_wire_len(body_len) as usize);
-        // The cast holds: `body_len` is at most MAX_VARIABLE_LENGTH (checked above).
-        item.encode_wire(dst, body_len as u32)
+        let body_len = item.encoded_body_len(outbound_body_budget(self.max_out_size))?;
+        let (body_len, wire_len) = frame_len(body_len, self.max_out_size)?;
+        dst.reserve(wire_len as usize);
+        item.encode_wire(dst, body_len)
     }
 }
 
@@ -262,7 +239,7 @@ mod tests {
             ..Default::default()
         }));
         let body_len = connect.encoded_body_len(u32::MAX).unwrap();
-        let wire_len = mqtt_wire_len(body_len);
+        let (_, wire_len) = frame_len(body_len, 0).unwrap();
 
         let mut codec = V5Codec::new(0, wire_len);
         let mut buf = BytesMut::new();
@@ -284,7 +261,7 @@ mod tests {
             ..Default::default()
         });
         let body_len = ack.encoded_body_len(u32::MAX).unwrap();
-        let wire_len = mqtt_wire_len(body_len);
+        let (_, wire_len) = frame_len(body_len, 0).unwrap();
 
         let mut codec = V5Codec::new(0, wire_len);
         codec.encode(ack, &mut BytesMut::new()).expect("minimal PUBACK fits");
