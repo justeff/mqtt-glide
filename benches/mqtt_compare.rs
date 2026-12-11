@@ -49,6 +49,10 @@ fn main() {
         }
         _ => {}
     }
+    // `cargo test --all-targets` starts benches too; only `cargo bench` passes `--bench`.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
 
     let rt = Runtime::new().expect("tokio runtime");
     let broker = rt.block_on(support::broker::start_bench_broker());

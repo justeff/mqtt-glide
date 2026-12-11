@@ -288,7 +288,10 @@ fn main() {
         }
         _ => {}
     }
-    // cargo passes `--bench` to harness = false targets.
+    // `cargo test --all-targets` starts benches too; only `cargo bench` passes `--bench`.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
     let messages = env_usize("ALLOC_MSGS", 20_000);
     let wanted: Vec<String> = std::env::var("ALLOC_SCENARIOS")
         .unwrap_or_else(|_| "out_q0,out_q1,pipe_q0,pipe_q1,ingress_q0,ingress_q1".into())

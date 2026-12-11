@@ -105,6 +105,10 @@ fn bench_decode(label: &str, template: &Bytes) {
 }
 
 fn main() {
+    // `cargo test --all-targets` starts benches too; only `cargo bench` passes `--bench`.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        return;
+    }
     println!("=== mqtt-glide codec_throughput (no broker) ===");
     println!("iters={ITERS}, payload={PAYLOAD_LEN} B, QoS 1 unless stated");
 
