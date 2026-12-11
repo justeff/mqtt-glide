@@ -614,6 +614,15 @@ async fn protocol_disconnect_is_terminal_no_frames_after() {
         .send(ControlMessage::PingReq)
         .await
         .expect("late ping");
+    // A PUBACK queued once the DISCONNECT is fed (the read task queues none later; this one
+    // stands for one that raced it) must stay off the wire.
+    timeout(Duration::from_secs(1), async {
+        while !(harness.acks_closed)() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("DISCONNECT fed");
     harness.queue_inbound_acks(&[7]);
     drop(harness.control_tx);
 
@@ -3695,6 +3704,56 @@ async fn a_cancelled_connection_gets_no_carried_publish() {
     assert_eq!(slot.unsent.len(), 2, "still never sent");
     assert!(slot.unacked.is_empty(), "nothing was written");
 }
+
+/// [MQTT-4.3.2-4] The read task queued the PUBACKs of messages the application took (the
+/// writer busy in a flush), then asked for DISCONNECT 0x93, and the connection is cancelled: the
+/// PUBACKs still go out before the DISCONNECT, or the broker redelivers those messages.
+#[tokio::test(start_paused = true)]
+async fn queued_pubacks_go_out_before_the_last_disconnect_of_a_cancelled_connection() {
+    let (framed, peer_end) = duplex_framed_write();
+    let harness = spawn_write_task(framed, WriteSessionOverrides::default());
+    let (reply, _ticket) = publish_reply(true);
+    harness
+        .command_tx
+        .send(ClientCommand::Publish {
+            message: pipe_filling_publish(),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            reply,
+        })
+        .await
+        .expect("publish");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The read task: writer busy, so PUBACKs 1 and 2 go to the pending queue (+ AcksPending),
+    // then the third PUBLISH exceeds RM 2: DISCONNECT 0x93, read task exits, supervisor cancels.
+    harness.queue_inbound_acks(&[1, 2]);
+    harness
+        .control_tx
+        .try_send(ControlMessage::ProtocolDisconnect(
+            DisconnectReason::ReceiveMaximumExceeded,
+        ))
+        .expect("protocol disconnect");
+    harness.cancel.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let frames = frames_on(peer_end).await;
+    let outcome = timeout(Duration::from_secs(3), harness.join)
+        .await
+        .expect("write task ends")
+        .expect("join");
+    assert_eq!(outcome, WriteOutcome::Cancelled);
+    assert_eq!(
+        frames,
+        [
+            "PUBLISH",
+            "PUBACK(1)",
+            "PUBACK(2)",
+            "DISCONNECT(ReceiveMaximumExceeded)"
+        ],
+        "got {frames:?}"
+    );
+}
+
 /// [MQTT-4.3.3-9] The coalescer takes a QoS 2 refusal behind a queued PUBACK and `shutdown()`
 /// cuts the flush in front of it short: the drain still sends the refusal (0x50 is PUBREC).
 #[tokio::test(start_paused = true)]

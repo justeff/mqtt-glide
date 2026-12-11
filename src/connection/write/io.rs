@@ -330,8 +330,9 @@ where
     Ok(())
 }
 
-/// Feeds the read task's queued PUBACKs ([`ControlMessage::AcksPending`]) until it has exited,
-/// then whatever it queued last. Acknowledgements met on the way complete their requests; a
+/// Feeds the read task's queued PUBACKs ([`ControlMessage::AcksPending`]) until it has exited;
+/// whatever it queued last goes out with the last DISCONNECT ([`feed_last_disconnect`]).
+/// Acknowledgements met on the way complete their requests; a
 /// [`ControlMessage::ProtocolDisconnect`] sets `disconnect_reason`.
 pub(super) async fn drain_inbound_publish_acks_until_read_done<W>(
     framed: &mut FramedWrite<W, V5Codec>,
@@ -345,7 +346,6 @@ pub(super) async fn drain_inbound_publish_acks_until_read_done<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let mut dirty = false;
     // Recv Acks concurrently with waiting for read-join (read may still be sending Acks).
     // `None`: the read task has already exited.
     if let Some(read_done) = read_done {
@@ -354,7 +354,7 @@ where
                 biased;
                 msg = control_rx.recv() => match msg {
                     Some(ControlMessage::AcksPending) => {
-                        dirty |= pending_acks.feed(framed, None)? > 0;
+                        pending_acks.feed(framed, None)?;
                         flush_if_buffer_large(framed, flush_abort).await?;
                     }
                     Some(message) => targets.apply_at_end(message, disconnect_reason),
@@ -369,10 +369,6 @@ where
     // path does not wait for room in the channel).
     while let Ok(message) = control_rx.try_recv() {
         targets.apply_at_end(message, disconnect_reason);
-    }
-    dirty |= pending_acks.feed(framed, None)? > 0;
-    if dirty {
-        flush_writes(framed, flush_abort).await?;
     }
     Ok(())
 }
@@ -886,8 +882,9 @@ where
     flush_writes(framed, flush_abort).await
 }
 
-/// Feeds the connection's last DISCONNECT after what is buffered, closing the PUBACK queue
-/// first: from then on [`PendingAcks::is_closed`] says it is in the buffer.
+/// Feeds the connection's last DISCONNECT after what is buffered and after the queued PUBACKs,
+/// closing the PUBACK queue first: from then on [`PendingAcks::is_closed`] says it is in the
+/// buffer.
 async fn feed_last_disconnect<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     reason: DisconnectReason,
@@ -898,6 +895,9 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     flush_before_feed(framed, flush_abort).await?;
+    // The application has the messages these acknowledge ([MQTT-4.3.2-4]); without them the
+    // broker delivers them again on a resumed session.
+    pending_acks.feed(framed, None)?;
     pending_acks.close();
     feed_packet(framed, Packet::Disconnect(Disconnect::new(reason))).await
 }
