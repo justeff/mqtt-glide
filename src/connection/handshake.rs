@@ -322,19 +322,6 @@ pub(crate) fn resolve_tls_mode(options: &ConnectOptions) -> TlsMode {
     }
 }
 
-/// Auth path: invalidate credentials (and the authenticator's material) on broker rejection only.
-pub(crate) async fn on_auth_failure(
-    credentials: &crate::client::SharedCredentials,
-    authenticator: Option<&crate::auth::SharedAuthenticator>,
-    limit: Duration,
-    outcome: ConnectionOutcome,
-) -> ConnectionOutcome {
-    if matches!(&outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized { .. })) {
-        invalidate_rejected(credentials, authenticator, limit).await;
-    }
-    outcome
-}
-
 /// Drops the credentials and authenticator material the broker refused, waiting for each hook
 /// at most `limit`: one that hangs must not stop the reconnects.
 pub(crate) async fn invalidate_rejected(
@@ -741,42 +728,6 @@ mod tests {
         let plain = BrokerUrl::parse("mqtt://broker.example").expect("valid");
         let options = ConnectOptions::new(plain);
         assert_eq!(resolve_tls_mode(&options), TlsMode::PlainTcp);
-    }
-
-    /// `CredentialsProvider::invalidate` runs on a broker's NotAuthorized only, not when the
-    /// provider itself failed (a transient upstream error).
-    #[rstest]
-    #[case::refused(AuthError::not_authorized(), 1)]
-    #[case::provider_failed(AuthError::Provider("token endpoint down".into()), 0)]
-    #[tokio::test]
-    async fn only_a_refusal_invalidates_the_credentials(#[case] error: AuthError, #[case] expected: usize) {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use crate::client::{CredentialsProvider, SharedCredentials};
-
-        struct CountingCreds {
-            invalidations: Arc<AtomicUsize>,
-        }
-
-        impl CredentialsProvider for CountingCreds {
-            async fn credentials(&self) -> Result<(String, Password), AuthError> {
-                Ok(("user".into(), Password::from("pass")))
-            }
-
-            async fn invalidate(&self) {
-                self.invalidations.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let invalidations = Arc::new(AtomicUsize::new(0));
-        let shared = SharedCredentials::new(CountingCreds {
-            invalidations: Arc::clone(&invalidations),
-        });
-        let outcome = ConnectionOutcome::Auth(error);
-        let returned = on_auth_failure(&shared, None, Duration::from_secs(5), outcome.clone()).await;
-        assert_eq!(returned, outcome);
-        assert_eq!(invalidations.load(Ordering::SeqCst), expected);
     }
 
     /// A Will whose Payload Format Indicator promises UTF-8 must carry UTF-8: a broker may

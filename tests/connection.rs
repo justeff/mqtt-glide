@@ -156,9 +156,9 @@ impl mqtt_glide::CredentialsProvider for LatchedInvalidate {
     }
 }
 
-/// Auth failure on an active session with a retrying policy: the command channel must be
-/// replenished before the (possibly slow) credential invalidation runs, and invalidation
-/// must happen exactly once.
+/// Auth failure on an active session with a retrying policy: the command channel takes
+/// application work while the (possibly slow) credential invalidation runs, `Disconnected`
+/// comes once it is done, and invalidation happens exactly once.
 #[tokio::test]
 async fn auth_failure_reconnect_replenishes_channel_before_invalidate() {
     let second_connect = Arc::new(tokio::sync::Notify::new());
@@ -190,6 +190,22 @@ async fn auth_failure_reconnect_replenishes_channel_before_invalidate() {
     let (tx, _rx) = mpsc::channel(4);
     let mut started = TestClient::spawn(options, creds, policy, tx);
 
+    wait_until(
+        Duration::from_secs(5),
+        || invalidate_started.load(Ordering::SeqCst) > 0,
+        "invalidate start",
+    )
+    .await;
+
+    // While the credentials provider is refreshing, the command channel must accept
+    // application work (not ClientError::Stopped).
+    let queued = started.client.try_start_publish(Publish::new("invalidate/order", "x"));
+    assert!(
+        queued.is_ok(),
+        "command channel must stay open during invalidation, got {queued:?}"
+    );
+
+    release.notify_one();
     let disconnected = wait_for_phase(&mut started.phase, Duration::from_secs(5), |event| {
         matches!(event, SessionPhase::Disconnected(_))
     })
@@ -198,23 +214,6 @@ async fn auth_failure_reconnect_replenishes_channel_before_invalidate() {
         disconnected,
         SessionPhase::Disconnected(ConnectionOutcome::Auth(AuthError::NotAuthorized { .. }))
     ));
-
-    wait_until(
-        Duration::from_secs(5),
-        || invalidate_started.load(Ordering::SeqCst) > 0,
-        "invalidate start",
-    )
-    .await;
-
-    // While the credentials provider is refreshing, the replenished command channel must
-    // accept application work (not ClientError::Stopped).
-    let queued = started.client.try_start_publish(Publish::new("invalidate/order", "x"));
-    assert!(
-        queued.is_ok(),
-        "command channel must stay open during invalidation, got {queued:?}"
-    );
-
-    release.notify_one();
 
     timeout(Duration::from_secs(5), second_connect.notified())
         .await

@@ -13,7 +13,7 @@ use tokio::time::timeout_at;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_util::codec::{FramedRead, FramedWrite};
 
-use super::handshake::{ConnectCredentials, SessionParams, apply_connack, build_connect, on_auth_failure};
+use super::handshake::{ConnectCredentials, SessionParams, apply_connack, build_connect};
 use super::redirect::ServerRedirect;
 use super::subscriptions::refuse_packet;
 use crate::auth::check_auth_data;
@@ -132,7 +132,6 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let authenticator = options.authenticator.as_ref();
-    let auth_failed = |outcome| on_auth_failure(credentials, authenticator, options.connect_timeout, outcome);
 
     // Every step is bounded by the connect budget: a credentials provider that hangs, or a
     // broker that stops reading while CONNECT or AUTH does not fit the socket buffer, would
@@ -140,12 +139,12 @@ where
     let (username, password) = match within_connect(deadline, options, "credentials", credentials.credentials()).await?
     {
         Ok(pair) => pair,
-        Err(error) => return Err(auth_failed(ConnectionOutcome::Auth(error)).await),
+        Err(error) => return Err(ConnectionOutcome::Auth(error)),
     };
 
     let connect_credentials = ConnectCredentials { username, password };
     if let Err(error) = connect_credentials.check() {
-        return Err(auth_failed(ConnectionOutcome::Auth(error)).await);
+        return Err(ConnectionOutcome::Auth(error));
     }
     let mut connect = build_connect(options, client_id, &connect_credentials);
     let session_expiry = connect.session_expiry_interval;
@@ -154,13 +153,13 @@ where
             match within_connect(deadline, options, "enhanced authentication", authenticator.start()).await? {
                 Ok((exchange, data)) => {
                     if let Err(error) = check_auth_data(&data) {
-                        return Err(auth_failed(ConnectionOutcome::Auth(error)).await);
+                        return Err(ConnectionOutcome::Auth(error));
                     }
                     connect.auth_method = Some(authenticator.method().clone());
                     connect.auth_data = data;
                     Some(exchange)
                 }
-                Err(error) => return Err(auth_failed(ConnectionOutcome::Auth(error)).await),
+                Err(error) => return Err(ConnectionOutcome::Auth(error)),
             }
         }
         None => None,
@@ -221,11 +220,10 @@ where
         let data = match answered.and_then(|data| check_auth_data(&data).map(|()| data)) {
             Ok(data) => data,
             Err(error) => {
-                // The DISCONNECT first: invalidating may take up to `connect_timeout`.
                 let outcome = ConnectionOutcome::Auth(error);
-                let outcome =
-                    refuse_after_connect(progress, framed_write, DisconnectReason::UnspecifiedError, outcome).await;
-                return Err(auth_failed(outcome).await);
+                return Err(
+                    refuse_after_connect(progress, framed_write, DisconnectReason::UnspecifiedError, outcome).await,
+                );
             }
         };
         // [MQTT-4.12.0-3] Continue authentication, [MQTT-4.12.0-5] with the CONNECT's method.
@@ -252,7 +250,7 @@ where
             // The broker refused the CONNECT; it closes the connection, nothing more is owed.
             progress.disconnect_owed = false;
             progress.redirect = ServerRedirect::from_connack(&ack);
-            return Err(auth_failed(outcome).await);
+            return Err(outcome);
         }
     };
     // No session can be present for a CONNECT without Client Identifier, which starts a new one
@@ -279,9 +277,9 @@ where
         .await?
         {
             let outcome = ConnectionOutcome::Auth(error);
-            let outcome =
-                refuse_after_connect(progress, framed_write, DisconnectReason::UnspecifiedError, outcome).await;
-            return Err(auth_failed(outcome).await);
+            return Err(
+                refuse_after_connect(progress, framed_write, DisconnectReason::UnspecifiedError, outcome).await,
+            );
         }
     } else if ack.auth_method.is_some() || ack.auth_data.is_some() {
         // [MQTT-4.12.0-6] Without a method in CONNECT the broker must not name one, and data

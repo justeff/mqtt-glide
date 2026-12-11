@@ -881,11 +881,6 @@ impl<H: InboundSink> Connection<H> {
         drop(link_up);
         self.channels.stats.outbound_window(0, 0);
         self.count_broker_refusal(&outcome, broker_reason);
-        // The broker refused the client after its CONNACK (DISCONNECT 0x87) while subscriptions
-        // were being restored: the cached credentials go, as in a running session.
-        if !announced && matches!(outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized { .. })) {
-            self.invalidate_auth().await;
-        }
         self.finish_session_or_redirect(outcome, announced, redirect).await
     }
 
@@ -1020,33 +1015,19 @@ impl<H: InboundSink> Connection<H> {
         };
         self.count_session_end(&outcome, from_active_session);
         self.redirects_in_row = 0;
+        // The broker refused the client, in its CONNACK, its enhanced authentication or a
+        // DISCONNECT: the cached credentials are gone once `Disconnected` reports it, so a
+        // `connect()` that fails on it, and shuts the driver down, does not cut that short.
+        if matches!(&outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized { .. })) {
+            self.invalidate_auth().await;
+        }
         self.notify_disconnected(outcome.clone());
-
-        let invalidate_credentials =
-            matches!(&outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized { .. })) && from_active_session;
 
         match &outcome {
             // A shutdown (requested, or cancelled before it could drain) ends the driver as asked.
             ConnectionOutcome::Shutdown(_) => SessionDisposition::Stop(Ok(())),
             ConnectionOutcome::Fatal(_) => SessionDisposition::Stop(Err(outcome)),
-            ConnectionOutcome::Auth(_) => match self.reconnect_delay(&outcome, session_lasted) {
-                None => {
-                    if invalidate_credentials {
-                        self.invalidate_auth().await;
-                    }
-                    SessionDisposition::Stop(Err(outcome))
-                }
-                Some(delay) => {
-                    let disposition = self.backoff_then_retry(delay).await;
-                    // Runs on every disposition, including a backoff cancelled by shutdown,
-                    // so a rejected credential is never kept cached.
-                    if invalidate_credentials {
-                        self.invalidate_auth().await;
-                    }
-                    disposition
-                }
-            },
-            ConnectionOutcome::Transport(_) | ConnectionOutcome::Protocol(_) => {
+            ConnectionOutcome::Auth(_) | ConnectionOutcome::Transport(_) | ConnectionOutcome::Protocol(_) => {
                 match self.reconnect_delay(&outcome, session_lasted) {
                     None => SessionDisposition::Stop(Err(outcome)),
                     Some(delay) => self.backoff_then_retry(delay).await,
