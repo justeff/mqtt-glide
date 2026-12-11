@@ -45,11 +45,9 @@ pub(crate) enum ReadOutcome {
 /// Session tokens and generation for the read task.
 #[derive(Debug, Clone)]
 pub(crate) struct ReadSession {
-    /// Session cancel (peer close / supervisor).
+    /// Stops the read task: the supervisor when the session ends, the write task once a
+    /// shutdown drain is done.
     pub cancel: StopSignal,
-    /// Graceful stop: cancelled by the write task once a shutdown drain is done; cuts off
-    /// further `framed.next()`.
-    pub stop: StopSignal,
     /// Connection generation for stale PUBACK discard.
     pub generation: Generation,
     /// Set while the read task is blocked on a full handoff — keepalive watchdog must not fire.
@@ -82,8 +80,9 @@ pub(crate) struct ReadSession {
 /// short burst (`now_or_never`) before awaiting the next socket read — fewer task wakeups under
 /// pipelined load.
 ///
-/// On graceful shutdown, [`ReadSession::stop`] cuts off further `framed.next()`;
-/// packets not yet accepted into the handoff are discarded and never PUBACKed.
+/// On graceful shutdown, the write task cancels [`ReadSession::cancel`] once its drain is done,
+/// which cuts off further `framed.next()`; packets not yet accepted into the handoff are
+/// discarded and never PUBACKed.
 ///
 /// `read_done` is dropped when this task returns (or is dropped), so the write task can
 /// finish its PUBACK drain before sending DISCONNECT.
@@ -147,7 +146,6 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let cancel = session.cancel;
-    let stop = session.stop;
     let generation = session.generation;
     let read_burst = io_batch(false);
     let handoff_stalled = session.handoff_stalled;
@@ -163,8 +161,7 @@ where
     };
     // Created once, not per iteration.
     let cancel_wait = cancel.cancelled();
-    let stop_wait = stop.cancelled();
-    tokio::pin!(cancel_wait, stop_wait);
+    tokio::pin!(cancel_wait);
     // A frame read ahead of a re-authentication timeout, handled before anything else.
     let mut read_ahead = None;
     // PUBACKs of the current burst, handed over together.
@@ -178,9 +175,8 @@ where
         let stub_exit = std::future::pending::<Option<()>>();
 
         tokio::select! {
-            // Session cancel or graceful-shutdown notify — stop consuming the read half.
+            // Session end or shutdown drain done: stop consuming the read half.
             () = &mut cancel_wait => return ReadOutcome::Cancelled,
-            () = &mut stop_wait => return ReadOutcome::Cancelled,
             event = next_reauth_event(reauth), if reauth.is_some() && read_ahead.is_none() => {
                 if let Some(state) = reauth.as_mut() {
                     // The broker's answer may have arrived while the timer ran out: read what
@@ -251,7 +247,6 @@ where
                                 control_tx,
                                 acks,
                                 &cancel,
-                                &stop,
                                 &handoff_stalled,
                                 &inbound_activity,
                             )
@@ -280,7 +275,7 @@ where
                         }
                     }
 
-                    if cancel.is_cancelled() || stop.is_cancelled() {
+                    if cancel.is_cancelled() {
                         let _ = send_publish_acks(control_tx, &mut publish_acks, generation).await;
                         return ReadOutcome::Cancelled;
                     }
@@ -530,7 +525,6 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
     control_tx: &mpsc::Sender<ControlMessage>,
     acks: &mut AcksOut<W>,
     cancel: &StopSignal,
-    stop: &StopSignal,
     handoff_stalled: &HandoffStall,
     inbound_activity: &AtomicBool,
 ) -> Option<ReadOutcome> {
@@ -569,7 +563,6 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
             acks,
             stats,
             cancel,
-            stop,
             handoff_stalled,
             inbound_activity,
         )
@@ -693,7 +686,6 @@ async fn accept_publish_preferring_completed_push<H: InboundSink, W: AsyncWrite 
     acks: &mut AcksOut<W>,
     stats: &crate::stats::Stats,
     cancel: &StopSignal,
-    stop: &StopSignal,
     handoff_stalled: &HandoffStall,
     inbound_activity: &AtomicBool,
 ) -> PublishAccept {
@@ -714,7 +706,6 @@ async fn accept_publish_preferring_completed_push<H: InboundSink, W: AsyncWrite 
                     Err(_) => PublishAccept::Closed,
                 },
                 _ = cancel.cancelled() => PublishAccept::CutOff,
-                _ = stop.cancelled() => PublishAccept::CutOff,
             };
             if matches!(outcome, PublishAccept::Accepted) {
                 inbound_activity.store(true, Ordering::Release);
@@ -988,7 +979,6 @@ mod tests {
     #[tokio::test]
     async fn completed_handoff_wins_over_precancelled_shutdown_notify() {
         let (tx, rx) = flume::bounded::<InboundMessage>(1);
-        let cancel = StopSignal::new();
         let shutdown_notify = StopSignal::new();
         shutdown_notify.cancel();
         let stalled = super::HandoffStall::default();
@@ -1000,7 +990,6 @@ mod tests {
             &mpsc::channel(8).0,
             &mut no_acks(),
             &crate::stats::Stats::default(),
-            &cancel,
             &shutdown_notify,
             &stalled,
             &activity,
@@ -1018,14 +1007,12 @@ mod tests {
     async fn cutoff_wins_while_handoff_send_is_pending() {
         let (tx, _rx) = flume::bounded::<InboundMessage>(1);
         tx.try_send(sample_publish(b"fill")).expect("fill");
-        let cancel = StopSignal::new();
         let shutdown_notify = StopSignal::new();
         let stalled = std::sync::Arc::new(super::HandoffStall::default());
         let activity = std::sync::Arc::new(AtomicBool::new(false));
 
         let push = tokio::spawn({
             let tx = tx.clone();
-            let cancel = cancel.clone();
             let shutdown_notify = shutdown_notify.clone();
             let stalled = std::sync::Arc::clone(&stalled);
             let activity = std::sync::Arc::clone(&activity);
@@ -1036,7 +1023,6 @@ mod tests {
                     &mpsc::channel(8).0,
                     &mut no_acks(),
                     &crate::stats::Stats::default(),
-                    &cancel,
                     &shutdown_notify,
                     &stalled,
                     &activity,
@@ -1065,14 +1051,12 @@ mod tests {
     async fn stalled_accept_sets_inbound_activity_catchup_grace() {
         let (tx, rx) = flume::bounded::<InboundMessage>(1);
         tx.try_send(sample_publish(b"fill")).expect("fill");
-        let cancel = StopSignal::new();
         let shutdown_notify = StopSignal::new();
         let stalled = std::sync::Arc::new(super::HandoffStall::default());
         let activity = std::sync::Arc::new(AtomicBool::new(false));
 
         let push = tokio::spawn({
             let tx = tx.clone();
-            let cancel = cancel.clone();
             let shutdown_notify = shutdown_notify.clone();
             let stalled = std::sync::Arc::clone(&stalled);
             let activity = std::sync::Arc::clone(&activity);
@@ -1083,7 +1067,6 @@ mod tests {
                     &mpsc::channel(8).0,
                     &mut no_acks(),
                     &crate::stats::Stats::default(),
-                    &cancel,
                     &shutdown_notify,
                     &stalled,
                     &activity,
@@ -1165,7 +1148,6 @@ mod tests {
             &control_tx,
             &mut acks,
             &crate::stats::Stats::default(),
-            &StopSignal::new(),
             &StopSignal::new(),
             &super::HandoffStall::default(),
             &AtomicBool::new(false),

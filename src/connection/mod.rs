@@ -726,11 +726,10 @@ impl<H: InboundSink> Connection<H> {
 
         // Not tied to the driver cancel: `MqttClient::shutdown` cancels that too, but an
         // active session must stay up to drain. The write task sees `shutdown_notify`, drains
-        // (bounded by the graceful budget) and only then stops the read task via `read_stop`;
-        // the supervisor cancels the rest.
+        // (bounded by the graceful budget) and only then stops the read task with
+        // `read_cancel`; the supervisor cancels the rest.
         let read_cancel = StopSignal::new();
         let write_cancel = StopSignal::new();
-        let read_stop = StopSignal::new();
 
         let control_tx = self.channels.control_tx.clone();
         let handoff = self.channels.handoff.clone();
@@ -772,7 +771,6 @@ impl<H: InboundSink> Connection<H> {
         let read_handle = tokio::spawn(read::run(
             read::ReadSession {
                 cancel: read_cancel.clone(),
-                stop: read_stop.clone(),
                 generation,
                 handoff_stalled: Arc::clone(&handoff_stalled),
                 inbound_activity: Arc::clone(&inbound_activity),
@@ -820,7 +818,7 @@ impl<H: InboundSink> Connection<H> {
             bench_inbound_publish_ack_counter: self.options.bench_inbound_publish_ack_counter.clone(),
             session_carry: Some(Arc::clone(&self.session_carry)),
             resumable: !self.options.clean_start && session_expiry != 0,
-            read_stop,
+            read_stop: read_cancel.clone(),
             outbound_topic_aliases,
             subscription_identifiers_available,
             filter_support,
