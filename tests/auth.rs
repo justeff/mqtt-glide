@@ -457,3 +457,92 @@ async fn reauthentication_with_unbounded_timeouts() {
     round_trip(&client, &mut rx, "after").await;
     assert_eq!(broker.connect_count(), 1);
 }
+
+/// Calls `shutdown()` while the CONNACK is processed: from `finish` of the exchange.
+struct ShutdownInFinish {
+    client: Arc<std::sync::OnceLock<MqttClient>>,
+    requested: Arc<AtomicBool>,
+}
+
+struct ShutdownExchange {
+    client: Arc<std::sync::OnceLock<MqttClient>>,
+    requested: Arc<AtomicBool>,
+}
+
+impl Authenticator for ShutdownInFinish {
+    type Exchange = ShutdownExchange;
+    fn method(&self) -> &str {
+        METHOD
+    }
+    async fn start(&self) -> Result<(ShutdownExchange, Option<Bytes>), AuthError> {
+        let exchange = ShutdownExchange {
+            client: Arc::clone(&self.client),
+            requested: Arc::clone(&self.requested),
+        };
+        Ok((exchange, None))
+    }
+}
+
+impl AuthExchange for ShutdownExchange {
+    async fn respond(&mut self, _challenge: Option<Bytes>) -> Result<Option<Bytes>, AuthError> {
+        Ok(None)
+    }
+    async fn finish(&mut self, _data: Option<Bytes>) -> Result<(), AuthError> {
+        use futures_util::FutureExt;
+        self.requested.store(true, Ordering::SeqCst);
+        if let Some(client) = self.client.get() {
+            let _ = client.shutdown().now_or_never();
+        }
+        Ok(())
+    }
+}
+
+/// Notes a Connected that comes after `shutdown()` was asked for.
+struct ConnectedAfterShutdown {
+    requested: Arc<AtomicBool>,
+    seen: Arc<AtomicBool>,
+}
+
+impl mqtt_glide::LifecycleHook for ConnectedAfterShutdown {
+    fn on_lifecycle(&self, phase: &mqtt_glide::SessionPhase) {
+        if matches!(phase, mqtt_glide::SessionPhase::Connected { .. }) && self.requested.load(Ordering::SeqCst) {
+            self.seen.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// `shutdown()` that races the CONNACK ends the session without announcing it as Connected.
+#[tokio::test]
+async fn shutdown_racing_the_connack_announces_no_session() {
+    let broker = TestBroker::start().await.expect("broker");
+    broker.enhanced_auth(METHOD, |_| AuthStep::Accept(None));
+    let shared = Arc::new(std::sync::OnceLock::new());
+    let requested = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(AtomicBool::new(false));
+    let options = mqtt_glide::ConnectOptions::new(mqtt_glide::BrokerUrl::parse(&broker.url()).expect("url"))
+        .authenticator(ShutdownInFinish {
+            client: Arc::clone(&shared),
+            requested: Arc::clone(&requested),
+        });
+    let (tx, _rx) = mpsc::channel::<InboundMessage>(4);
+    let (client, connection, _phase) = mqtt_glide::connect(
+        options,
+        mqtt_glide::StaticCredentials::new("u", "p"),
+        mqtt_glide::NoReconnect,
+        tx,
+        ConnectedAfterShutdown {
+            requested: Arc::clone(&requested),
+            seen: Arc::clone(&seen),
+        },
+    )
+    .expect("wiring");
+    let _ = shared.set(client);
+    let _ = tokio::time::timeout(WAIT, connection.run())
+        .await
+        .expect("driver stops");
+    assert!(requested.load(Ordering::SeqCst), "the exchange finished");
+    assert!(
+        !seen.load(Ordering::SeqCst),
+        "Connected announced after shutdown() was requested"
+    );
+}

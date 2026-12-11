@@ -598,7 +598,7 @@ impl<H: InboundSink> Connection<H> {
             () = self.cancel.cancelled() => None,
         };
         let session = match established {
-            Some(Ok(session)) => {
+            Some(Ok(session)) if !self.cancel.is_cancelled() => {
                 self.adopt_assigned_client_id(&session);
                 session
             }
@@ -619,10 +619,10 @@ impl<H: InboundSink> Connection<H> {
                 drop((framed_read, framed_write));
                 return self.finish_session_or_redirect(outcome, false, progress.redirect).await;
             }
-            None => {
-                // `shutdown()` after the CONNECT went out: the broker may have accepted it
-                // already, and a dropped connection would make it publish the Will. DISCONNECT
-                // may precede the CONNACK ([MQTT-3.1.2-30]).
+            // `shutdown()` after the CONNECT went out, or as its CONNACK came: the broker may have
+            // accepted it, and a dropped connection would make it publish the Will. DISCONNECT
+            // may precede the CONNACK ([MQTT-3.1.2-30]).
+            None | Some(Ok(_)) => {
                 if progress.disconnect_owed {
                     self.disconnect_normally(&mut framed_write).await;
                 }
@@ -766,14 +766,6 @@ impl<H: InboundSink> Connection<H> {
             let announced = self.announce(session);
             (None, None, announced)
         };
-        if self.cancel.is_cancelled() {
-            // `shutdown()` raced the CONNACK: the session is up, so end it with a Normal
-            // Disconnection, or the broker publishes the Will.
-            self.disconnect_normally(&mut framed_write).await;
-            return self
-                .finish_session(ConnectionOutcome::Shutdown(ShutdownError::Cancelled))
-                .await;
-        }
 
         // Read-join before DISCONNECT: write waits for this oneshot (fired when read drops).
         let (read_done_tx, read_done_rx) = tokio::sync::oneshot::channel();
