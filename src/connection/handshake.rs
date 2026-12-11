@@ -162,13 +162,15 @@ pub(crate) fn validate_will_message(will: &WillMessage) -> Result<(), crate::Err
     if matches!(will.qos, QoS::ExactlyOnce) {
         return Err("Will QoS 2 is not supported".into());
     }
-    if let Some(reason) = topic_name_invalid_reason(will.topic.as_ref()) {
-        return Err(detail!("will topic: {reason}"));
+    if let Some(problem) = crate::codec::topic_name_problem(&will.topic) {
+        return Err(detail!("will topic {problem}"));
     }
-    if let Some(response_topic) = will.response_topic.as_ref()
-        && let Some(reason) = topic_name_invalid_reason(response_topic.as_ref())
+    if let Some(problem) = will
+        .response_topic
+        .as_deref()
+        .and_then(crate::codec::topic_name_problem)
     {
-        return Err(detail!("will response_topic: {reason}"));
+        return Err(detail!("will response_topic {problem}"));
     }
     // Everything else the encoder would refuse on every attempt, so a reconnect policy would
     // retry forever: UTF-8 strings without U+0000 ([MQTT-1.5.4-2]) and two-byte lengths (§1.5).
@@ -181,9 +183,7 @@ pub(crate) fn validate_will_message(will: &WillMessage) -> Result<(), crate::Err
     }
     for (field, value) in strings {
         if crate::codec::utf8_disallowed(value) {
-            return Err(detail!(
-                "{field} must not contain U+0000, control characters or non-characters"
-            ));
+            return Err(detail!("{field} {}", crate::codec::DISALLOWED_CHARACTERS));
         }
         if value.len() > MAX_TWO_BYTE_LENGTH {
             return Err(detail!("{field} is longer than 65535 bytes"));
@@ -222,19 +222,6 @@ const CONNECT_WITHOUT_WILL_MAX: usize = 327_718;
 /// The longest Will a CONNECT carries whatever the credentials, within the Remaining Length
 /// limit (§1.5.5).
 const MAX_WILL_LEN: usize = crate::codec::MAX_VARIABLE_LENGTH as usize - CONNECT_WITHOUT_WILL_MAX;
-
-/// Topic Name rules for Will Topic / Will Response Topic (mirrors outbound PUBLISH checks).
-pub(crate) fn topic_name_invalid_reason(topic: &str) -> Option<&'static str> {
-    if topic.is_empty() {
-        Some("topic must not be empty")
-    } else if crate::codec::utf8_disallowed(topic) {
-        Some("topic must not contain U+0000, control characters or non-characters")
-    } else if topic.as_bytes().iter().any(|&b| matches!(b, b'+' | b'#')) {
-        Some("topic must not contain wildcard characters")
-    } else {
-        None
-    }
-}
 
 /// Applies CONNACK properties onto local session parameters.
 pub(crate) fn apply_connack(

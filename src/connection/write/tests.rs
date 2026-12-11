@@ -539,7 +539,14 @@ fn validate_request_accepts_valid_wildcard_filters() {
 #[case::empty("", "publish topic must not be empty")]
 #[case::plus_wildcard("a/+", "publish topic must not contain wildcard characters")]
 #[case::hash_wildcard("a/#", "publish topic must not contain wildcard characters")]
-#[case::embedded_nul("a\0b", "publish topic must not contain U+0000")]
+#[case::embedded_nul(
+    "a\0b",
+    "publish topic must not contain U+0000, control characters or non-characters"
+)]
+#[case::control_character(
+    "a\u{1}b",
+    "publish topic must not contain U+0000, control characters or non-characters"
+)]
 fn finish_publish_encode_error_maps_bad_topic_to_invalid_request(#[case] topic: &str, #[case] expected: &str) {
     use bytes::BytesMut;
 
@@ -558,7 +565,7 @@ fn finish_publish_encode_error_maps_bad_topic_to_invalid_request(#[case] topic: 
     let err = encode_publish(&message, delivery, u32::MAX, &mut buf).expect_err(topic);
     let (reply_tx, reply_ticket) = publish_reply(true);
     let reply_rx = reply_ticket.rx;
-    finish_publish_encode_error(reply_tx, &message, err).expect("session must stay up");
+    finish_publish_encode_error(reply_tx, err).expect("session must stay up");
     let app_err = reply_rx.blocking_recv().expect("reply").expect_err("must reject");
     match app_err {
         ClientError::Invalid(detail) => assert_eq!(detail.message(), expected),

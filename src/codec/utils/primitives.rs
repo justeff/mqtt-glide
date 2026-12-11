@@ -174,6 +174,27 @@ pub(crate) fn topic_name_invalid(topic: &str) -> bool {
     topic.is_empty() || topic_name_bytes_forbidden(topic.as_bytes()) || utf8_disallowed(topic)
 }
 
+/// The problem a refused UTF-8 string has ([`utf8_disallowed`]), for the error that names it.
+pub(crate) const DISALLOWED_CHARACTERS: &str = "must not contain U+0000, control characters or non-characters";
+
+/// Why `topic` cannot be an outbound Topic Name ([`topic_name_invalid`]), if it cannot. The
+/// check is the hot one; only a refused topic is looked at again.
+#[inline]
+pub(crate) fn topic_name_problem(topic: &str) -> Option<&'static str> {
+    topic_name_invalid(topic).then(|| refused_topic_problem(topic))
+}
+
+#[cold]
+fn refused_topic_problem(topic: &str) -> &'static str {
+    if topic.is_empty() {
+        "must not be empty"
+    } else if topic.contains(['+', '#']) {
+        "must not contain wildcard characters"
+    } else {
+        DISALLOWED_CHARACTERS
+    }
+}
+
 /// Whether a User Property's name or value holds a code point §1.5.4 rules out.
 #[inline]
 pub(crate) fn user_property_invalid(property: &crate::codec::v5::UserProperty) -> bool {

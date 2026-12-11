@@ -700,7 +700,13 @@ mod tests {
     fn a_connect_that_cannot_be_encoded_is_an_application_error() {
         use crate::codec::EncodeError;
 
-        for error in [EncodeError::InvalidLength, EncodeError::MalformedPacket] {
+        for error in [
+            EncodeError::InvalidLength,
+            EncodeError::Malformed {
+                field: "client identifier",
+                problem: crate::codec::DISALLOWED_CHARACTERS,
+            },
+        ] {
             assert!(matches!(
                 map_connect_send_error(error),
                 ConnectionOutcome::Fatal(crate::FatalError::InvalidOptions(_))

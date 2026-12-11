@@ -94,8 +94,9 @@ pub enum EncodeError {
     OverMaxPacketSize { size: u32, max: u32 },
     #[error("Invalid length")]
     InvalidLength,
-    #[error("Malformed packet")]
-    MalformedPacket,
+    /// A field breaks an MQTT rule; the packet cannot go out as it is.
+    #[error("Malformed packet: {field} {problem}")]
+    Malformed { field: &'static str, problem: &'static str },
     #[error("Packet id is required")]
     PacketIdRequired,
     #[error("io error, {_0}")]
@@ -113,7 +114,7 @@ impl ToReasonCode for EncodeError {
         match self {
             EncodeError::OverMaxPacketSize { .. } => DisconnectReason::PacketTooLarge,
             EncodeError::InvalidLength => DisconnectReason::MalformedPacket,
-            EncodeError::MalformedPacket => DisconnectReason::MalformedPacket,
+            EncodeError::Malformed { .. } => DisconnectReason::MalformedPacket,
             EncodeError::PacketIdRequired => DisconnectReason::ProtocolError,
             EncodeError::Io(_) => DisconnectReason::UnspecifiedError,
         }

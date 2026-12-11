@@ -32,7 +32,9 @@ pub use publish::{
 };
 pub use types::QoS;
 
-pub(crate) use utils::{MAX_VARIABLE_LENGTH, topic_filter_bytes_invalid, utf8_disallowed};
+pub(crate) use utils::{
+    DISALLOWED_CHARACTERS, MAX_VARIABLE_LENGTH, topic_filter_bytes_invalid, topic_name_problem, utf8_disallowed,
+};
 
 pub(crate) use v5::encode_publish_ack;
 #[cfg_attr(

@@ -14,8 +14,8 @@ use crate::codec::publish::{PublishDelivery, PublishMessage, PublishProperties};
 use crate::codec::types::QoS;
 use crate::codec::types::packet_type;
 use crate::codec::utils::{
-    Encode, MAX_VARIABLE_LENGTH, capped_size_sum, topic_name_invalid, user_property_invalid, utf8_disallowed,
-    write_variable_length,
+    DISALLOWED_CHARACTERS, Encode, MAX_VARIABLE_LENGTH, capped_size_sum, topic_name_problem, user_property_invalid,
+    utf8_disallowed, write_variable_length,
 };
 use crate::codec::v5::property_type as pt;
 
@@ -58,12 +58,18 @@ fn canonical_props_len(props: &PublishProperties, alias: Option<OutboundTopicAli
     if let Some(content_type) = props.content_type.as_ref()
         && utf8_disallowed(content_type)
     {
-        return Err(EncodeError::MalformedPacket);
+        return Err(EncodeError::Malformed {
+            field: "content type",
+            problem: DISALLOWED_CHARACTERS,
+        });
     }
     let mut user_props_len = 0;
     for property in &props.user_properties {
         if user_property_invalid(property) {
-            return Err(EncodeError::MalformedPacket);
+            return Err(EncodeError::Malformed {
+                field: "user property",
+                problem: DISALLOWED_CHARACTERS,
+            });
         }
         // prop type byte + name + value
         user_props_len = capped_size_sum(user_props_len, 1 + property.encoded_size());
@@ -156,26 +162,35 @@ fn publish_wire_plan(
     max_packet_size: u32,
 ) -> Result<PublishWirePlan<'_>, EncodeError> {
     if delivery.qos == QoS::AtMostOnce && (delivery.dup || delivery.packet_id.is_some()) {
-        return Err(EncodeError::MalformedPacket);
+        return Err(EncodeError::Malformed {
+            field: "QoS 0 delivery",
+            problem: "must not set DUP or a packet identifier",
+        });
     }
     if (delivery.qos == QoS::AtLeastOnce || delivery.qos == QoS::ExactlyOnce) && delivery.packet_id.is_none() {
         return Err(EncodeError::PacketIdRequired);
     }
     // Topic Name rules before any wire bytes ([MQTT-3.3.2-2], [MQTT-4.7.0-1], [MQTT-4.7.3-1], [MQTT-4.7.3-2]).
-    if topic_name_invalid(&message.topic) {
-        return Err(EncodeError::MalformedPacket);
+    if let Some(problem) = topic_name_problem(&message.topic) {
+        return Err(EncodeError::Malformed {
+            field: "topic",
+            problem,
+        });
     }
     // Response Topic follows Topic Name rules ([MQTT-3.3.2-13], [MQTT-3.3.2-14]), as the topic above.
     // U+0000, control characters and non-characters in the remaining UTF-8 properties are
     // rejected inside `canonical_props_len` ([MQTT-1.5.4-2], §1.5.4), within its plan-time walk
     // over the properties.
-    if message
+    if let Some(problem) = message
         .properties
         .response_topic
         .as_deref()
-        .is_some_and(topic_name_invalid)
+        .and_then(topic_name_problem)
     {
-        return Err(EncodeError::MalformedPacket);
+        return Err(EncodeError::Malformed {
+            field: "response topic",
+            problem,
+        });
     }
     let body = V5PublishBody {
         message,
@@ -640,7 +655,7 @@ mod tests {
         let mut buf = BytesMut::new();
         assert!(matches!(
             encode_publish(&message, delivery, MAX_PACKET_SIZE, &mut buf),
-            Err(EncodeError::MalformedPacket)
+            Err(EncodeError::Malformed { .. })
         ));
     }
 
@@ -967,8 +982,8 @@ mod tests {
         let mut buf = BytesMut::from(&b"keep"[..]);
         let err = encode_publish(&message, delivery, u32::MAX, &mut buf).expect_err(topic);
         assert!(
-            matches!(err, EncodeError::MalformedPacket),
-            "{topic}: expected MalformedPacket, got {err:?}"
+            matches!(err, EncodeError::Malformed { .. }),
+            "{topic}: expected Malformed, got {err:?}"
         );
         assert_eq!(
             &buf[..],
@@ -999,8 +1014,8 @@ mod tests {
         let mut buf = BytesMut::from(&b"keep"[..]);
         let err = encode_publish(&message, delivery, u32::MAX, &mut buf).expect_err(response_topic);
         assert!(
-            matches!(err, EncodeError::MalformedPacket),
-            "{response_topic}: expected MalformedPacket, got {err:?}"
+            matches!(err, EncodeError::Malformed { .. }),
+            "{response_topic}: expected Malformed, got {err:?}"
         );
         assert_eq!(
             &buf[..],
@@ -1032,7 +1047,7 @@ mod tests {
         };
         let mut buf = BytesMut::from(&b"keep"[..]);
         let err = encode_publish(&message, delivery, u32::MAX, &mut buf).expect_err("nul property");
-        assert!(matches!(err, EncodeError::MalformedPacket), "got {err:?}");
+        assert!(matches!(err, EncodeError::Malformed { .. }), "got {err:?}");
         assert_eq!(
             &buf[..],
             b"keep",

@@ -55,8 +55,8 @@ pub(crate) use channels::{
     PublishTicket, SubscribeReply, UnsubscribeReply, publish_reply,
 };
 pub use handshake::SessionParams;
+pub(crate) use handshake::validate_will_message;
 pub(crate) use handshake::{TlsMode, resolve_tls_mode};
-pub(crate) use handshake::{topic_name_invalid_reason, validate_will_message};
 pub(crate) use io_batch::io_batch;
 pub use lifecycle::{LifecycleHook, NoopLifecycle, SessionPhase};
 pub(crate) use session_policy::{inbound_publish_policy, validate_publish_against_broker_limits};

@@ -396,26 +396,40 @@ impl WireBodyEncode for Connect {
         // ([MQTT-1.5.4-2]), nor the code points a receiver may refuse (§1.5.4). Will Topic and
         // Will Response Topic follow Topic Name rules ([MQTT-3.1.3-11], §3.1.3.2.6); decode
         // enforces the same.
-        if utils::utf8_disallowed(&self.client_id)
-            || self.username.as_deref().is_some_and(utils::utf8_disallowed)
-            || self.auth_method.as_deref().is_some_and(utils::utf8_disallowed)
-            || self.user_properties.iter().any(utils::user_property_invalid)
-        {
-            return Err(EncodeError::MalformedPacket);
+        let disallowed = |field| EncodeError::Malformed {
+            field,
+            problem: utils::DISALLOWED_CHARACTERS,
+        };
+        if utils::utf8_disallowed(&self.client_id) {
+            return Err(disallowed("client identifier"));
+        }
+        if self.username.as_deref().is_some_and(utils::utf8_disallowed) {
+            return Err(disallowed("user name"));
+        }
+        if self.auth_method.as_deref().is_some_and(utils::utf8_disallowed) {
+            return Err(disallowed("authentication method"));
+        }
+        if self.user_properties.iter().any(utils::user_property_invalid) {
+            return Err(disallowed("user property"));
         }
         if let Some(will) = self.will_message.as_ref() {
-            if utils::topic_name_invalid(&will.topic)
-                || will.response_topic.as_deref().is_some_and(utils::topic_name_invalid)
-            {
-                return Err(EncodeError::MalformedPacket);
+            if let Some(problem) = utils::topic_name_problem(&will.topic) {
+                return Err(EncodeError::Malformed {
+                    field: "will topic",
+                    problem,
+                });
             }
-            if let Some(content_type) = will.content_type.as_ref()
-                && utils::utf8_disallowed(content_type)
-            {
-                return Err(EncodeError::MalformedPacket);
+            if let Some(problem) = will.response_topic.as_deref().and_then(utils::topic_name_problem) {
+                return Err(EncodeError::Malformed {
+                    field: "will response topic",
+                    problem,
+                });
+            }
+            if will.content_type.as_deref().is_some_and(utils::utf8_disallowed) {
+                return Err(disallowed("will content type"));
             }
             if will.user_properties.iter().any(utils::user_property_invalid) {
-                return Err(EncodeError::MalformedPacket);
+                return Err(disallowed("will user property"));
             }
         }
 
@@ -603,7 +617,7 @@ mod tests {
         let err = codec
             .encode(Packet::Connect(Box::new(connect)), &mut buf)
             .expect_err(case);
-        assert!(matches!(err, EncodeError::MalformedPacket), "{case}: got {err:?}");
+        assert!(matches!(err, EncodeError::Malformed { .. }), "{case}: got {err:?}");
         assert_eq!(
             &buf[..],
             b"keep",

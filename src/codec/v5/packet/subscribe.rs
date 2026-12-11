@@ -373,7 +373,10 @@ impl WireBodyEncode for Subscribe {
 
         for (filter, opts) in self.topic_filters.iter() {
             if filter.is_empty() {
-                return Err(EncodeError::MalformedPacket);
+                return Err(EncodeError::Malformed {
+                    field: "topic filter",
+                    problem: "must not be empty",
+                });
             }
             filter.encode(buf)?;
             opts.encode(buf)?;
@@ -502,7 +505,10 @@ impl WireBodyEncode for Unsubscribe {
 
         for filter in self.topic_filters.iter() {
             if filter.is_empty() {
-                return Err(EncodeError::MalformedPacket);
+                return Err(EncodeError::Malformed {
+                    field: "topic filter",
+                    problem: "must not be empty",
+                });
             }
             filter.encode(buf)?;
         }

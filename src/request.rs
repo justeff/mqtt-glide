@@ -232,7 +232,7 @@ impl Drop for RequesterInner {
 
 impl Requester {
     pub(crate) async fn subscribe(client: &MqttClient, response_topic: ByteString) -> Result<Self, ClientError> {
-        if crate::connection::topic_name_invalid_reason(&response_topic).is_some() {
+        if crate::codec::topic_name_problem(&response_topic).is_some() {
             return Err(ClientError::Invalid(
                 "response topic must be a non-empty topic name without wildcards or control characters".into(),
             ));

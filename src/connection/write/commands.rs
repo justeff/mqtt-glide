@@ -8,7 +8,7 @@ use tokio_util::codec::FramedWrite;
 
 use crate::ack::PublishResponse;
 use crate::codec::{
-    EncodeError, Packet, PublishDelivery, PublishMessage, QoS, Subscribe, SubscriptionOptions, Unsubscribe, V5Codec,
+    EncodeError, Packet, PublishDelivery, QoS, Subscribe, SubscriptionOptions, Unsubscribe, V5Codec,
     topic_filter_bytes_invalid,
 };
 use crate::connection::io_batch::MAX_IO_BATCH;
@@ -374,7 +374,7 @@ where
         };
         if let Err(error) = feed_publish(framed, &mut publish_waiters.aliases, &publish.message, delivery) {
             publish.reply.unclaim_write();
-            return finish_publish_encode_error(publish.reply, &publish.message, error);
+            return finish_publish_encode_error(publish.reply, error);
         }
         publish_waiters.stats.publish_sent(QoS::AtMostOnce);
         publish.reply.send(Ok(PublishResponse::written()));
@@ -458,7 +458,7 @@ where
     if let Err(error) = feed_publish(framed, &mut publish_waiters.aliases, &publish.message, delivery) {
         inflight.release_publish(packet_id);
         publish.reply.unclaim_write();
-        return finish_publish_encode_error(publish.reply, &publish.message, error);
+        return finish_publish_encode_error(publish.reply, error);
     }
     publish_waiters.stats.publish_sent(QoS::AtLeastOnce);
     publish_waiters.insert_sent(packet_id, publish);
@@ -596,7 +596,7 @@ where
     };
     if let Err(error) = feed_publish(framed, &mut publish_waiters.aliases, &entry.message, delivery) {
         inflight.release_publish(entry.packet_id);
-        return finish_publish_encode_error(entry.reply, &entry.message, error);
+        return finish_publish_encode_error(entry.reply, error);
     }
     publish_waiters.stats.publish_resent();
     publish_waiters.insert_resent(
@@ -866,15 +866,9 @@ where
 
 /// Replies to the publisher: app mistakes → `Invalid` + keep session; I/O → fatal. Releasing the
 /// packet id is the caller's job.
-pub(super) fn finish_publish_encode_error(
-    reply: PublishReply,
-    message: &PublishMessage,
-    error: EncodeError,
-) -> Result<(), WriteOutcome> {
+pub(super) fn finish_publish_encode_error(reply: PublishReply, error: EncodeError) -> Result<(), WriteOutcome> {
     let detail = match error {
-        EncodeError::MalformedPacket => publish_topic_invalid_reason(message.topic.as_ref())
-            .unwrap_or("invalid publish packet fields")
-            .into(),
+        EncodeError::Malformed { field, problem } => detail!("publish {field} {problem}"),
         EncodeError::PacketIdRequired => "publish packet identifier is required for QoS > 0".into(),
         // A string or binary field over 65535 bytes, or a packet over the Remaining Length
         // limit: this publish cannot be sent, the connection is fine (the encoder wrote nothing).
@@ -890,19 +884,6 @@ pub(super) fn finish_publish_encode_error(
     };
     reply.send(Err(ClientError::Invalid(detail)));
     Ok(())
-}
-
-/// Specific `Invalid` text when [`EncodeError::MalformedPacket`] is due to Topic Name rules.
-fn publish_topic_invalid_reason(topic: &str) -> Option<&'static str> {
-    if topic.is_empty() {
-        Some("publish topic must not be empty")
-    } else if topic.as_bytes().contains(&0) {
-        Some("publish topic must not contain U+0000")
-    } else if topic.as_bytes().iter().any(|&b| matches!(b, b'+' | b'#')) {
-        Some("publish topic must not contain wildcard characters")
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
