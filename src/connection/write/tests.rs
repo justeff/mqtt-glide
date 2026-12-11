@@ -3622,43 +3622,62 @@ async fn a_lost_connection_sends_no_parked_publish() {
     assert!(slot.unacked.is_empty(), "nothing to resend");
 }
 
-/// A writer whose flush hangs while the gate is closed.
+/// A writer whose flush hangs while the gate is closed: every flush after [`Self::close`],
+/// only one with bytes to write after [`Self::close_writes`].
 #[derive(Clone, Default)]
-struct FlushGate(Arc<std::sync::Mutex<(bool, Option<std::task::Waker>)>>);
+struct FlushGate(Arc<std::sync::Mutex<Gate>>);
+
+#[derive(Default)]
+struct Gate {
+    writes_closed: bool,
+    flushes_closed: bool,
+    waker: Option<std::task::Waker>,
+}
 
 impl FlushGate {
     fn close(&self) {
-        self.0.lock().expect("gate").0 = true;
+        let mut gate = self.0.lock().expect("gate");
+        gate.writes_closed = true;
+        gate.flushes_closed = true;
+    }
+
+    fn close_writes(&self) {
+        self.0.lock().expect("gate").writes_closed = true;
     }
 
     fn open(&self) {
         let waker = {
             let mut gate = self.0.lock().expect("gate");
-            gate.0 = false;
-            gate.1.take()
+            gate.writes_closed = false;
+            gate.flushes_closed = false;
+            gate.waker.take()
         };
         if let Some(waker) = waker {
             waker.wake();
         }
+    }
+
+    fn poll_gate(&self, closed: impl Fn(&Gate) -> bool, cx: &std::task::Context<'_>) -> std::task::Poll<()> {
+        let mut gate = self.0.lock().expect("gate");
+        if closed(&gate) {
+            gate.waker = Some(cx.waker().clone());
+            return std::task::Poll::Pending;
+        }
+        std::task::Poll::Ready(())
     }
 }
 
 impl AsyncWrite for FlushGate {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::task::Poll::Ready(Ok(buf.len()))
+        self.poll_gate(|gate| gate.writes_closed, cx).map(|()| Ok(buf.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
-        let mut gate = self.0.lock().expect("gate");
-        if gate.0 {
-            gate.1 = Some(cx.waker().clone());
-            return std::task::Poll::Pending;
-        }
-        std::task::Poll::Ready(Ok(()))
+        self.poll_gate(|gate| gate.flushes_closed, cx).map(Ok)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
@@ -3754,6 +3773,46 @@ async fn queued_pubacks_go_out_before_the_last_disconnect_of_a_cancelled_connect
     );
 }
 
+/// A mid-burst flush hangs, the connection is cancelled, then the socket moves before the
+/// write task runs again: the drain takes no further publish into the ended connection.
+#[tokio::test(start_paused = true)]
+async fn a_drain_takes_no_publish_after_its_connection_ended() {
+    let gate = FlushGate::default();
+    let framed = FramedWrite::new(gate.clone(), V5Codec::with_max_packet_size(0));
+    let carry: SessionCarry = Arc::new(std::sync::Mutex::new(Carry::default()));
+    let harness = spawn_write_task(
+        framed,
+        WriteSessionOverrides {
+            inflight_capacity: nonzero!(16u16),
+            session_carry: Some(Arc::clone(&carry)),
+            ..Default::default()
+        },
+    );
+    let publish = |len: usize, reply| ClientCommand::Publish {
+        message: message_of(len),
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        reply,
+    };
+    gate.close();
+    let (r1, _t1) = publish_reply(true);
+    let (r2, _t2) = publish_reply(true);
+    harness.command_tx.send(publish(600 * 1024, r1)).await.expect("p1");
+    harness.command_tx.send(publish(600 * 1024, r2)).await.expect("p2");
+    tokio::time::sleep(Duration::from_millis(100)).await; // mid-burst flush (1.2 MiB) hangs
+    let (r3, _t3) = publish_reply(true);
+    harness.command_tx.send(publish(10, r3)).await.expect("p3");
+    harness.cancel.cancel(); // read task ended, supervisor cancels
+    gate.open(); // the socket moves before the writer is polled
+    let outcome = timeout(Duration::from_secs(2), harness.join)
+        .await
+        .expect("ends")
+        .expect("join");
+    assert_eq!(outcome, WriteOutcome::Cancelled);
+    let slot = carry.lock().expect("test value");
+    assert_eq!(slot.unacked.len(), 2, "only the two written before the cancel");
+}
+
 /// [MQTT-4.3.3-9] The coalescer takes a QoS 2 refusal behind a queued PUBACK and `shutdown()`
 /// cuts the flush in front of it short: the drain still sends the refusal (0x50 is PUBREC).
 #[tokio::test(start_paused = true)]
@@ -3791,4 +3850,143 @@ async fn a_qos2_refusal_survives_a_shutdown_that_cuts_its_flush_short() {
         frames,
         ["PUBLISH", "PUBACK(7)", "80", "DISCONNECT(NormalDisconnection)"]
     );
+}
+
+/// The resend of carried publishes waits in a mid-way flush when the connection ends, and the
+/// socket moves before the resend runs again: what it has not written yet stays for the next
+/// connection instead of going into the one that ended, unacknowledged ones (flushed one by
+/// one) as well as never sent ones (flushed per MiB).
+#[rstest::rstest]
+#[case::unacknowledged(true, 2)]
+#[case::never_sent(false, 1)]
+#[tokio::test(start_paused = true)]
+async fn a_carried_resend_takes_no_publish_after_its_connection_ended(
+    #[case] unacknowledged: bool,
+    #[case] left_over: usize,
+) {
+    let mut tickets = Vec::new();
+    let mut reply = || {
+        let (reply, ticket) = publish_reply(true);
+        tickets.push(ticket);
+        reply
+    };
+    let (unacked, unsent): (Vec<_>, Vec<_>) = if unacknowledged {
+        let unacked = (1..=3u16)
+            .map(|id| CarriedPublish {
+                packet_id: NonZeroU16::new(id).expect("id"),
+                message: message_of(600 * 1024),
+                retain: false,
+                reply: reply(),
+                expiry: None,
+                seq: u64::from(id),
+                refusals: 0,
+            })
+            .collect();
+        (unacked, Vec::new())
+    } else {
+        let unsent = (0..3)
+            .map(|_| PendingOutboundPublish {
+                message: message_of(600 * 1024),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                reply: reply(),
+            })
+            .collect();
+        (Vec::new(), unsent)
+    };
+    let mut publish_waiters = PublishWaiters::with_carry(Some(carry_with(unacked, unsent)), true);
+    let mut inflight = InflightPots::new(nonzero!(16u16));
+    let gate = FlushGate::default();
+    gate.close();
+    let mut framed = FramedWrite::new(gate.clone(), V5Codec::with_max_packet_size(0));
+    let (cancel, shutdown_notify) = (StopSignal::new(), StopSignal::new());
+    let blocked_progress = AtomicU32::new(0);
+    let flush_abort = FlushAbort::Hot {
+        cancel: &cancel,
+        shutdown_notify: &shutdown_notify,
+        stall_limit: None,
+        socket_written: None,
+        blocked_progress: &blocked_progress,
+    };
+    let limits = BrokerPublishLimits {
+        max_qos: QoS::AtLeastOnce,
+        retain_available: true,
+    };
+
+    let (resent, ()) = tokio::join!(
+        resend_carried(&mut framed, &mut inflight, &mut publish_waiters, limits, flush_abort),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await; // a mid-way flush hangs
+            cancel.cancel();
+            gate.open(); // the socket moves before the resend is polled
+        }
+    );
+    assert_eq!(resent, Err(WriteOutcome::Cancelled));
+    assert_eq!(
+        publish_waiters.waiting_for_window(),
+        left_over,
+        "what was not written waits for the next connection"
+    );
+}
+
+/// A burst of PUBACKs frees the window for three large parked publishes; the flush between
+/// them hangs, the connection ends, then the socket moves before the write task runs again:
+/// the third stays parked for the next connection instead of going into the one that ended.
+#[tokio::test(start_paused = true)]
+async fn parked_publishes_stop_once_their_connection_ended() {
+    let gate = FlushGate::default();
+    let framed = FramedWrite::new(gate.clone(), V5Codec::with_max_packet_size(0));
+    let carry: SessionCarry = Arc::new(std::sync::Mutex::new(Carry::default()));
+    let harness = spawn_write_task(
+        framed,
+        WriteSessionOverrides {
+            inflight_capacity: nonzero!(3u16),
+            session_carry: Some(Arc::clone(&carry)),
+            ..Default::default()
+        },
+    );
+    let mut tickets = Vec::new();
+    for len in [10, 10, 10, 600 * 1024, 600 * 1024, 600 * 1024] {
+        let (reply, ticket) = publish_reply(true);
+        tickets.push(ticket);
+        harness
+            .command_tx
+            .send(ClientCommand::Publish {
+                message: message_of(len),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                reply,
+            })
+            .await
+            .expect("publish");
+        if len == 10 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await; // three in flight, three parked
+    gate.close_writes();
+    let acks = [1u16, 2, 3].map(|id| {
+        let ControlMessage::PublishAck { ack, .. } = publish_ack(NonZeroU16::new(id).expect("id")) else {
+            unreachable!()
+        };
+        ack
+    });
+    harness
+        .control_tx
+        .try_send(ControlMessage::PublishAcks {
+            acks: acks.to_vec(),
+            generation: Generation(1),
+        })
+        .expect("acks");
+    tokio::time::sleep(Duration::from_millis(100)).await; // the flush of 1.2 MiB hangs
+    harness.cancel.cancel();
+    gate.open(); // the socket moves before the write task is polled
+    let outcome = timeout(Duration::from_secs(2), harness.join)
+        .await
+        .expect("ends")
+        .expect("join");
+    assert_eq!(outcome, WriteOutcome::Cancelled);
+    let slot = carry.lock().expect("test value");
+    assert_eq!(slot.unacked.len(), 2, "only the two written before the cancel");
+    assert_eq!(slot.unsent.len(), 1, "the third waits for the next connection");
 }

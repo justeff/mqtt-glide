@@ -50,6 +50,15 @@ pub(super) enum FlushAbort<'a> {
     Graceful,
 }
 
+impl FlushAbort<'_> {
+    /// The connection ended while a loop awaited its flush: it takes nothing more into it. Only
+    /// a cancel without a `shutdown()`, whose drain still sends, as [`flush_writes`] puts it first.
+    pub(super) fn connection_ended(self) -> bool {
+        matches!(self, FlushAbort::Hot { cancel, shutdown_notify, .. }
+            if cancel.is_cancelled() && !shutdown_notify.is_cancelled())
+    }
+}
+
 /// Mutable state for [`graceful_disconnect`] (keeps the helper under the arg limit).
 pub(super) struct GracefulDisconnectCtx<'a> {
     pub(super) control_rx: &'a mut ControlReceiver,

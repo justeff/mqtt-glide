@@ -78,7 +78,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With one runtime worker, publishes awaited by many tasks share a write: up to four times the throughput on the mock broker
 - A CONNACK saying the broker lost the session discards the client's session state even when that connection then fails (enhanced authentication's last step, for example): the next connection no longer skips restoring the subscriptions, which lost their messages silently, or resends old publishes into the new session
 - A cancelled `PublishWindow::push` or `wait_one` keeps its publish in the window
-- A publish waiting for the broker's Receive Maximum is no longer sent into a connection being lost when a PUBACK frees its slot: it goes to the next connection as never sent, instead of failing with `Delivery::Unknown` or being resent with DUP
+- Publishes still queued, waiting for the broker's Receive Maximum or never sent on the previous connection when the client notices a connection is lost stay for the next connection as never sent, instead of being written into the lost one and then failing with `Delivery::Unknown` or being resent with DUP
 - A panicking `LifecycleHook` no longer aborts the process; `ClientStats::inbound` no longer counts a refused QoS 2 publish
 - Broker texts in error messages and log lines have their control characters escaped; the proxy credentials are wiped from every buffer
 - `testing`: `TestBroker` and `FaultProxy` follow the spec and real brokers more closely (Retain Handling, the client's Receive Maximum and Maximum Packet Size, the Will on a takeover, closes passed on as they came)

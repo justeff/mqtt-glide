@@ -280,6 +280,11 @@ where
         if fed_publishes >= MAX_IO_BATCH || ctx.publish_waiters.parked_full() {
             break;
         }
+        // The connection may have ended while the drain awaited (a mid-burst flush, the
+        // callers' turn): what is still queued goes to the next one instead of this one.
+        if ctx.flush_abort.connection_ended() {
+            break;
+        }
         match ctx.command_rx.try_recv() {
             Ok(ClientCommand::Publish {
                 message,
@@ -325,13 +330,6 @@ where
                 let_callers_in = false;
                 tokio::task::yield_now().await;
                 ctx.caller_turn.taken(!ctx.command_rx.is_empty());
-                // The connection may have ended during the turn: what came in stays queued for
-                // the next one instead of being written to this one.
-                if let FlushAbort::Hot { cancel, .. } = ctx.flush_abort
-                    && cancel.is_cancelled()
-                {
-                    break;
-                }
             }
             Err(mpsc::error::TryRecvError::Empty) => break,
             Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -418,6 +416,9 @@ where
     while inflight.has_publish_capacity() {
         if framed.write_buffer().len() >= WRITE_BUFFER_HARD_FLUSH_BYTES {
             flush_writes(framed, flush_abort).await?;
+        }
+        if flush_abort.connection_ended() {
+            break;
         }
         if let Some(entry) = publish_waiters.resend_parked.pop_front() {
             resend_unacked(framed, inflight, publish_waiters, entry)?;
@@ -539,6 +540,9 @@ where
                 // A broker with a large Receive Maximum takes many large publishes at once;
                 // flush as `drain_queued_commands` does instead of buffering them all first.
                 flush_if_buffer_large(framed, flush_abort).await?;
+                if flush_abort.connection_ended() {
+                    return Err(WriteOutcome::Cancelled);
+                }
             } else {
                 inflight.hold_publish(entry.packet_id);
                 publish_waiters.resend_parked.push_back(entry);
@@ -548,6 +552,9 @@ where
             // As `send_parked_publishes`: a large window does not buffer all of them first.
             if framed.write_buffer().len() >= WRITE_BUFFER_HARD_FLUSH_BYTES {
                 flush_writes(framed, flush_abort).await?;
+            }
+            if flush_abort.connection_ended() {
+                return Err(WriteOutcome::Cancelled);
             }
             let Some(publish) = unsent.pop_front() else {
                 break;
