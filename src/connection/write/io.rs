@@ -322,18 +322,11 @@ where
                 )?;
                 flush_if_buffer_large(framed, FlushAbort::Graceful).await?;
             }
-            ClientCommand::Subscribe { reply, .. } => {
-                let _ = reply.send(Err(ClientError::ShuttingDown));
-            }
-            ClientCommand::Unsubscribe { reply, .. } => {
-                let _ = reply.send(Err(ClientError::ShuttingDown));
-            }
             #[cfg(test)]
             ClientCommand::InsertPublishWaiter { packet_id, reply } if !reply.is_closed() => {
                 publish_waiters.insert(packet_id, reply);
             }
-            #[allow(unreachable_patterns, reason = "covers Shutdown and test-only commands")]
-            _ => {}
+            other => other.fail(ClientError::ShuttingDown, ClientError::ShuttingDown),
         }
     }
     Ok(())

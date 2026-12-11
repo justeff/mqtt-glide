@@ -304,6 +304,29 @@ pub(crate) enum ClientCommand {
     },
 }
 
+impl ClientCommand {
+    /// Answers a command nothing will send: a publish with `publish`, a subscribe or unsubscribe
+    /// with `request`. Dropped instead, it would hand its caller [`ClientError::Stopped`], which
+    /// reads as a client that is gone.
+    pub(crate) fn fail(self, publish: ClientError, request: ClientError) {
+        match self {
+            Self::Publish { reply, .. } => reply.send(Err(publish)),
+            Self::Subscribe { reply, .. } => {
+                let _ = reply.send(Err(request));
+            }
+            Self::Unsubscribe { reply, .. } => {
+                let _ = reply.send(Err(request));
+            }
+            #[cfg(test)]
+            Self::Noop
+            | Self::Shutdown
+            | Self::InsertPublishWaiter { .. }
+            | Self::InsertSubscribeWaiter { .. }
+            | Self::InsertUnsubscribeWaiter { .. } => {}
+        }
+    }
+}
+
 pub(crate) type ControlSender = mpsc::Sender<ControlMessage>;
 
 pub(crate) type ControlReceiver = mpsc::Receiver<ControlMessage>;
@@ -312,26 +335,13 @@ pub(crate) type CommandSender = mpsc::Sender<ClientCommand>;
 
 pub(crate) type CommandReceiver = mpsc::Receiver<ClientCommand>;
 
-/// Fails what is still queued once nothing will send it: publishes with
-/// [`ClientError::ConnectionLost`], like the unacknowledged ones, and subscribe / unsubscribe
-/// with `refused`. Dropping them instead would hand every caller
-/// [`ClientError::Stopped`], which reads as a client that is gone.
+/// Fails what is still queued once nothing will send it ([`ClientCommand::fail`]): publishes
+/// with [`ClientError::ConnectionLost`], like the unacknowledged ones, and subscribe /
+/// unsubscribe with `refused`.
 pub(crate) fn fail_queued_commands(command_rx: &mut CommandReceiver, refused: &ClientError) {
     command_rx.close();
     while let Ok(command) = command_rx.try_recv() {
-        match command {
-            ClientCommand::Publish { reply, .. } => {
-                reply.send(Err(ClientError::ConnectionLost));
-            }
-            ClientCommand::Subscribe { reply, .. } => {
-                let _ = reply.send(Err(refused.clone()));
-            }
-            ClientCommand::Unsubscribe { reply, .. } => {
-                let _ = reply.send(Err(refused.clone()));
-            }
-            #[allow(unreachable_patterns, reason = "covers test-only commands")]
-            _ => {}
-        }
+        command.fail(ClientError::ConnectionLost, refused.clone());
     }
 }
 

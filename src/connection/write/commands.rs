@@ -154,16 +154,7 @@ fn fail_unsent(cmd: ClientCommand, outcome: &WriteOutcome) {
         WriteOutcome::Shutdown => ClientError::ShuttingDown,
         outcome => app_error_from_write_outcome(outcome),
     };
-    match cmd {
-        ClientCommand::Subscribe { reply, .. } => {
-            let _ = reply.send(Err(error));
-        }
-        ClientCommand::Unsubscribe { reply, .. } => {
-            let _ = reply.send(Err(error));
-        }
-        // `drain_ready_publishes` takes every publish itself; test-only commands have no caller.
-        _ => {}
-    }
+    cmd.fail(error.clone(), error);
 }
 
 /// Handles a command that is not mid-publish-coalesce (direct recv or deferred after drain).
