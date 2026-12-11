@@ -7,10 +7,7 @@ use tokio::sync::mpsc;
 use tokio_util::codec::FramedWrite;
 
 use crate::ack::PublishResponse;
-use crate::codec::{
-    EncodeError, Packet, PublishDelivery, QoS, Subscribe, SubscriptionOptions, Unsubscribe, V5Codec,
-    topic_filter_bytes_invalid,
-};
+use crate::codec::{EncodeError, Packet, PublishDelivery, QoS, Subscribe, SubscriptionOptions, Unsubscribe, V5Codec};
 use crate::connection::io_batch::MAX_IO_BATCH;
 use crate::connection::packet_id::InflightPots;
 use crate::connection::subscriptions::FilterSupport;
@@ -19,7 +16,7 @@ use crate::connection::{
     validate_publish_against_broker_limits,
 };
 use crate::error::ClientError;
-use crate::util::{is_shared_subscription_filter, validate_share_name};
+use crate::util::check_topic_filter;
 
 use super::acks::app_error_from_write_outcome;
 use super::io::{FlushAbort, feed_publish, flush_if_buffer_large, flush_writes, map_encode_error};
@@ -703,7 +700,7 @@ pub(super) fn validate_subscribe_request(filters: &[(ByteString, SubscriptionOpt
         if filter.len() > usize::from(u16::MAX) {
             return Err(ClientError::Invalid("topic filter is longer than 65 535 bytes".into()));
         }
-        validate_filter(filter)?;
+        let share = check_topic_filter(filter).map_err(ClientError::Invalid)?;
         // The broker delivers at most the granted subscription QoS; inbound QoS 2 is not
         // supported and would kill the session on the first matching message.
         if options.qos == QoS::ExactlyOnce {
@@ -711,13 +708,10 @@ pub(super) fn validate_subscribe_request(filters: &[(ByteString, SubscriptionOpt
                 "QoS 2 subscriptions are not supported (use QoS 0 or 1)".into(),
             ));
         }
-        if is_shared_subscription_filter(filter) {
-            validate_shared_subscription_filter(filter)?;
-            if options.no_local {
-                return Err(ClientError::Invalid(
-                    "no_local must not be set on shared subscription filters".into(),
-                ));
-            }
+        if share.is_some() && options.no_local {
+            return Err(ClientError::Invalid(
+                "no_local must not be set on shared subscription filters".into(),
+            ));
         }
     }
     Ok(())
@@ -729,48 +723,11 @@ pub(super) fn validate_unsubscribe_request(filters: &[ByteString]) -> Result<(),
     if filters.is_empty() {
         return Err(ClientError::Invalid("unsubscribe requires at least one filter".into()));
     }
-    filters.iter().try_for_each(|filter| {
-        validate_filter(filter)?;
-        // A malformed shared filter cannot have been subscribed; a broker may treat it as a
-        // Protocol Error.
-        if is_shared_subscription_filter(filter) {
-            validate_shared_subscription_filter(filter)?;
-        }
-        Ok(())
-    })
-}
-
-/// A filter of at least one character that keeps the topic filter rules.
-fn validate_filter(filter: &ByteString) -> Result<(), ClientError> {
-    if filter.is_empty() {
-        return Err(ClientError::Invalid(
-            "topic filter must be at least one character".into(),
-        ));
-    }
-    if topic_filter_bytes_invalid(filter.as_bytes()) || crate::codec::utf8_disallowed(filter) {
-        return Err(ClientError::Invalid(
-            "topic filter does not meet MQTT topic filter rules".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Parses `$share/{ShareName}/{filter}` and validates ShareName + non-empty filter rest.
-fn validate_shared_subscription_filter(filter: &str) -> Result<(), ClientError> {
-    const PREFIX: &str = "$share/";
-    let rest = filter
-        .strip_prefix(PREFIX)
-        .ok_or_else(|| ClientError::Invalid("shared filter must start with $share/".into()))?;
-    let (share_name, topic) = rest
-        .split_once('/')
-        .ok_or_else(|| ClientError::Invalid("shared filter must be $share/{ShareName}/{TopicFilter}".into()))?;
-    validate_share_name(share_name).map_err(|error| ClientError::Invalid(crate::ErrorDetail::from_error(error)))?;
-    if topic.is_empty() {
-        return Err(ClientError::Invalid(
-            "shared filter topic segment must not be empty".into(),
-        ));
-    }
-    Ok(())
+    // A malformed shared filter cannot have been subscribed; a broker may treat it as a
+    // Protocol Error.
+    filters
+        .iter()
+        .try_for_each(|filter| check_topic_filter(filter).map(|_| ()).map_err(ClientError::Invalid))
 }
 
 pub(super) async fn handle_unsubscribe<W>(

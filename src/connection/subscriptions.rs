@@ -18,7 +18,6 @@ use crate::codec::{
     V5Codec,
 };
 use crate::error::ConnectionOutcome;
-use crate::util::is_shared_subscription_filter;
 
 /// Active topic filters + options remembered across reconnects (lives on [`super::Connection`]).
 #[derive(Debug)]
@@ -397,16 +396,11 @@ impl FilterSupport {
     /// SUBSCRIBE as a Protocol Error and may close the connection over it (DISCONNECT 0xA2,
     /// 0x9E).
     pub(crate) fn refusal(self, filter: &str) -> Option<SubscribeAckReason> {
-        let shared = is_shared_subscription_filter(filter);
-        if shared && !self.shared {
+        // `$share/{name}/{filter}`: the name holds no wildcard ([MQTT-4.8.2-2]).
+        let (share, topic) = crate::util::split_shared(filter);
+        if share.is_some() && !self.shared {
             return Some(SubscribeAckReason::SharedSubscriptionNotSupported);
         }
-        // `$share/{name}/{filter}`: the name holds no wildcard ([MQTT-4.8.2-2]).
-        let topic = if shared {
-            filter.splitn(3, '/').nth(2).unwrap_or_default()
-        } else {
-            filter
-        };
         (!self.wildcard && topic.bytes().any(|byte| matches!(byte, b'+' | b'#')))
             .then_some(SubscribeAckReason::WildcardSubscriptionsNotSupported)
     }

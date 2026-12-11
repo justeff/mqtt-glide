@@ -31,6 +31,38 @@ pub fn validate_share_name(name: &str) -> Result<(), ShareNameError> {
     Ok(())
 }
 
+/// Splits a shared subscription filter `$share/{ShareName}/{filter}` (§4.8.2) into its share
+/// name and the filter it subscribes to; any other filter has no share name. Checks nothing.
+pub(crate) fn split_shared(filter: &str) -> (Option<&str>, &str) {
+    match filter.strip_prefix("$share/") {
+        Some(rest) => match rest.split_once('/') {
+            Some((name, topic)) => (Some(name), topic),
+            None => (Some(rest), ""),
+        },
+        None => (None, filter),
+    }
+}
+
+/// The share name of `filter`, or why it cannot be subscribed to: the Topic Filter rules
+/// ([MQTT-4.7.1-1], [MQTT-4.7.1-2], [MQTT-4.7.3-1], §1.5.4) and, for a shared subscription,
+/// [MQTT-4.8.2-1] and [MQTT-4.8.2-2].
+pub(crate) fn check_topic_filter(filter: &str) -> Result<Option<&str>, crate::ErrorDetail> {
+    if filter.is_empty() {
+        return Err("topic filter must be at least one character".into());
+    }
+    if crate::codec::topic_filter_bytes_invalid(filter.as_bytes()) || crate::codec::utf8_disallowed(filter) {
+        return Err("topic filter does not meet MQTT topic filter rules".into());
+    }
+    let (share, topic) = split_shared(filter);
+    if let Some(name) = share {
+        validate_share_name(name).map_err(crate::ErrorDetail::from_error)?;
+        if topic.is_empty() {
+            return Err("shared filter must be $share/{ShareName}/{TopicFilter}".into());
+        }
+    }
+    Ok(share)
+}
+
 /// Builds an MQTT 5 shared-subscription filter string.
 ///
 /// Format: `$share/{group}/{topic}`.

@@ -23,8 +23,7 @@ use crate::codec::{
     SubscribeAck, SubscribeAckReason, UnsubscribeAck, UnsubscribeAckReason, UserProperties, UserProperty, V5Codec,
     WillMessage, encode_publish,
 };
-use crate::codec::{topic_filter_bytes_invalid, utf8_disallowed};
-use crate::util::{topic_matches, validate_share_name};
+use crate::util::topic_matches;
 
 /// The PUBACK a [`TestBroker`] answers a QoS 1 PUBLISH with; see [`TestBroker::ack_publishes`].
 ///
@@ -1017,7 +1016,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                 {
                     let mut state = lock(&shared);
                     for (filter, options) in &subscribe.topic_filters {
-                        if filter_invalid(filter) {
+                        if crate::util::check_topic_filter(filter).is_err() {
                             status.push(SubscribeAckReason::TopicFilterInvalid);
                             continue;
                         }
@@ -1092,7 +1091,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                     let mut status = Vec::new();
                     if let Some(conn) = conn {
                         for filter in &unsubscribe.topic_filters {
-                            if filter_invalid(filter) {
+                            if crate::util::check_topic_filter(filter).is_err() {
                                 status.push(UnsubscribeAckReason::TopicFilterInvalid);
                                 continue;
                             }
@@ -1408,26 +1407,8 @@ fn merge_matches(best: Option<(QoS, bool)>, sub: &Subscription) -> Option<(QoS, 
     }))
 }
 
-/// Whether `filter` breaks the Topic Filter rules (§4.7.1, §4.7.3, §1.5.4) or, for a shared
-/// subscription, those of §4.8.2: answered with 0x8F Topic Filter invalid.
-fn filter_invalid(filter: &str) -> bool {
-    if filter.is_empty() || topic_filter_bytes_invalid(filter.as_bytes()) || utf8_disallowed(filter) {
-        return true;
-    }
-    let Some(shared) = filter.strip_prefix("$share/") else {
-        return false;
-    };
-    shared
-        .split_once('/')
-        .is_none_or(|(share_name, topic)| validate_share_name(share_name).is_err() || topic.is_empty())
-}
-
 /// `$share/<group>/<filter>` → `(Some(group), filter)`; anything else → `(None, filter)`.
 fn split_shared(filter: &ByteString) -> (Option<ByteString>, ByteString) {
-    if let Some(rest) = filter.strip_prefix("$share/")
-        && let Some((group, inner)) = rest.split_once('/')
-    {
-        return (Some(group.into()), inner.into());
-    }
-    (None, filter.clone())
+    let (group, filter) = crate::util::split_shared(filter);
+    (group.map(ByteString::from), ByteString::from(filter))
 }

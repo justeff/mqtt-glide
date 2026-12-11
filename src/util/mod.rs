@@ -10,6 +10,8 @@ pub use broker_url::{BrokerUrl, BrokerUrlError};
 pub use client_id::{ClientId, ClientIdError};
 pub use proxy::HttpProxy;
 pub use shared_filter::{ShareNameError, is_shared_subscription_filter, shared_filter, validate_share_name};
+
+pub(crate) use shared_filter::{check_topic_filter, split_shared};
 pub use topic_match::topic_matches;
 
 use std::time::Duration;

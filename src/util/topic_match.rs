@@ -24,12 +24,9 @@
 /// ```
 pub fn topic_matches(filter: &str, topic: &str) -> bool {
     // A share name with wildcards is no shared subscription ([MQTT-4.8.2-2]).
-    let filter = match filter.strip_prefix("$share/") {
-        Some(rest) => match rest.split_once('/') {
-            Some((group, inner)) if crate::util::validate_share_name(group).is_ok() => inner,
-            _ => return false,
-        },
-        None => filter,
+    let filter = match crate::util::split_shared(filter) {
+        (Some(name), _) if crate::util::validate_share_name(name).is_err() => return false,
+        (_, filter) => filter,
     };
     // An empty topic, or a NUL anywhere, is no topic a broker delivers ([MQTT-4.7.3-1],
     // [MQTT-1.5.4-2]).
