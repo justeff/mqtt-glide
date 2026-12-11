@@ -1,7 +1,6 @@
 //! Application command dispatch: publish / subscribe / unsubscribe.
 
 use bytestring::ByteString;
-use futures_util::SinkExt;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 use tokio_util::codec::FramedWrite;
@@ -790,14 +789,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let ended = |outcome: WriteOutcome| (Some(app_error_from_write_outcome(&outcome)), Err(outcome));
-    if let Err(outcome) = super::io::flush_before_feed(framed, flush_abort).await {
-        // Cut short before it was fed: never sent, as for one still queued.
-        if outcome == WriteOutcome::Shutdown {
-            return (Some(ClientError::ShuttingDown), Err(outcome));
-        }
-        return ended(outcome);
-    }
-    match framed.feed(packet).await {
+    match super::io::buffer_packet(framed, packet) {
         Ok(()) => match flush_writes(framed, flush_abort).await {
             Ok(()) => (None, Ok(())),
             // In the buffer when `shutdown()` cut its flush short: the drain sends it and waits

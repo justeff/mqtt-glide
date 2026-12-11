@@ -144,7 +144,7 @@ where
         if !pending_acks.is_closed()
             && let Some(reason) = owed
         {
-            feed_last_disconnect(framed, reason, flush_abort, pending_acks).await?;
+            feed_last_disconnect(framed, reason, pending_acks)?;
         }
         if pending_acks.is_closed() {
             flush_writes(framed, flush_abort).await?;
@@ -180,7 +180,7 @@ where
                     // or the broker's next challenge would never come and the exchange time out.
                     Some(ControlMessage::Auth(auth)) => send_auth(framed, *auth, flush_abort).await?,
                     // A refused QoS 2 exchange ends here instead of coming back next connection.
-                    Some(ControlMessage::RefuseQos2(packet)) => send_awaited(framed, packet, flush_abort).await?,
+                    Some(ControlMessage::RefuseQos2(packet)) => send_packet(framed, packet, flush_abort).await?,
                     Some(message) => {
                         let frees_slots =
                             matches!(message, ControlMessage::PublishAck { .. } | ControlMessage::PublishAcks { .. });
@@ -239,7 +239,7 @@ where
         )
         .await?;
         // Best-effort DISCONNECT so the broker sees a clean close after PUBACKs.
-        feed_last_disconnect(framed, disconnect_reason, flush_abort, pending_acks).await?;
+        feed_last_disconnect(framed, disconnect_reason, pending_acks)?;
         flush_writes(framed, flush_abort).await?;
         // Then close the transport too, within the same budget: TLS sends its close_notify and
         // WebSocket its Close frame, which brokers and gateways otherwise log as an abrupt end.
@@ -394,7 +394,7 @@ pub(super) async fn send_last_disconnect<W>(
     let last = async {
         if !pending_acks.is_closed() {
             let Some(reason) = reason else { return Ok(()) };
-            feed_last_disconnect(framed, reason, FlushAbort::Graceful, pending_acks).await?;
+            feed_last_disconnect(framed, reason, pending_acks)?;
         }
         flush_writes(framed, FlushAbort::Graceful).await?;
         // As after a drained shutdown: TLS sends its close_notify and WebSocket its Close frame,
@@ -642,8 +642,12 @@ where
     if let Err(outcome) = flush_writes(ctx.framed, ctx.flush_abort).await {
         if outcome == WriteOutcome::Shutdown {
             match deferred {
-                Some(ControlMessage::Auth(outbound)) => buffer_awaited(ctx.framed, Packet::Auth(outbound.auth)),
-                Some(ControlMessage::RefuseQos2(packet)) => buffer_awaited(ctx.framed, packet),
+                Some(ControlMessage::Auth(outbound)) => {
+                    let _ = feed_packet(ctx.framed, Packet::Auth(outbound.auth));
+                }
+                Some(ControlMessage::RefuseQos2(packet)) => {
+                    let _ = feed_packet(ctx.framed, packet);
+                }
                 // A protocol DISCONNECT is owed above; a test PINGREQ is moot.
                 _ => {}
             }
@@ -699,7 +703,7 @@ where
             flush_writes(framed, flush_abort).await.err()
         }
         ControlMessage::Auth(auth) => send_auth(framed, *auth, flush_abort).await.err(),
-        ControlMessage::RefuseQos2(packet) => send_awaited(framed, packet, flush_abort).await.err(),
+        ControlMessage::RefuseQos2(packet) => send_packet(framed, packet, flush_abort).await.err(),
         ControlMessage::FlushWrites => flush_writes(framed, flush_abort).await.err(),
         // Coalesce already completed these ACKs; deferred path is a defensive vacuum.
         ControlMessage::SubscribeAck { .. }
@@ -709,11 +713,21 @@ where
     }
 }
 
-pub(super) async fn feed_packet<W>(framed: &mut FramedWrite<W, V5Codec>, packet: Packet) -> Result<(), WriteOutcome>
-where
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    framed.feed(packet).await.map_err(map_encode_error)
+/// Encodes `packet` into the write buffer, for the caller's flush to send. Not
+/// `FramedWrite::feed`: that flushes inside once the buffer reaches its backpressure boundary,
+/// where no cancel, shutdown or stall limit reaches it.
+pub(super) fn buffer_packet<W>(framed: &mut FramedWrite<W, V5Codec>, packet: Packet) -> Result<(), EncodeError> {
+    use tokio_util::codec::Encoder;
+
+    let mut buffer = std::mem::take(framed.write_buffer_mut());
+    let encoded = framed.encoder_mut().encode(packet, &mut buffer);
+    *framed.write_buffer_mut() = buffer;
+    encoded
+}
+
+/// [`buffer_packet`], a failure ending the connection.
+pub(super) fn feed_packet<W>(framed: &mut FramedWrite<W, V5Codec>, packet: Packet) -> Result<(), WriteOutcome> {
+    buffer_packet(framed, packet).map_err(map_encode_error)
 }
 
 pub(super) async fn flush_writes<W>(
@@ -820,12 +834,11 @@ pub(super) async fn send_packet<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    flush_before_feed(framed, flush_abort).await?;
-    feed_packet(framed, packet).await?;
+    feed_packet(framed, packet)?;
     flush_writes(framed, flush_abort).await
 }
 
-/// [`send_awaited`] for a re-authentication AUTH, noting when it went out.
+/// [`send_packet`] for a re-authentication AUTH, noting when it went out.
 pub(super) async fn send_auth<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     outbound: OutboundAuth,
@@ -837,41 +850,9 @@ where
     let OutboundAuth { auth, written } = outbound;
     // Left in the buffer by `shutdown()` it has not been written: unset, the exchange waits for
     // the broker's answer until the drain ends instead of timing out behind a full socket.
-    send_awaited(framed, Packet::Auth(auth), flush_abort).await?;
+    send_packet(framed, Packet::Auth(auth), flush_abort).await?;
     let _ = written.set(tokio::time::Instant::now());
     Ok(())
-}
-
-/// [`send_packet`] for a packet the broker waits for (an AUTH answer, a QoS 2 refusal): one that
-/// `shutdown()` cuts short stays in the buffer for the drain ([`buffer_awaited`]).
-pub(super) async fn send_awaited<W>(
-    framed: &mut FramedWrite<W, V5Codec>,
-    packet: Packet,
-    flush_abort: FlushAbort<'_>,
-) -> Result<(), WriteOutcome>
-where
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    if let Err(outcome) = flush_before_feed(framed, flush_abort).await {
-        if outcome == WriteOutcome::Shutdown {
-            buffer_awaited(framed, packet);
-        }
-        return Err(outcome);
-    }
-    feed_packet(framed, packet).await?;
-    flush_writes(framed, flush_abort).await
-}
-
-/// Puts a packet the broker waits for into the buffer all the same when `shutdown()` cut its
-/// send short: the drain sends it, or the broker's next AUTH challenge would never come (the
-/// exchange waiting out the drain) and a refused QoS 2 exchange would come back next time.
-fn buffer_awaited<W>(framed: &mut FramedWrite<W, V5Codec>, packet: Packet) {
-    use tokio_util::codec::Encoder;
-
-    let mut bytes = bytes::BytesMut::new();
-    if framed.encoder_mut().encode(packet, &mut bytes).is_ok() {
-        framed.write_buffer_mut().extend_from_slice(&bytes);
-    }
 }
 
 /// Sends the DISCONNECT the read task asked for over a broken packet, the last packet of the
@@ -888,44 +869,26 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     pending_acks.owe_disconnect(reason);
-    feed_last_disconnect(framed, reason, flush_abort, pending_acks).await?;
+    feed_last_disconnect(framed, reason, pending_acks)?;
     flush_writes(framed, flush_abort).await
 }
 
 /// Feeds the connection's last DISCONNECT after what is buffered and after the queued PUBACKs,
 /// closing the PUBACK queue first: from then on [`PendingAcks::is_closed`] says it is in the
 /// buffer.
-async fn feed_last_disconnect<W>(
+fn feed_last_disconnect<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     reason: DisconnectReason,
-    flush_abort: FlushAbort<'_>,
     pending_acks: &PendingAcks,
 ) -> Result<(), WriteOutcome>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    flush_before_feed(framed, flush_abort).await?;
     // The application has the messages these acknowledge ([MQTT-4.3.2-4]); without them the
     // broker delivers them again on a resumed session.
     pending_acks.feed(framed, None)?;
     pending_acks.close();
-    feed_packet(framed, Packet::Disconnect(Disconnect::new(reason))).await
-}
-
-/// Flushes what is still buffered before a `feed`: `feed` flushes inside `poll_ready` once the
-/// buffer reaches the backpressure boundary, where no cancel, shutdown or stall limit reaches
-/// it. PUBACKs the read task wrote but could not flush can fill the buffer that far.
-pub(super) async fn flush_before_feed<W>(
-    framed: &mut FramedWrite<W, V5Codec>,
-    flush_abort: FlushAbort<'_>,
-) -> Result<(), WriteOutcome>
-where
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    if framed.write_buffer().is_empty() {
-        return Ok(());
-    }
-    flush_writes(framed, flush_abort).await
+    feed_packet(framed, Packet::Disconnect(Disconnect::new(reason)))
 }
 
 /// Encodes a PUBLISH into the write buffer without flushing, using a Topic Alias when this

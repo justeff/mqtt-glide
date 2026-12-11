@@ -1029,7 +1029,7 @@ where
                 self.coalesce_control(framed, command_rx, fed).await?;
             }
             ControlMessage::Auth(auth) => io::send_auth(framed, *auth, self.flush_abort).await?,
-            ControlMessage::RefuseQos2(packet) => io::send_awaited(framed, packet, self.flush_abort).await?,
+            ControlMessage::RefuseQos2(packet) => send_packet(framed, packet, self.flush_abort).await?,
         }
         Ok(())
     }

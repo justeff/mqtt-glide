@@ -2833,11 +2833,11 @@ async fn a_queued_puback_completes_its_publish_when_the_budget_runs_out() {
     assert!(ticket.rx.await.expect("reply").is_ok(), "the queued PUBACK was dropped");
 }
 
-/// `shutdown()` cutting short the flush of what is buffered ahead of a SUBSCRIBE (PUBACKs the
-/// read task could not flush) leaves the SUBSCRIBE unsent: its caller gets `ShuttingDown`, as
-/// for one still queued, not `ConnectionLost`, which says the broker may have it.
+/// `shutdown()` cutting short the flush of a SUBSCRIBE and what is buffered ahead of it
+/// (PUBACKs the read task could not flush) leaves the SUBSCRIBE in the buffer: the drain sends
+/// it and waits for its answer, so its caller gets no error and its Packet Identifier stays taken.
 #[tokio::test(start_paused = true)]
-async fn a_subscribe_shutdown_stopped_in_the_flush_before_it_is_shutting_down() {
+async fn a_subscribe_shutdown_cut_short_stays_in_the_buffer_for_the_drain() {
     use crate::codec::{Packet, Subscribe, SubscriptionOptions};
 
     let writer = OpensLater {
@@ -2864,9 +2864,9 @@ async fn a_subscribe_shutdown_stopped_in_the_flush_before_it_is_shutting_down() 
     });
 
     let (error, outcome) = send_request(&mut framed, subscribe, flush_abort).await;
-    assert!(matches!(error, Some(ClientError::ShuttingDown)), "{error:?}");
+    assert!(error.is_none(), "{error:?}");
     assert_eq!(outcome, Err(WriteOutcome::Shutdown));
-    assert_eq!(framed.write_buffer().len(), 4, "the SUBSCRIBE was not fed");
+    assert!(framed.write_buffer().len() > 4, "the SUBSCRIBE waits in the buffer");
 }
 
 /// A writer that takes nothing until `open_at`, then everything, keeping a copy.

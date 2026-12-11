@@ -31,7 +31,7 @@ use crate::connection::subscriptions::{
 };
 
 use super::ack_watch::HoldUp;
-use super::io::{FlushAbort, feed_packet, flush_before_feed, flush_writes};
+use super::io::{FlushAbort, feed_packet, flush_writes};
 use super::{PendingSubscribe, SubUnsubWaiters, WriteOutcome};
 
 /// The driver's SUBSCRIBEs waiting for their SUBACK at once.
@@ -300,17 +300,13 @@ impl Restore {
             io.waiters
                 .subscribe
                 .insert(packet_id, PendingSubscribe::new(None, send.clone(), id));
-            // Before every feed: a feed into a buffer past `FramedWrite`'s backpressure
-            // boundary (8 KiB) flushes inside it, where neither a cancel, a shutdown nor the
-            // stall limit can stop a socket that does not drain.
-            flush_before_feed(io.framed, io.flush_abort).await?;
             let packet = Packet::Subscribe(Subscribe {
                 packet_id,
                 id,
                 user_properties: Vec::new(),
                 topic_filters: send,
             });
-            feed_packet(io.framed, packet).await?;
+            feed_packet(io.framed, packet)?;
             sent += 1;
             in_flight += 1;
         }
