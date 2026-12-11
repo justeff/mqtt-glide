@@ -206,8 +206,8 @@ impl SharedAuthenticator {
         if method.is_empty() {
             Err("authentication method must not be empty".into())
         } else if crate::codec::utf8_disallowed(&self.method) {
-            Err("authentication method must not contain U+0000, control characters or non-characters".into())
-        } else if method.len() > usize::from(u16::MAX) {
+            Err(detail!("authentication method {}", crate::codec::DISALLOWED_CHARACTERS))
+        } else if method.len() > crate::codec::MAX_TWO_BYTE_LENGTH {
             Err("authentication method is longer than 65535 bytes".into())
         } else {
             Ok(())
@@ -219,7 +219,7 @@ impl SharedAuthenticator {
 /// in the encoder and end the connection as a protocol error, so it is the authenticator's.
 pub(crate) fn check_auth_data(data: &Option<Bytes>) -> Result<(), AuthError> {
     match data {
-        Some(data) if data.len() > usize::from(u16::MAX) => Err(AuthError::Provider(detail!(
+        Some(data) if data.len() > crate::codec::MAX_TWO_BYTE_LENGTH => Err(AuthError::Provider(detail!(
             "authentication data of {} bytes is longer than 65535",
             data.len()
         ))),

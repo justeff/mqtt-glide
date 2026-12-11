@@ -1177,9 +1177,8 @@ impl MqttClient {
         id: NonZeroU32,
         filters: impl IntoIterator<Item = impl Into<Subscription>>,
     ) -> Result<SubscribeResponse, ClientError> {
-        /// Largest Variable Byte Integer (§1.5.5), the identifier's wire type.
-        const MAX_SUBSCRIPTION_ID: u32 = 268_435_455;
-        if id.get() > MAX_SUBSCRIPTION_ID {
+        // The identifier is a Variable Byte Integer (§1.5.5).
+        if id.get() > crate::codec::MAX_VARIABLE_LENGTH {
             return Err(ClientError::Invalid(detail!(
                 "Subscription Identifier {id} above 268435455"
             )));

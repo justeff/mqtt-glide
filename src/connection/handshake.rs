@@ -96,7 +96,7 @@ impl ConnectCredentials {
     /// at most 65 535 bytes each), as the provider's error. Checked before the CONNECT so a
     /// bad token is an authentication failure, not a protocol error retried for good.
     pub(crate) fn check(&self) -> Result<(), AuthError> {
-        let max = usize::from(u16::MAX);
+        let max = crate::codec::MAX_TWO_BYTE_LENGTH;
         if self.username.len() > max {
             return Err(AuthError::Provider(detail!(
                 "user name of {} bytes is longer than {max}",
@@ -185,7 +185,7 @@ pub(crate) fn validate_will_message(will: &WillMessage) -> Result<(), crate::Err
         if crate::codec::utf8_disallowed(value) {
             return Err(detail!("{field} {}", crate::codec::DISALLOWED_CHARACTERS));
         }
-        if value.len() > MAX_TWO_BYTE_LENGTH {
+        if value.len() > crate::codec::MAX_TWO_BYTE_LENGTH {
             return Err(detail!("{field} is longer than 65535 bytes"));
         }
     }
@@ -194,7 +194,7 @@ pub(crate) fn validate_will_message(will: &WillMessage) -> Result<(), crate::Err
         ("will correlation_data", will.correlation_data.as_ref()),
     ];
     for (field, value) in binary {
-        if value.is_some_and(|value| value.len() > MAX_TWO_BYTE_LENGTH) {
+        if value.is_some_and(|value| value.len() > crate::codec::MAX_TWO_BYTE_LENGTH) {
             return Err(detail!("{field} is longer than 65535 bytes"));
         }
     }
@@ -211,9 +211,6 @@ pub(crate) fn validate_will_message(will: &WillMessage) -> Result<(), crate::Err
     }
     Ok(())
 }
-
-/// Longest UTF-8 string or binary data with a two-byte length prefix (§1.5.4, §1.5.6).
-const MAX_TWO_BYTE_LENGTH: usize = u16::MAX as usize;
 
 /// The longest CONNECT body without a Will: client identifier, user name, password,
 /// authentication method and data at 65 535 bytes each, and every other property set.

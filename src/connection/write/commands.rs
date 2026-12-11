@@ -697,7 +697,7 @@ pub(super) fn validate_subscribe_request(filters: &[(ByteString, SubscriptionOpt
     for (filter, options) in filters {
         // A UTF-8 Encoded String carries at most 65 535 bytes (§1.5.4); checked here, not
         // only by the encoder, so a filter answered locally cannot hide it.
-        if filter.len() > usize::from(u16::MAX) {
+        if filter.len() > crate::codec::MAX_TWO_BYTE_LENGTH {
             return Err(ClientError::Invalid("topic filter is longer than 65 535 bytes".into()));
         }
         let share = check_topic_filter(filter).map_err(ClientError::Invalid)?;

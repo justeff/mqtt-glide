@@ -10,7 +10,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 /// Maximum Client Identifier length in UTF-8 bytes ([MQTT-1.5.4], u16 length prefix).
-const MAX_CLIENT_ID_BYTES: usize = u16::MAX as usize;
+const MAX_CLIENT_ID_BYTES: usize = crate::codec::MAX_TWO_BYTE_LENGTH;
 
 /// Unique MQTT client identifier sent in CONNECT.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

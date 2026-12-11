@@ -174,6 +174,9 @@ pub(crate) fn topic_name_invalid(topic: &str) -> bool {
     topic.is_empty() || topic_name_bytes_forbidden(topic.as_bytes()) || utf8_disallowed(topic)
 }
 
+/// Longest UTF-8 string or binary data with a two-byte length prefix (§1.5.4, §1.5.6).
+pub(crate) const MAX_TWO_BYTE_LENGTH: usize = u16::MAX as usize;
+
 /// The problem a refused UTF-8 string has ([`utf8_disallowed`]), for the error that names it.
 pub(crate) const DISALLOWED_CHARACTERS: &str = "must not contain U+0000, control characters or non-characters";
 
