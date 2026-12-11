@@ -648,7 +648,12 @@ impl<H: InboundSink> Connection<H> {
         W: AsyncWrite + Unpin,
     {
         let reason = closing_reason(self.options.will_message.is_some() && self.handles_dropped());
-        let disconnect = framed_write.send(Packet::Disconnect(Disconnect::new(reason)));
+        // Closing ends TLS with close_notify and WebSocket with a Close frame, as the drained
+        // shutdown does; both stay inside the budget.
+        let disconnect = async {
+            framed_write.send(Packet::Disconnect(Disconnect::new(reason))).await?;
+            SinkExt::<Packet>::close(framed_write).await
+        };
         let _ = tokio::time::timeout(self.options.shutdown_timeout, disconnect).await;
     }
 

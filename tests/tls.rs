@@ -642,3 +642,68 @@ async fn tls_runs_inside_an_http_proxy_tunnel() {
         "{request}"
     );
 }
+
+/// `shutdown()` before the CONNACK ends TLS with close_notify after the DISCONNECT, not with a
+/// bare TCP close the broker logs as an unexpected EOF.
+#[tokio::test]
+async fn shutdown_before_the_connack_closes_tls_cleanly() {
+    use tokio::io::AsyncReadExt;
+
+    let key = PrivateKeyDer::from_pem_file(cert_path("server.key")).expect("server key");
+    let config = rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate("server.pem")], key)
+        .expect("server config");
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("mqtts://localhost:{}", listener.local_addr().expect("addr").port());
+    let (connect_tx, connect_rx) = tokio::sync::oneshot::channel();
+    let broker = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut tls = acceptor.accept(tcp).await.expect("TLS handshake");
+        let mut chunk = vec![0u8; 2048];
+        let _ = tls.read(&mut chunk).await.expect("CONNECT");
+        let _ = connect_tx.send(()); // no CONNACK
+        let mut received = Vec::new();
+        loop {
+            match tls.read(&mut chunk).await {
+                Ok(0) => return Ok(received),
+                Ok(read) => received.extend_from_slice(&chunk[..read]),
+                Err(error) => return Err(error.kind()),
+            }
+        }
+    });
+
+    let options = mqtt_glide::ConnectOptions::new(mqtt_glide::BrokerUrl::parse(&url).expect("url"))
+        .tls(TlsConfig::ca_pem(read("ca.pem")).expect("ca"));
+    let (tx, _rx) = tokio::sync::mpsc::channel::<mqtt_glide::InboundMessage>(1);
+    let (client, connection, _phase) = mqtt_glide::connect(
+        options,
+        mqtt_glide::AnonymousCredentials,
+        NoReconnect,
+        tx,
+        mqtt_glide::NoopLifecycle,
+    )
+    .expect("wiring");
+    let run = tokio::spawn(connection.run());
+    tokio::time::timeout(TIMEOUT, connect_rx)
+        .await
+        .expect("CONNECT in time")
+        .expect("broker");
+    tokio::time::timeout(TIMEOUT, client.shutdown())
+        .await
+        .expect("shutdown in time");
+    let _ = tokio::time::timeout(TIMEOUT, run).await.expect("driver stops");
+    let received = tokio::time::timeout(TIMEOUT, broker)
+        .await
+        .expect("broker done")
+        .expect("join")
+        .expect("close_notify, not an unexpected EOF");
+    assert_eq!(
+        received.first().map(|b| b >> 4),
+        Some(14),
+        "a DISCONNECT came first: {received:?}"
+    );
+}

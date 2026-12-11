@@ -554,7 +554,10 @@ pub(crate) async fn refuse_packet<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    let disconnect = framed_write.send(Packet::Disconnect(Disconnect::new(reason)));
+    let disconnect = async {
+        framed_write.send(Packet::Disconnect(Disconnect::new(reason))).await?;
+        SinkExt::<Packet>::close(framed_write).await
+    };
     let _ = timeout(REFUSE_DISCONNECT_BUDGET, disconnect).await;
     outcome
 }
