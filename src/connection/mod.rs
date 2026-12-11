@@ -370,12 +370,12 @@ impl<H: InboundSink> Connection<H> {
         self.channels.control_tx.clone()
     }
 
-    /// Publishes `Connected` on the phase watch and invokes the lifecycle hook (sync).
-    fn notify_connected(&self, generation: u64, session: SessionParams) {
-        let phase = SessionPhase::Connected { generation, session };
+    /// Publishes `phase` on the phase watch and invokes the lifecycle hook (sync).
+    fn report_phase(&self, phase: SessionPhase) {
+        let connected = matches!(phase, SessionPhase::Connected { .. });
         self.channels
             .connected
-            .store(true, std::sync::atomic::Ordering::Release);
+            .store(connected, std::sync::atomic::Ordering::Release);
         self.channels.phase_tx.send_replace(phase.clone());
         self.channels.lifecycle.on_lifecycle(&phase);
     }
@@ -407,16 +407,6 @@ impl<H: InboundSink> Connection<H> {
     /// Whether the last [`crate::MqttClient`] was dropped, which shut the driver down.
     fn handles_dropped(&self) -> bool {
         self.channels.handles_dropped.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Publishes `Disconnected` on the phase watch and invokes the lifecycle hook (sync).
-    fn notify_disconnected(&self, outcome: ConnectionOutcome) {
-        let phase = SessionPhase::Disconnected(outcome);
-        self.channels
-            .connected
-            .store(false, std::sync::atomic::Ordering::Release);
-        self.channels.phase_tx.send_replace(phase.clone());
-        self.channels.lifecycle.on_lifecycle(&phase);
     }
 
     /// Runs the connection driver until shutdown or a fatal outcome.
@@ -884,7 +874,10 @@ impl<H: InboundSink> Connection<H> {
         if self.cancel.is_cancelled() {
             return false;
         }
-        self.notify_connected(self.generation.0, session);
+        self.report_phase(SessionPhase::Connected {
+            generation: self.generation.0,
+            session,
+        });
         self.channels.stats.session_up();
         self.session_up_since = Some(Instant::now());
         true
@@ -910,7 +903,7 @@ impl<H: InboundSink> Connection<H> {
             // server. Reporting it as a disconnect made `ClientBuilder::connect` give up on the
             // first connection instead of following.
             if from_active_session {
-                self.notify_disconnected(outcome);
+                self.report_phase(SessionPhase::Disconnected(outcome));
             }
             return self.backoff_then_retry(Duration::ZERO).await;
         }
@@ -1014,7 +1007,7 @@ impl<H: InboundSink> Connection<H> {
         if matches!(&outcome, ConnectionOutcome::Auth(AuthError::NotAuthorized { .. })) {
             self.invalidate_auth().await;
         }
-        self.notify_disconnected(outcome.clone());
+        self.report_phase(SessionPhase::Disconnected(outcome.clone()));
 
         match &outcome {
             // A shutdown (requested, or cancelled before it could drain) ends the driver as asked.
