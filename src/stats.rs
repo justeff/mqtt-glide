@@ -290,7 +290,7 @@ mod imp {
             match qos {
                 QoS::AtMostOnce => add(&read.publishes_qos0, 1),
                 QoS::AtLeastOnce => add(&read.publishes_qos1, 1),
-                // Refused as a protocol error: the connection ends, nothing is delivered.
+                // Not reached: a QoS 2 PUBLISH is refused before it counts, nothing is delivered.
                 QoS::ExactlyOnce => return,
             }
             if dup {

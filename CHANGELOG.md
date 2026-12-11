@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A client without a Client Identifier keeps the one the broker assigned across reconnects, and `clean_start(false)` works without one
 - Subscriptions are restored by the running session: messages, publishes and requests flow while the SUBSCRIBEs wait for their answers, and `Connected` follows once all are answered. `fail_fast_when_disconnected` takes commands from the CONNACK on, while `is_connected()` is still `false`
 - TLS without certificate files keeps its configuration across reconnects and resumes the TLS session
+- A resumed session's QoS 2 PUBLISH, left by another client under the same Client Identifier, is refused with PUBREC 0x83 and a warning, and a PUBREL with PUBCOMP 0x92, instead of a DISCONNECT that came back on every reconnect; `clean_start(true)` once clears that state
 - A CONNACK with Receive Maximum 0, Maximum Packet Size 0 or Maximum QoS 2, which the spec rules out, reads as if the property were absent (no limit) instead of failing the connect
 - A publish's `ack_timeout` may end up to about 20 ms late, for less CPU time per QoS 1 publish
 - `PublishWindow` waits on its publishes without a `PublishCompletion` each: about 4 % more throughput and 5 % less CPU per message

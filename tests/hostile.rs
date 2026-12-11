@@ -562,6 +562,8 @@ async fn attack_is_answered_with_disconnect_reason(#[case] attack: Vec<u8>, #[ca
 // them (EMQX does), and refusing would make every redelivery end the connection again.
 #[case::control_character_in_topic(publish("a\u{1}b", 0, 0, &[], b"x"), 1)]
 #[case::non_character_in_user_property(publish("a", 0, 0, &[prop::pair(0x26, "k", "v\u{FFFF}")], b"x"), 1)]
+// [MQTT-4.3.3-11]: answered with PUBCOMP 0x92 Packet Identifier not found.
+#[case::pubrel_for_unknown_id(pkt(0x62, &[0, 6]), 0)]
 #[tokio::test]
 async fn tolerated_input_keeps_the_session(#[case] attack: Vec<u8>, #[case] delivered_expected: usize) {
     let (seen, result, delivered) = run_attack(attack, true).await;
@@ -1874,4 +1876,47 @@ async fn shutdown_during_a_flood_past_receive_maximum_drains_at_once() {
     assert!(elapsed < Duration::from_secs(2), "shutdown took {elapsed:?}");
     assert_eq!(disconnect, Some(0x93));
     assert_eq!(acked, delivered, "every delivered message acknowledged");
+}
+
+/// A resumed session can carry QoS 2 state another client left under this Client Identifier:
+/// its PUBLISH is refused with PUBREC 0x83 ([MQTT-3.5.2-1]), so a resend of it is a new message
+/// ([MQTT-4.3.3-9]), and its PUBREL answered with PUBCOMP 0x92 ([MQTT-3.7.2-1], [MQTT-4.3.3-11]),
+/// without ending the connection, which would only bring them back on the next one.
+#[tokio::test]
+async fn inherited_qos2_state_is_refused_per_message() {
+    let (port, broker) = evil(move |l| async move {
+        let mut p = l.accept().await;
+        p.expect_connect().await;
+        p.send(&connack_with(true, 0, &[0])).await;
+        p.send(&publish("a", 2, 5, &[], b"x")).await;
+        p.send(&pkt(0x62, &[0, 6])).await;
+        p.send(&publish("sentinel", 1, SENTINEL_PID, &[], b"s")).await;
+        // The sentinel's PUBACK may overtake the refusals: the read task writes PUBACKs itself.
+        let mut answers = Vec::new();
+        let mut acked = false;
+        while !(acked && answers.len() == 2) {
+            let Some(r) = p.next_skip_ping().await else { break };
+            if r.kind() == 4 && r.body.starts_with(&SENTINEL_PID.to_be_bytes()) {
+                acked = true;
+            } else {
+                answers.push((r.kind(), r.body.clone()));
+            }
+        }
+        (answers, p)
+    })
+    .await;
+    let mut h = Harness::start(attack_options(port).clean_start(false), Reconnect::never(), 64);
+    let (answers, peer) = within(30, broker).await.expect("broker task");
+    assert_eq!(answers, [(5, vec![0, 5, 0x83]), (7, vec![0, 6, 0x92])]);
+    h.client.shutdown().await;
+    let _ = h.finish(10).await;
+    drop(peer);
+    let delivered: Vec<_> = std::iter::from_fn(|| h.rx.try_recv().ok())
+        .filter(|m| m.topic != "sentinel")
+        .collect();
+    assert!(
+        delivered.is_empty(),
+        "a refused message reached the sink: {delivered:?}"
+    );
+    assert_no_library_panic();
 }

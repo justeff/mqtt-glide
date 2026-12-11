@@ -170,6 +170,8 @@ where
                     // A re-authentication still running on the read task: its answer goes out,
                     // or the broker's next challenge would never come and the exchange time out.
                     Some(ControlMessage::Auth(auth)) => send_auth(framed, *auth, flush_abort).await?,
+                    // A refused QoS 2 exchange ends here instead of coming back next connection.
+                    Some(ControlMessage::RefuseQos2(packet)) => send_awaited(framed, packet, flush_abort).await?,
                     Some(message) => {
                         let frees_slots =
                             matches!(message, ControlMessage::PublishAck { .. } | ControlMessage::PublishAcks { .. });
@@ -630,8 +632,12 @@ where
         ctx.pending_acks.owe_disconnect(*reason);
     }
     if let Err(outcome) = flush_writes(ctx.framed, ctx.flush_abort).await {
-        if let (WriteOutcome::Shutdown, Some(ControlMessage::Auth(auth))) = (&outcome, deferred) {
-            buffer_auth(ctx.framed, *auth);
+        if outcome == WriteOutcome::Shutdown {
+            match deferred {
+                Some(ControlMessage::Auth(outbound)) => buffer_awaited(ctx.framed, Packet::Auth(outbound.auth)),
+                Some(ControlMessage::RefuseQos2(packet)) => buffer_awaited(ctx.framed, packet),
+                _ => {}
+            }
         }
         return Err(outcome);
     }
@@ -687,6 +693,7 @@ where
             flush_writes(framed, flush_abort).await.err()
         }
         ControlMessage::Auth(auth) => send_auth(framed, *auth, flush_abort).await.err(),
+        ControlMessage::RefuseQos2(packet) => send_awaited(framed, packet, flush_abort).await.err(),
         ControlMessage::FlushWrites => flush_writes(framed, flush_abort).await.err(),
         // Coalesce already completed these ACKs; deferred path is a defensive vacuum.
         ControlMessage::SubscribeAck { .. }
@@ -812,8 +819,7 @@ where
     flush_writes(framed, flush_abort).await
 }
 
-/// [`send_packet`] for a re-authentication AUTH, noting when it went out. One that
-/// `shutdown()` cuts short stays in the buffer for the drain ([`buffer_auth`]).
+/// [`send_awaited`] for a re-authentication AUTH, noting when it went out.
 pub(super) async fn send_auth<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     outbound: OutboundAuth,
@@ -822,33 +828,42 @@ pub(super) async fn send_auth<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    if let Err(outcome) = flush_before_feed(framed, flush_abort).await {
-        if outcome == WriteOutcome::Shutdown {
-            buffer_auth(framed, outbound);
-        }
-        return Err(outcome);
-    }
     let OutboundAuth { auth, written } = outbound;
-    feed_packet(framed, Packet::Auth(auth)).await?;
     // Left in the buffer by `shutdown()` it has not been written: unset, the exchange waits for
     // the broker's answer until the drain ends instead of timing out behind a full socket.
-    flush_writes(framed, flush_abort).await?;
+    send_awaited(framed, Packet::Auth(auth), flush_abort).await?;
     let _ = written.set(tokio::time::Instant::now());
     Ok(())
 }
 
-/// Puts a re-authentication AUTH that `shutdown()` cut short into the buffer all the same: the
-/// drain sends it, or the broker's next challenge would never come and the exchange would wait
-/// out the drain.
-fn buffer_auth<W>(framed: &mut FramedWrite<W, V5Codec>, outbound: OutboundAuth) {
+/// [`send_packet`] for a packet the broker waits for (an AUTH answer, a QoS 2 refusal): one that
+/// `shutdown()` cuts short stays in the buffer for the drain ([`buffer_awaited`]).
+pub(super) async fn send_awaited<W>(
+    framed: &mut FramedWrite<W, V5Codec>,
+    packet: Packet,
+    flush_abort: FlushAbort<'_>,
+) -> Result<(), WriteOutcome>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    if let Err(outcome) = flush_before_feed(framed, flush_abort).await {
+        if outcome == WriteOutcome::Shutdown {
+            buffer_awaited(framed, packet);
+        }
+        return Err(outcome);
+    }
+    feed_packet(framed, packet).await?;
+    flush_writes(framed, flush_abort).await
+}
+
+/// Puts a packet the broker waits for into the buffer all the same when `shutdown()` cut its
+/// send short: the drain sends it, or the broker's next AUTH challenge would never come (the
+/// exchange waiting out the drain) and a refused QoS 2 exchange would come back next time.
+fn buffer_awaited<W>(framed: &mut FramedWrite<W, V5Codec>, packet: Packet) {
     use tokio_util::codec::Encoder;
 
     let mut bytes = bytes::BytesMut::new();
-    if framed
-        .encoder_mut()
-        .encode(Packet::Auth(outbound.auth), &mut bytes)
-        .is_ok()
-    {
+    if framed.encoder_mut().encode(packet, &mut bytes).is_ok() {
         framed.write_buffer_mut().extend_from_slice(&bytes);
     }
 }

@@ -8,7 +8,7 @@ use bytestring::ByteString;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::codec::{
-    Auth, DisconnectReason, PublishAck, PublishMessage, QoS, SubscribeAck, SubscriptionOptions, UnsubscribeAck,
+    Auth, DisconnectReason, Packet, PublishAck, PublishMessage, QoS, SubscribeAck, SubscriptionOptions, UnsubscribeAck,
 };
 use crate::error::ClientError;
 
@@ -83,6 +83,10 @@ pub(crate) enum ControlMessage {
     /// The read task left PUBACKs in the shared write buffer because the socket was full;
     /// the write task flushes them.
     FlushWrites,
+    /// Client → broker refusal of a QoS 2 exchange this client never started (PUBREC 0x83 for
+    /// a PUBLISH a resumed session inherited, PUBCOMP 0x92 for a PUBREL), queued by the read
+    /// task.
+    RefuseQos2(Packet),
 }
 
 /// An AUTH for the write task, which notes when it wrote it: the broker's answer is due an

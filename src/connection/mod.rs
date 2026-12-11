@@ -699,6 +699,7 @@ impl<H: InboundSink> Connection<H> {
         // Session Present = 1 after Clean Start = 1 is a broker bug. Reconnecting into the same
         // claim would loop, so this stops (Fatal → no retry). Prefer a Protocol Error
         // DISCONNECT before dropping TCP when the write half is still open.
+        let resumed_session = session.session_present;
         if !subscriptions::session_resume_consistent(self.options.clean_start, session.session_present) {
             // Bounded: a broker that stops reading must not hold the driver here.
             let outcome = subscriptions::refuse_packet(
@@ -795,6 +796,7 @@ impl<H: InboundSink> Connection<H> {
                     .map(|link| link.for_connection(broker_max_packet_size)),
                 inbound_publish_ack_counter: self.options.bench_inbound_publish_ack_counter.clone(),
                 receive_maximum: self.options.receive_maximum,
+                resumed_session,
             },
             #[cfg(test)]
             read_stub_exit_rx,

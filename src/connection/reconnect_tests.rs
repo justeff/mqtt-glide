@@ -220,12 +220,12 @@ async fn malformed_packet_disconnect_always_reaches_the_broker() {
     assert_eq!(missing, 0, "DISCONNECT 0x81 missing or wrong in {missing}/100 sessions");
 }
 
-/// A packet a client must never receive (here PUBREL, part of QoS 2) is a Protocol Error and
-/// is answered with DISCONNECT 0x82 before the connection closes.
+/// A packet a client must never receive (here PUBREC: this client sends no QoS 2 PUBLISH) is a
+/// Protocol Error and is answered with DISCONNECT 0x82 before the connection closes.
 #[tokio::test]
 async fn unexpected_control_packet_gets_protocol_error_disconnect() {
-    // PUBREL, packet id 1.
-    let reasons = disconnect_reasons_after(&[0x62, 0x02, 0x00, 0x01], 1).await;
+    // PUBREC, packet id 1.
+    let reasons = disconnect_reasons_after(&[0x50, 0x02, 0x00, 0x01], 1).await;
     assert_eq!(reasons, [Some(crate::codec::DisconnectReason::ProtocolError)]);
 }
 

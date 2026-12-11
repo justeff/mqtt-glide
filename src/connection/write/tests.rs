@@ -3695,3 +3695,41 @@ async fn a_cancelled_connection_gets_no_carried_publish() {
     assert_eq!(slot.unsent.len(), 2, "still never sent");
     assert!(slot.unacked.is_empty(), "nothing was written");
 }
+/// [MQTT-4.3.3-9] The coalescer takes a QoS 2 refusal behind a queued PUBACK and `shutdown()`
+/// cuts the flush in front of it short: the drain still sends the refusal (0x50 is PUBREC).
+#[tokio::test(start_paused = true)]
+async fn a_qos2_refusal_survives_a_shutdown_that_cuts_its_flush_short() {
+    use crate::codec::Packet;
+    let (framed, peer_end) = duplex_framed_write();
+    let harness = spawn_write_task(framed, WriteSessionOverrides::default());
+    let (reply, _ticket) = publish_reply(true);
+    harness
+        .command_tx
+        .send(ClientCommand::Publish {
+            message: pipe_filling_publish(),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            reply,
+        })
+        .await
+        .expect("publish");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.queue_inbound_acks(&[7]);
+    harness
+        .control_tx
+        .try_send(ControlMessage::RefuseQos2(Packet::PublishReceived(PublishAck {
+            packet_id: nonzero!(9u16),
+            reason_code: PublishAckReason::ImplementationSpecificError,
+            properties: Vec::new(),
+            reason_string: None,
+        })))
+        .expect("refusal");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.shutdown_notify.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let frames = frames_on(peer_end).await;
+    assert_eq!(
+        frames,
+        ["PUBLISH", "PUBACK(7)", "80", "DISCONNECT(NormalDisconnection)"]
+    );
+}

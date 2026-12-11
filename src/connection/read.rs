@@ -11,7 +11,8 @@ use tokio_util::codec::FramedRead;
 
 use crate::codec::v5::ToReasonCode;
 use crate::codec::{
-    DecodeError, DecodedFrame, DisconnectReason, InboundMessage, Packet, PublishAck, PublishPacket, V5Codec,
+    DecodeError, DecodedFrame, DisconnectReason, InboundMessage, Packet, PubRelComp, PubRelCompReason, PublishAck,
+    PublishAckReason, PublishPacket, QoS, V5Codec,
 };
 use crate::connection::reauth::{self, Reauth};
 use crate::connection::write::{SharedWriter, feed_inbound_publish_ack};
@@ -67,6 +68,9 @@ pub(crate) struct ReadSession {
     pub inbound_publish_ack_counter: Option<Arc<AtomicUsize>>,
     /// The Receive Maximum the client announced in CONNECT.
     pub receive_maximum: NonZeroU16,
+    /// The broker resumed a session (Session Present 1): it may hold QoS 2 state another
+    /// client left under this Client Identifier.
+    pub resumed_session: bool,
 }
 
 /// Runs the read task until cancelled, peer close, or signalled to exit.
@@ -152,6 +156,11 @@ where
     let mut topic_aliases = session.topic_aliases;
     let response_router = session.response_router;
     let stats = session.stats;
+    let mut inherited_qos2 = if session.resumed_session {
+        InheritedQos2::NotSeen
+    } else {
+        InheritedQos2::Impossible
+    };
     // Created once, not per iteration.
     let cancel_wait = cancel.cancelled();
     let stop_wait = stop.cancelled();
@@ -235,6 +244,7 @@ where
                                 .then(tokio::time::Instant::now);
                             if let Some(outcome) = handle_inbound_publish(
                                 packet,
+                                &mut inherited_qos2,
                                 &stats,
                                 &response_router,
                                 &handoff,
@@ -513,6 +523,7 @@ enum Written {
 #[allow(clippy::too_many_arguments, reason = "hot path: borrows instead of a context struct")]
 async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + 'static>(
     packet: PublishPacket,
+    inherited_qos2: &mut InheritedQos2,
     stats: &crate::stats::Stats,
     response_router: &crate::request::ResponseRouter,
     handoff: &H,
@@ -523,6 +534,9 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
     handoff_stalled: &HandoffStall,
     inbound_activity: &AtomicBool,
 ) -> Option<ReadOutcome> {
+    if packet.meta.qos == QoS::ExactlyOnce && *inherited_qos2 != InheritedQos2::Impossible {
+        return refuse_inherited_qos2_publish(control_tx, &packet, inherited_qos2).await;
+    }
     let puback_id = match inbound_publish_policy(&packet) {
         Ok(id) => id,
         Err(error) => {
@@ -710,6 +724,52 @@ async fn accept_publish_preferring_completed_push<H: InboundSink, W: AsyncWrite 
     }
 }
 
+/// What an inbound QoS 2 PUBLISH meets on this connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InheritedQos2 {
+    /// A new session: the broker cannot hold QoS 2 state for it, so it is a Protocol Error.
+    Impossible,
+    /// A resumed session, no QoS 2 PUBLISH refused yet.
+    NotSeen,
+    /// A resumed session whose first refusal was logged as a warning.
+    Warned,
+}
+
+/// A QoS 2 PUBLISH on a resumed session comes from state this client did not create: a QoS 2
+/// subscription or an unfinished delivery another client left under this Client Identifier,
+/// which the broker resends on every connection ([MQTT-4.4.0-1]). PUBREC 0x83 refuses the
+/// message and ends its exchange (§4.3.3); a DISCONNECT would only bring it back on the next
+/// connection, for ever. On a new session the broker cannot have one: that stays a Protocol
+/// Error.
+async fn refuse_inherited_qos2_publish(
+    control_tx: &mpsc::Sender<ControlMessage>,
+    packet: &PublishPacket,
+    inherited_qos2: &mut InheritedQos2,
+) -> Option<ReadOutcome> {
+    let Some(packet_id) = packet.meta.packet_id else {
+        let error = ProtocolError::Violation("QoS 2 PUBLISH missing packet identifier".into());
+        return Some(protocol_error_disconnect(control_tx, error, DisconnectReason::ProtocolError).await);
+    };
+    // A QoS 2 subscription sends one per message: the first warns, the rest would flood the log.
+    if *inherited_qos2 == InheritedQos2::NotSeen {
+        *inherited_qos2 = InheritedQos2::Warned;
+        tracing::warn!(
+            packet_id,
+            "refusing QoS 2 PUBLISHes of the resumed session; they come from another client's state \
+             under this Client Identifier, which one connection with clean_start(true) clears"
+        );
+    } else {
+        tracing::debug!(packet_id, "refusing a QoS 2 PUBLISH of the resumed session");
+    }
+    let refusal = PublishAck {
+        packet_id,
+        reason_code: PublishAckReason::ImplementationSpecificError,
+        properties: Default::default(),
+        reason_string: None,
+    };
+    send_ack(control_tx, ControlMessage::RefuseQos2(Packet::PublishReceived(refusal))).await
+}
+
 /// Hands an acknowledgement to the write task, waiting only while the channel is full.
 ///
 /// `Sender::send` takes a unit of Tokio's cooperative budget even with room in the channel, and
@@ -769,9 +829,27 @@ async fn dispatch_control(
             publish_acks.push(ack);
             None
         }
-        // QoS 2 handshake packets are out of scope: this client never sends or grants QoS 2,
-        // so they are a protocol violation, answered with DISCONNECT 0x82 like any other.
-        Packet::PublishReceived(_) | Packet::PublishRelease(_) | Packet::PublishComplete(_) => Some(
+        // This client holds no QoS 2 exchange: a PUBREL (one another client left in a resumed
+        // session) gets PUBCOMP 0x92 Packet Identifier not found ([MQTT-4.3.3-11], §3.7.2.1).
+        Packet::PublishRelease(release) => {
+            tracing::debug!(
+                packet_id = release.packet_id,
+                "answering a PUBREL this client never asked for"
+            );
+            let complete = PubRelComp {
+                packet_id: release.packet_id,
+                reason_code: PubRelCompReason::PacketIdNotFound,
+                properties: Default::default(),
+                reason_string: None,
+            };
+            send_ack(
+                control_tx,
+                ControlMessage::RefuseQos2(Packet::PublishComplete(complete)),
+            )
+            .await
+        }
+        // PUBREC and PUBCOMP answer a QoS 2 PUBLISH or PUBREL, which this client never sends.
+        Packet::PublishReceived(_) | Packet::PublishComplete(_) => Some(
             protocol_error_disconnect(
                 control_tx,
                 ProtocolError::Violation("QoS 2 control packets are not supported".into()),

@@ -9,13 +9,13 @@ only when a test names it.
 
 | | Statements |
 |---|---:|
-| Binding a client (or both peers, the sender, the receiver) | 109 |
-| … ✅ named by at least one test | 106 |
+| Binding a client (or both peers, the sender, the receiver) | 113 |
+| … ✅ named by at least one test | 110 |
 | … 🟡 implemented, cited only in library code | 0 |
 | … ❌ no reference yet | 0 |
 | … ⚠️ deliberately read or applied differently (the note says why) | 3 |
 | Binding only the Server | 117 |
-| Part of a feature this client does not implement (QoS 2) | 25 |
+| Part of a feature this client does not implement (QoS 2) | 21 |
 
 Scope is assigned in `conformance/statements.tsv`. Server obligations are listed for completeness;
 where the client relies on one (for example the order of SUBACK reason codes) the client side is
@@ -192,7 +192,7 @@ covered by the statement that binds the client.
 
 | Statement | Status | Evidence |
 |---|---|---|
-| **[MQTT-3.5.2-1]** The Client or Server sending the PUBREC packet MUST use one of the PUBREC Reason Codes. | — not supported | QoS 2 is not supported |
+| **[MQTT-3.5.2-1]** The Client or Server sending the PUBREC packet MUST use one of the PUBREC Reason Codes. | ✅ tested | `inherited_qos2_state_is_refused_per_message` (tests/hostile.rs) |
 | **[MQTT-3.5.2-2]** The sender MUST NOT send this property if it would increase the size of the PUBREC packet beyond the Maximum Packet Size specified by the receiver. | — not supported | QoS 2 is not supported |
 | **[MQTT-3.5.2-3]** The sender MUST NOT send this property if it would increase the size of the PUBREC packet beyond the Maximum Packet Size specified by the receiver. | — not supported | QoS 2 is not supported |
 
@@ -209,7 +209,7 @@ covered by the statement that binds the client.
 
 | Statement | Status | Evidence |
 |---|---|---|
-| **[MQTT-3.7.2-1]** The Client or Server sending the PUBCOMP packets MUST use one of the PUBCOMP Reason Codes. | — not supported | QoS 2 is not supported |
+| **[MQTT-3.7.2-1]** The Client or Server sending the PUBCOMP packets MUST use one of the PUBCOMP Reason Codes. | ✅ tested | `inherited_qos2_state_is_refused_per_message` (tests/hostile.rs) |
 | **[MQTT-3.7.2-2]** The sender MUST NOT use this Property if it would increase the size of the PUBCOMP packet beyond the Maximum Packet Size specified by the receiver. | — not supported | QoS 2 is not supported |
 | **[MQTT-3.7.2-3]** The sender MUST NOT send this property if it would increase the size of the PUBCOMP packet beyond the Maximum Packet Size specified by receiver. | — not supported | QoS 2 is not supported |
 
@@ -324,9 +324,9 @@ covered by the statement that binds the client.
 | **[MQTT-4.3.3-6]** In the QoS 2 delivery protocol, the sender MUST NOT re-send the PUBLISH once it has sent the corresponding PUBREL packet. | — not supported | QoS 2 is not supported |
 | **[MQTT-4.3.3-7]** In the QoS 2 delivery protocol, the sender MUST NOT apply Application Message expiry if a PUBLISH packet has been sent. | — not supported | QoS 2 is not supported |
 | **[MQTT-4.3.3-8]** In the QoS 2 delivery protocol, the receiver MUST respond with a PUBREC containing the Packet Identifier from the incoming PUBLISH packet, having accepted ownership of the Application Message. | — not supported | QoS 2 is not supported |
-| **[MQTT-4.3.3-9]** In the QoS 2 delivery protocol, the receiver if it has sent a PUBREC with a Reason Code of 0x80 or greater, the receiver MUST treat any subsequent PUBLISH packet that contains that Packet Identifier as being a new Application Message. | — not supported | QoS 2 is not supported |
+| **[MQTT-4.3.3-9]** In the QoS 2 delivery protocol, the receiver if it has sent a PUBREC with a Reason Code of 0x80 or greater, the receiver MUST treat any subsequent PUBLISH packet that contains that Packet Identifier as being a new Application Message. | ✅ tested | `a_qos2_refusal_survives_a_shutdown_that_cuts_its_flush_short` (src/connection/write/tests.rs)<br>`inherited_qos2_state_is_refused_per_message` (tests/hostile.rs) |
 | **[MQTT-4.3.3-10]** In the QoS 2 delivery protocol, the receiver until it has received the corresponding PUBREL packet, the receiver MUST acknowledge any subsequent PUBLISH packet with the same Packet Identifier by sending a PUBREC. It MUST NOT cause duplicate messages to be delivered to any onward recipients in this case. | — not supported | QoS 2 is not supported |
-| **[MQTT-4.3.3-11]** In the QoS 2 delivery protocol, the receiver MUST respond to a PUBREL packet by sending a PUBCOMP packet containing the same Packet Identifier as the PUBREL. | — not supported | QoS 2 is not supported |
+| **[MQTT-4.3.3-11]** In the QoS 2 delivery protocol, the receiver MUST respond to a PUBREL packet by sending a PUBCOMP packet containing the same Packet Identifier as the PUBREL. | ✅ tested | `inherited_qos2_state_is_refused_per_message` (tests/hostile.rs)<br>`tolerated_input_keeps_the_session` (tests/hostile.rs) |
 | **[MQTT-4.3.3-12]** In the QoS 2 delivery protocol, the receiver After it has sent a PUBCOMP, the receiver MUST treat any subsequent PUBLISH packet that contains that Packet Identifier as being a new Application Message. | — not supported | QoS 2 is not supported |
 | **[MQTT-4.3.3-13]** In the QoS 2 delivery protocol, the receiver MUST continue the QoS 2 acknowledgement sequence even if it has applied Application Message expiry. | — not supported | QoS 2 is not supported |
 
