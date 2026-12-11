@@ -60,7 +60,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ClientError::SubscribeRefused` (with `RefusedSubscription`) and `UnsubscribeRefused`, `TransportError::ProxyRefused`, `AuthError::BadAuthenticationMethod`, `ProtocolError::ReceiveMaximumExceeded`, `ClientIdError::DisallowedCharacter`, `ShutdownError::ClientDropped`
 - `SessionParams::client_id` and `session_expiry_interval`; `TestBroker::refuse_unsubscribe` and `session_expiry_interval`
 - `ConnectOptions::tcp_keepalive` with `TcpKeepalive`, so a connection with MQTT Keep Alive off still notices a dead network path
-- An undefined failure Reason Code the client reads as Unspecified error (or a DISCONNECT 0x86/0x8A as Not authorized) is logged at `debug` with the byte the broker sent
 
 ### Fixed
 
@@ -74,17 +73,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `reauthenticate()`: a call queued as its connection ends fails with `ConnectionLost`, its timeout counts from when the AUTH was written, and a refusal that comes with the connection's end is reported as the refusal
 - Protocol rules the client missed: an inbound PUBLISH with an empty or wildcard Response Topic, a CONNACK with Authentication Data but no method, and AUTH challenges without end during the CONNECT end the connection with a DISCONNECT
 - `connect` refuses options that cannot work instead of failing every attempt or panicking: a proxy host that is not a host name or address (such as `proxy:3128`), a Will too large for a CONNECT or marked UTF-8 without being UTF-8, a `command_channel_capacity` beyond Tokio's limit. A CONNECT that cannot be encoded on a reconnect stops the driver instead of being retried
-- Memory: a decoder without a Maximum Packet Size (`TestBroker`'s) reserves memory as bytes arrive, not as a header announces; a Topic Alias keeps its own copy of the topic; broker texts kept by the client no longer hold on to the read buffer; `publish_window` no longer allocates a huge limit up front
+- Less memory: a header announcing a large packet no longer reserves its size up front, and broker texts the client keeps no longer hold on to the read buffer
 - Publishes waiting for the broker's Receive Maximum, or left unsent by the previous connection, go out in writes of about 1 MiB, a WebSocket packet in frames of at most 64 KiB; those a `shutdown()` cuts short are failed if the new broker's Maximum QoS or Retain Available rules them out
 - With one runtime worker, publishes awaited by many tasks share a write: up to four times the throughput on the mock broker
-- A publish to a one- or two-byte topic that fits the Maximum Packet Size only without its Topic Alias goes out with the topic instead of failing
 - A cancelled `PublishWindow::push` or `wait_one` keeps its publish in the window
 - A publish waiting for the broker's Receive Maximum is no longer sent into a connection being lost when a PUBACK frees its slot: it goes to the next connection as never sent, instead of failing with `Delivery::Unknown` or being resent with DUP
 - A panicking `LifecycleHook` no longer aborts the process; `ClientStats::inbound` no longer counts a refused QoS 2 publish
-- Broker texts in error messages have their control characters escaped; the proxy credentials are wiped from every buffer
-- An HTTP proxy's interim 1xx responses are skipped; a WebSocket Close is answered with a Close
-- `testing`: `TestBroker` follows the spec and real brokers more closely: Retain Handling, Retain As Published, the client's Receive Maximum and Maximum Packet Size, the Will on a takeover or an abnormal DISCONNECT and after its Will Delay Interval, a publish routed and recorded before its PUBACK, retained messages before later publishes, 0x8F for invalid Topic Filters and 0x82 for bad SUBSCRIBEs, Client Identifiers no one else uses, no reading after its own DISCONNECT, no U+0000 in a PUBACK text
-- `testing`: `FaultProxy` passes closes and resets on as they came and holds a close back while stalled; neither fixture serves a connection after it was dropped
+- Broker texts in error messages and log lines have their control characters escaped; the proxy credentials are wiped from every buffer
+- `testing`: `TestBroker` and `FaultProxy` follow the spec and real brokers more closely (Retain Handling, the client's Receive Maximum and Maximum Packet Size, the Will on a takeover, closes passed on as they came)
 
 ## [0.5.3] - 2026-11-30
 
