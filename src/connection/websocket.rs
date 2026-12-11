@@ -17,7 +17,6 @@ use std::time::Instant;
 use bytes::{Buf, Bytes, BytesMut};
 use futures_util::{Sink, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::time::timeout_at;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -67,22 +66,17 @@ where
         .headers_mut()
         .insert("Sec-WebSocket-Protocol", HeaderValue::from_static(SUBPROTOCOL));
 
-    let (ws, response) = match timeout_at(
-        tokio::time::Instant::from_std(deadline),
-        tokio_tungstenite::client_async_with_config(request, stream, Some(ws_config(options.max_packet_size.get()))),
+    let handshake =
+        tokio_tungstenite::client_async_with_config(request, stream, Some(ws_config(options.max_packet_size.get())));
+    let (ws, response) = super::transport::within_deadline(
+        deadline,
+        options,
+        "WebSocket handshake",
+        handshake,
+        TransportError::Connection,
     )
-    .await
-    {
-        Ok(result) => result.map_err(ws_error)?,
-        Err(_) => {
-            return Err(ConnectionOutcome::Transport(TransportError::Connection(
-                crate::error::ErrorDetail::timed_out(format!(
-                    "WebSocket handshake timed out after {:?}",
-                    options.connect_timeout
-                )),
-            )));
-        }
-    };
+    .await?
+    .map_err(ws_error)?;
     let selected = response
         .headers()
         .get("Sec-WebSocket-Protocol")

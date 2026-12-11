@@ -6,18 +6,10 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 use bytestring::ByteString;
-use futures_util::SinkExt;
-use tokio::io::AsyncWrite;
 use tokio::sync::watch;
-use tokio::time::timeout;
-use tokio_util::codec::FramedWrite;
 
 use crate::ack::RefusedSubscription;
-use crate::codec::{
-    Disconnect, DisconnectReason, Packet, Subscribe, SubscribeAckReason, SubscriptionOptions, UnsubscribeAckReason,
-    V5Codec,
-};
-use crate::error::ConnectionOutcome;
+use crate::codec::{Packet, Subscribe, SubscribeAckReason, SubscriptionOptions, UnsubscribeAckReason, V5Codec};
 
 /// Active topic filters + options remembered across reconnects (lives on [`super::Connection`]).
 #[derive(Debug)]
@@ -511,27 +503,6 @@ pub(crate) fn fit_to_packet_size(
     }
     fitted
 }
-
-/// Tells the broker why a packet it sent before the session runs ends the connection (§4.13:
-/// the client SHOULD send DISCONNECT with the reason), then hands back `outcome`.
-pub(crate) async fn refuse_packet<W>(
-    framed_write: &mut FramedWrite<W, V5Codec>,
-    reason: DisconnectReason,
-    outcome: ConnectionOutcome,
-) -> ConnectionOutcome
-where
-    W: AsyncWrite + Unpin,
-{
-    let disconnect = async {
-        framed_write.send(Packet::Disconnect(Disconnect::new(reason))).await?;
-        SinkExt::<Packet>::close(framed_write).await
-    };
-    let _ = timeout(REFUSE_DISCONNECT_BUDGET, disconnect).await;
-    outcome
-}
-
-/// Time a [`refuse_packet`] DISCONNECT may take; the connection is being dropped anyway.
-const REFUSE_DISCONNECT_BUDGET: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 mod tests {

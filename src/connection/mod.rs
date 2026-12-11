@@ -24,7 +24,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use futures_util::SinkExt;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
@@ -35,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::write::WriteOutcome;
 use crate::client::{ReconnectPolicy, SharedCredentials};
-use crate::codec::{Disconnect, DisconnectReason, Packet, V5Codec};
+use crate::codec::{Disconnect, DisconnectReason, V5Codec};
 use crate::connection::handshake::invalidate_rejected;
 use crate::error::{
     AuthError, ClientError, ConnectionOutcome, FatalError, ProtocolError, ShutdownError, TransportError,
@@ -663,13 +662,7 @@ impl<H: InboundSink> Connection<H> {
         W: AsyncWrite + Unpin,
     {
         let reason = closing_reason(self.options.will_message.is_some() && self.handles_dropped());
-        // Closing ends TLS with close_notify and WebSocket with a Close frame, as the drained
-        // shutdown does; both stay inside the budget.
-        let disconnect = async {
-            framed_write.send(Packet::Disconnect(Disconnect::new(reason))).await?;
-            SinkExt::<Packet>::close(framed_write).await
-        };
-        let _ = tokio::time::timeout(self.options.shutdown_timeout, disconnect).await;
+        transport::disconnect_and_close(framed_write, reason, self.options.shutdown_timeout).await;
     }
 
     /// Post-handshake session: resubscribe, spawn read/write tasks, supervise until exit.

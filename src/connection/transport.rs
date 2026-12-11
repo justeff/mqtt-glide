@@ -15,11 +15,12 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 
 use super::handshake::{ConnectCredentials, SessionParams, apply_connack, build_connect};
 use super::redirect::ServerRedirect;
-use super::subscriptions::refuse_packet;
 use crate::auth::check_auth_data;
 use crate::client::SharedCredentials;
 use crate::codec::v5::ToReasonCode;
-use crate::codec::{Auth, AuthReasonCode, ConnectAck, DecodeError, DecodedFrame, DisconnectReason, Packet, V5Codec};
+use crate::codec::{
+    Auth, AuthReasonCode, ConnectAck, DecodeError, DecodedFrame, Disconnect, DisconnectReason, Packet, V5Codec,
+};
 use crate::error::ErrorDetail;
 use crate::error::{AuthError, ConnectionOutcome, ProtocolError, TransportError};
 use crate::options::ConnectOptions;
@@ -308,7 +309,28 @@ pub(crate) struct HandshakeProgress {
     pub(crate) last_write: Option<tokio::time::Instant>,
 }
 
-/// [`refuse_packet`] during the handshake: after its DISCONNECT none is owed any more.
+/// Sends a DISCONNECT with `reason` and closes the transport (TLS close_notify, WebSocket Close
+/// frame), within `budget`: the connection ends either way.
+pub(crate) async fn disconnect_and_close<W>(
+    framed_write: &mut FramedWrite<W, V5Codec>,
+    reason: DisconnectReason,
+    budget: Duration,
+) where
+    W: AsyncWrite + Unpin,
+{
+    let disconnect = async {
+        framed_write.send(Packet::Disconnect(Disconnect::new(reason))).await?;
+        SinkExt::<Packet>::close(framed_write).await
+    };
+    let _ = tokio::time::timeout(budget, disconnect).await;
+}
+
+/// Time a DISCONNECT refusing the broker's handshake may take.
+const REFUSE_DISCONNECT_BUDGET: Duration = Duration::from_secs(1);
+
+/// Tells the broker why a packet it sent during the handshake ends the connection (§4.13: the
+/// client SHOULD send DISCONNECT with the reason), then hands back `outcome`; after its
+/// DISCONNECT none is owed any more.
 async fn refuse_after_connect<W>(
     progress: &mut HandshakeProgress,
     framed_write: &mut FramedWrite<W, V5Codec>,
@@ -319,7 +341,8 @@ where
     W: AsyncWrite + Unpin,
 {
     progress.disconnect_owed = false;
-    refuse_packet(framed_write, reason, outcome).await
+    disconnect_and_close(framed_write, reason, REFUSE_DISCONNECT_BUDGET).await;
+    outcome
 }
 
 /// Framed halves with this client's codec limits, for [`establish_session_on`].
@@ -343,10 +366,21 @@ async fn within_connect<T>(
     what: &str,
     step: impl Future<Output = T>,
 ) -> Result<T, ConnectionOutcome> {
+    within_deadline(deadline, options, what, step, TransportError::Connection).await
+}
+
+/// [`within_connect`] for any step of the connect, its timeout reported as `error`.
+pub(crate) async fn within_deadline<T>(
+    deadline: Instant,
+    options: &ConnectOptions,
+    what: &str,
+    step: impl Future<Output = T>,
+    error: fn(ErrorDetail) -> TransportError,
+) -> Result<T, ConnectionOutcome> {
     timeout_at(tokio::time::Instant::from_std(deadline), step)
         .await
         .map_err(|_| {
-            ConnectionOutcome::Transport(TransportError::Connection(ErrorDetail::timed_out(format!(
+            ConnectionOutcome::Transport(error(ErrorDetail::timed_out(format!(
                 "{what} timed out after {:?}",
                 options.connect_timeout
             ))))
@@ -602,24 +636,22 @@ async fn tls_connect(
             let loading = load
                 .loading
                 .get_or_insert_with(|| tokio::task::spawn_blocking(move || tls.client_config()));
-            let config = match timeout_at(tokio::time::Instant::from_std(deadline), loading).await {
-                Ok(loaded) => {
-                    load.loading = None;
-                    match loaded {
-                        Ok(config) => Arc::new(config.map_err(tls_error)?),
-                        Err(error) => {
-                            return Err(tls_error(ErrorDetail::caused_by(
-                                format!("TLS configuration failed: {error}"),
-                                error,
-                            )));
-                        }
-                    }
-                }
-                Err(_) => {
-                    return Err(tls_error(ErrorDetail::timed_out(format!(
-                        "reading the TLS configuration timed out after {:?}",
-                        options.connect_timeout
-                    ))));
+            let loaded = within_deadline(
+                deadline,
+                options,
+                "reading the TLS configuration",
+                loading,
+                TransportError::Tls,
+            )
+            .await?;
+            load.loading = None;
+            let config = match loaded {
+                Ok(config) => Arc::new(config.map_err(tls_error)?),
+                Err(error) => {
+                    return Err(tls_error(ErrorDetail::caused_by(
+                        format!("TLS configuration failed: {error}"),
+                        error,
+                    )));
                 }
             };
             if keep {
@@ -629,21 +661,13 @@ async fn tls_connect(
         }
     };
     let connector = TlsConnector::from(config);
-    match timeout_at(
-        tokio::time::Instant::from_std(deadline),
-        connector.connect(server_name, tcp_stream),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(error)) => {
+    let handshake = connector.connect(server_name, tcp_stream);
+    within_deadline(deadline, options, "TLS handshake", handshake, TransportError::Tls)
+        .await?
+        .map_err(|error| {
             load.built = None;
-            Err(ConnectionOutcome::Transport(TransportError::Tls(error.into())))
-        }
-        Err(_) => Err(ConnectionOutcome::Transport(TransportError::Tls(
-            ErrorDetail::timed_out(format!("TLS handshake timed out after {:?}", options.connect_timeout)),
-        ))),
-    }
+            ConnectionOutcome::Transport(TransportError::Tls(error.into()))
+        })
 }
 
 /// What may come before the session: the CONNACK, or an AUTH of the exchange (§4.12).
