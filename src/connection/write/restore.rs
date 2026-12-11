@@ -29,7 +29,6 @@ use crate::connection::read::HandoffStall;
 use crate::connection::subscriptions::{
     FilterSupport, ResubscribeGroup, SubscriptionRegistry, fit_to_packet_size, restore_retry_delay, without_unsupported,
 };
-use crate::error::ProtocolError;
 
 use super::ack_watch::HoldUp;
 use super::io::{FlushAbort, feed_packet, flush_before_feed, flush_writes};
@@ -171,9 +170,11 @@ impl Restore {
         let now = Instant::now();
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             if !self.hold_up.since_last_look(io.handoff, io.blocked_progress) {
-                return Err(WriteOutcome::Protocol(ProtocolError::Violation(
-                    "no SUBACK for the subscription restore".into(),
-                )));
+                // As any request the broker leaves unanswered (see `ack_watch`).
+                return Err(WriteOutcome::Transport(crate::error::TransportError::Unresponsive {
+                    awaited: crate::error::Awaited::SubAck,
+                    after: self.ack_timeout,
+                }));
             }
             // The client held the answer up: the broker gets the time again.
             self.deadline = Some(crate::util::extend_deadline(now, self.ack_timeout));
@@ -654,7 +655,16 @@ mod tests {
             .await
             .expect("the stall ended in this interval: no verdict");
         let outcome = harness.wake().await.expect_err("no answer");
-        assert!(matches!(outcome, WriteOutcome::Protocol(_)), "{outcome:?}");
+        assert!(
+            matches!(
+                outcome,
+                WriteOutcome::Transport(crate::error::TransportError::Unresponsive {
+                    awaited: crate::error::Awaited::SubAck,
+                    ..
+                })
+            ),
+            "{outcome:?}"
+        );
     }
 
     /// An application request answered meanwhile does not give a lost restore SUBSCRIBE more

@@ -1339,7 +1339,13 @@ async fn unanswered_restore_retry_reconnects() {
         .await
         .expect("missing SUBACK must end the session");
     assert!(
-        matches!(&lost, SessionPhase::Disconnected(ConnectionOutcome::Protocol(_))),
+        matches!(
+            &lost,
+            SessionPhase::Disconnected(ConnectionOutcome::Transport(TransportError::Unresponsive {
+                awaited: crate::Awaited::SubAck,
+                ..
+            }))
+        ),
         "got {lost:?}"
     );
     await_connected(&mut phase).await;
