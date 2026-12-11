@@ -1929,3 +1929,140 @@ async fn interrupted_restore_is_finished_on_a_resumed_session() {
     started.shutdown().await;
     peer.abort();
 }
+
+/// Reconnects after 10 ms, whatever ended the connection, until the driver is told to stop.
+#[derive(Debug, Clone, Copy)]
+struct RetryAll;
+
+impl mqtt_glide::ReconnectPolicy for RetryAll {
+    fn delay_after(&self, outcome: &ConnectionOutcome, _ctx: &mqtt_glide::ReconnectContext) -> Option<Duration> {
+        match outcome {
+            ConnectionOutcome::Shutdown(_) | ConnectionOutcome::Fatal(_) => None,
+            _ => Some(Duration::from_millis(10)),
+        }
+    }
+}
+
+/// Fails the final step of its second exchange, as a server signature that does not verify.
+struct FailSecondFinish(Arc<AtomicUsize>);
+
+struct FinishCounter(Arc<AtomicUsize>);
+
+impl mqtt_glide::Authenticator for FailSecondFinish {
+    type Exchange = FinishCounter;
+    fn method(&self) -> &str {
+        "m"
+    }
+    async fn start(&self) -> Result<(FinishCounter, Option<bytes::Bytes>), AuthError> {
+        Ok((FinishCounter(Arc::clone(&self.0)), None))
+    }
+}
+
+impl mqtt_glide::AuthExchange for FinishCounter {
+    async fn respond(&mut self, _challenge: Option<bytes::Bytes>) -> Result<Option<bytes::Bytes>, AuthError> {
+        Ok(None)
+    }
+    async fn finish(&mut self, _data: Option<bytes::Bytes>) -> Result<(), AuthError> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 1 {
+            return Err(AuthError::Provider("server signature does not verify".into()));
+        }
+        Ok(())
+    }
+}
+
+/// [MQTT-3.2.2-5] A CONNACK with Session Present 0 discards the client's session state even
+/// when the connection then fails on the client's side: the next connection resumes the empty
+/// session that CONNECT created, so the subscriptions are restored and the unacknowledged
+/// publish is not resent into it.
+#[tokio::test]
+async fn a_session_the_broker_lost_is_discarded_even_if_that_connection_fails() {
+    let ack = |present| ConnectAck {
+        session_present: present,
+        auth_method: Some("m".into()),
+        ..ConnectAck::default()
+    };
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let (port, peer) = spawn_peer_broker(move |broker| async move {
+        // 1: a new session; grant the SUBSCRIBE, keep the QoS 1 PUBLISH unanswered, drop.
+        let mut session = broker.accept_session().await;
+        session.expect_connect().await;
+        session.send_connack(ack(false)).await;
+        loop {
+            match session.read.next().await {
+                Some(Ok((DecodedFrame::Publish(_), _))) => break,
+                Some(Ok((DecodedFrame::Control(Packet::Subscribe(subscribe)), _))) => {
+                    session.send_suback_qos0(subscribe.packet_id, 1).await;
+                }
+                Some(Ok(_)) => {}
+                other => panic!("first connection: {other:?}"),
+            }
+        }
+        drop(session);
+        // 2: the broker lost the session; the client's last authentication step fails.
+        let mut session = broker.accept_session().await;
+        session.expect_connect().await;
+        session.send_connack(ack(false)).await;
+        while let Ok(Some(_)) = timeout(Duration::from_millis(300), session.read.next()).await {}
+        drop(session);
+        // 3: the session connection 2 created is present.
+        let mut session = broker.accept_session().await;
+        session.expect_connect().await;
+        session.send_connack(ack(true)).await;
+        let mut seen = Vec::new();
+        while let Ok(Some(Ok((frame, _)))) = timeout(Duration::from_millis(800), session.read.next()).await {
+            match frame {
+                DecodedFrame::Publish(publish) => seen.push(format!("PUBLISH dup={}", publish.meta.dup)),
+                DecodedFrame::Control(Packet::Subscribe(subscribe)) => {
+                    seen.push("SUBSCRIBE".to_owned());
+                    session.send_suback_qos0(subscribe.packet_id, 1).await;
+                }
+                _ => {}
+            }
+        }
+        let _ = seen_tx.send(seen);
+        session.hold().await;
+    })
+    .await;
+
+    let options = local_options(port, "lost-session")
+        .clean_start(false)
+        .session_expiry_interval(300)
+        .connect_timeout(Duration::from_secs(1))
+        .authenticator(FailSecondFinish(Arc::new(AtomicUsize::new(0))));
+    let (tx, _rx) = mpsc::channel::<InboundMessage>(16);
+    let (client, connection, mut phase) =
+        connect(options, static_credentials(), RetryAll, tx, NoopLifecycle).expect("wiring");
+    let run = tokio::spawn(connection.run());
+    wait_for_phase(&mut phase, Duration::from_secs(5), |p| {
+        matches!(p, SessionPhase::Connected { generation: 1, .. })
+    })
+    .await;
+    client
+        .subscribe([("lost/sub", QoS::AtMostOnce)])
+        .await
+        .expect("subscribe");
+    let publisher = client.clone();
+    let publish = tokio::spawn(async move {
+        publisher
+            .publish("lost/pub", "payload")
+            .qos(QoS::AtLeastOnce)
+            .ack_timeout(None)
+            .await
+    });
+    let seen = timeout(Duration::from_secs(10), seen_rx)
+        .await
+        .expect("third connection")
+        .expect("seen");
+    assert_eq!(seen, ["SUBSCRIBE"], "restored, and nothing resent into the new session");
+    let outcome = timeout(Duration::from_secs(1), publish)
+        .await
+        .expect("publish ends")
+        .expect("join");
+    assert!(
+        matches!(&outcome, Err(error) if error.error == mqtt_glide::ClientError::ConnectionLost),
+        "the broker lost it: {outcome:?}"
+    );
+    client.shutdown().await;
+    let _ = timeout(Duration::from_secs(5), run).await;
+    peer.abort();
+}

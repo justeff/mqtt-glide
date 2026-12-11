@@ -76,6 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Less memory: a header announcing a large packet no longer reserves its size up front, and broker texts the client keeps no longer hold on to the read buffer
 - Publishes waiting for the broker's Receive Maximum, or left unsent by the previous connection, go out in writes of about 1 MiB, a WebSocket packet in frames of at most 64 KiB; those a `shutdown()` cuts short are failed if the new broker's Maximum QoS or Retain Available rules them out
 - With one runtime worker, publishes awaited by many tasks share a write: up to four times the throughput on the mock broker
+- A CONNACK saying the broker lost the session discards the client's session state even when that connection then fails (enhanced authentication's last step, for example): the next connection no longer skips restoring the subscriptions, which lost their messages silently, or resends old publishes into the new session
 - A cancelled `PublishWindow::push` or `wait_one` keeps its publish in the window
 - A publish waiting for the broker's Receive Maximum is no longer sent into a connection being lost when a PUBACK frees its slot: it goes to the next connection as never sent, instead of failing with `Delivery::Unknown` or being resent with DUP
 - A panicking `LifecycleHook` no longer aborts the process; `ClientStats::inbound` no longer counts a refused QoS 2 publish

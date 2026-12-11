@@ -140,7 +140,7 @@ where
         for filter in overrides.restore {
             registry.upsert(vec![(ByteString::from(filter), SubscriptionOptions::default())]);
         }
-        registry.begin_session(true);
+        registry.forget_answers();
     }
 
     let writer = SharedWriter::new(framed);

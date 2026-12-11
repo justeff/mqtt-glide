@@ -330,6 +330,15 @@ impl<H: InboundSink> Connection<H> {
         entry.reply.send(Err(give_up_with));
     }
 
+    /// The broker holds no session: unacknowledged publishes are not resent (never-sent ones
+    /// still go) and every remembered subscription waits for its answer again.
+    fn discard_session_state(&self) {
+        self.fail_carried_unacked();
+        if let Ok(mut registry) = self.subscription_registry.write() {
+            registry.forget_answers();
+        }
+    }
+
     /// Fails carried *unacknowledged* publishes: the broker has no session to resend into.
     fn fail_carried_unacked(&self) {
         let unacked = std::mem::take(
@@ -597,6 +606,12 @@ impl<H: InboundSink> Connection<H> {
             result = establish => Some(result),
             () = self.cancel.cancelled() => None,
         };
+        // No session on the broker: the client MUST discard its own state too ([MQTT-3.2.2-5]),
+        // also when this connection ends before it starts, or the next one would resume the
+        // empty session this CONNECT created as if it were the old one.
+        if progress.broker_session_absent {
+            self.discard_session_state();
+        }
         let session = match established {
             Some(Ok(session)) if !self.cancel.is_cancelled() => {
                 self.adopt_assigned_client_id(&session);
@@ -661,7 +676,7 @@ impl<H: InboundSink> Connection<H> {
     async fn run_supervised_session<R, W>(
         &mut self,
         framed_read: FramedRead<R, V5Codec>,
-        mut framed_write: FramedWrite<W, V5Codec>,
+        framed_write: FramedWrite<W, V5Codec>,
         session: SessionParams,
         link: LinkActivity,
     ) -> SessionDisposition
@@ -696,42 +711,17 @@ impl<H: InboundSink> Connection<H> {
         let retain_available = session.retain_available;
         self.inflight.set_publish_capacity(session.server_receive_maximum);
 
-        // Session Present = 1 after Clean Start = 1 is a broker bug. Reconnecting into the same
-        // claim would loop, so this stops (Fatal → no retry). Prefer a Protocol Error
-        // DISCONNECT before dropping TCP when the write half is still open.
         let resumed_session = session.session_present;
-        if !subscriptions::session_resume_consistent(self.options.clean_start, session.session_present) {
-            // Bounded: a broker that stops reading must not hold the driver here.
-            let outcome = subscriptions::refuse_packet(
-                &mut framed_write,
-                DisconnectReason::ProtocolError,
-                ConnectionOutcome::Fatal(FatalError::SessionPresentInconsistent),
-            )
-            .await;
-            drop((framed_read, framed_write));
-            return self.finish_session(outcome).await;
-        }
-        // No session on the broker: the client MUST discard its own state too
-        // ([MQTT-3.2.2-5]), so unacknowledged publishes are not resent. Never-sent ones still go.
-        if !session.session_present {
-            self.fail_carried_unacked();
-        }
-
-        // Clean Start discards broker-side state; a broker answering `session_present = false`
-        // to a resume attempt proves it holds none. Every remembered subscription then waits
-        // for this broker's answer, which the write task asks for.
-        let fresh = subscriptions::needs_resubscribe(self.options.clean_start, session.session_present);
-        let begun = self
+        // What the broker's session never answered waits for the write task to ask: every
+        // remembered subscription when it holds none ([`Self::discard_session_state`]).
+        let unanswered = self
             .subscription_registry
-            .write()
-            .map(|mut registry| registry.begin_session(fresh))
+            .read()
+            .map(|registry| registry.has_unanswered())
             .ok();
-        let restoring = match begun {
-            Some(restoring) => restoring,
-            None => {
-                let poisoned = FatalError::Internal("subscription registry lock poisoned".into());
-                return self.finish_session(ConnectionOutcome::Fatal(poisoned)).await;
-            }
+        let Some(restoring) = unanswered else {
+            let poisoned = FatalError::Internal("subscription registry lock poisoned".into());
+            return self.finish_session(ConnectionOutcome::Fatal(poisoned)).await;
         };
 
         // Not tied to the driver cancel: `MqttClient::shutdown` cancels that too, but an

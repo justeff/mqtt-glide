@@ -124,17 +124,13 @@ impl SubscriptionRegistry {
         entry.refused.is_some()
     }
 
-    /// A new session's broker: without its state (`fresh`), every entry waits for its answer
-    /// again. A resumed session keeps what the broker's session never answered: a connection
-    /// lost while restoring left those filters out of the session it resumes. Returns whether
-    /// any entry waits for an answer.
-    pub(crate) fn begin_session(&mut self, fresh: bool) -> bool {
-        if fresh {
-            for entry in self.entries.values_mut() {
-                entry.unanswered = true;
-            }
+    /// The broker holds no session: every entry waits for its answer again. A resumed session
+    /// keeps only what the broker's session never answered ([`Self::has_unanswered`]): a
+    /// connection lost while restoring left those filters out of the session it resumes.
+    pub(crate) fn forget_answers(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.unanswered = true;
         }
-        self.has_unanswered()
     }
 
     /// Flat snapshot (filter + options), for tests.
@@ -164,7 +160,8 @@ impl SubscriptionRegistry {
         self.grouped(|entry| entry.unanswered)
     }
 
-    fn has_unanswered(&self) -> bool {
+    /// Whether an entry waits for this session's broker to answer it.
+    pub(crate) fn has_unanswered(&self) -> bool {
         self.entries.values().any(|entry| entry.unanswered)
     }
 
@@ -521,29 +518,6 @@ pub(crate) fn fit_to_packet_size(
     fitted
 }
 
-/// Whether prior filters must be re-issued on a fresh session.
-///
-/// Clean Start discards any broker-side session ([MQTT-3.1.2-4] N/A applies), and a broker
-/// answering `session_present = false` to a resume attempt proves it has no stored
-/// subscriptions — in both cases the app-visible subscriptions only exist again after
-/// re-SUBSCRIBE.
-pub(crate) fn needs_resubscribe(clean_start: bool, session_present: bool) -> bool {
-    clean_start || !session_present
-}
-
-/// Whether the broker's Session Present flag is consistent with local session state.
-///
-/// - [MQTT-3.2.2-2]: Clean Start = 1 requires Session Present = 0. A `1` is a broker bug;
-///   reconnecting with Clean Start again will not help, so the driver must stop.
-/// - [MQTT-3.2.2-4]: a client with no Session State must close when Session Present = 1.
-///   A client that connects with Clean Start = 0 always holds Session State: whatever it has
-///   in memory, which after a process restart is empty. A QoS 0/1 client's state is only its
-///   unacknowledged outbound publishes, so an empty one is valid, and resuming the broker's
-///   session (its subscriptions and queued messages) is what Clean Start = 0 asks for.
-pub(crate) fn session_resume_consistent(clean_start: bool, session_present: bool) -> bool {
-    !(clean_start && session_present)
-}
-
 /// Tells the broker why a packet it sent before the session runs ends the connection (§4.13:
 /// the client SHOULD send DISCONNECT with the reason), then hands back `outcome`.
 pub(crate) async fn refuse_packet<W>(
@@ -567,8 +541,6 @@ const REFUSE_DISCONNECT_BUDGET: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 mod tests {
-
-    use rstest::rstest;
 
     use super::*;
     use crate::codec::QoS;
@@ -623,7 +595,7 @@ mod tests {
             (ByteString::from_static("denied"), opts),
         ];
         registry.upsert(filters.clone());
-        registry.begin_session(true);
+        registry.forget_answers();
 
         let reason_string = ByteString::from_static("ACL");
         registry.apply_restore_ack(
@@ -661,7 +633,7 @@ mod tests {
             (ByteString::from_static("again"), opts),
         ];
         registry.upsert(filters.clone());
-        registry.begin_session(true);
+        registry.forget_answers();
         let refused = [SubscribeAckReason::NotAuthorized, SubscribeAckReason::NotAuthorized];
         registry.apply_restore_ack(&filters, &refused, None);
         assert_eq!(rx.borrow().len(), 2);
@@ -789,7 +761,7 @@ mod tests {
             "other subscribes and unsubscribes, and refused ones, must not discard the subscription"
         );
 
-        registry.begin_session(true);
+        registry.forget_answers();
         registry.apply_restore_ack(&[(keep.clone(), opts)], &[SubscribeAckReason::NotAuthorized], None);
         assert_eq!(
             registry.snapshot_grouped(),
@@ -805,28 +777,6 @@ mod tests {
         assert!(registry.snapshot_grouped().is_empty());
     }
 
-    /// `clean_start = false` with `session_present = false` must resubscribe — the broker
-    /// proved it holds no session, so skipping the re-SUBSCRIBE would silently lose the
-    /// app-visible subscriptions.
-    #[rstest]
-    #[case::clean_start_discards(true, false, true)]
-    #[case::clean_start_even_if_present(true, true, true)]
-    #[case::resumed_session_kept(false, true, false)]
-    #[case::lost_session_rebuilt(false, false, true)]
-    fn resubscribe_decision(#[case] clean_start: bool, #[case] session_present: bool, #[case] expected: bool) {
-        assert_eq!(needs_resubscribe(clean_start, session_present), expected);
-    }
-
-    /// Session Present consistency: Clean Start forbids Present=1; Clean Start 0 accepts both.
-    #[rstest]
-    #[case::clean_start_rejects_present(true, true, false)]
-    #[case::clean_start_ok(true, false, true)]
-    #[case::resume(false, true, true)]
-    #[case::no_session_on_broker(false, false, true)]
-    fn session_resume_consistency(#[case] clean_start: bool, #[case] session_present: bool, #[case] expected: bool) {
-        assert_eq!(session_resume_consistent(clean_start, session_present), expected);
-    }
-
     fn filter(name: &str) -> (ByteString, SubscriptionOptions) {
         (ByteString::from(name), SubscriptionOptions::default())
     }
@@ -839,7 +789,7 @@ mod tests {
         let mut registry = SubscriptionRegistry::new(refused_tx);
         let refused = vec![filter("refused")];
         registry.upsert(refused.clone());
-        registry.begin_session(true);
+        registry.forget_answers();
 
         let buffer = bytes::Bytes::from(vec![b'x'; 4096]);
         let reason_string = ByteString::try_from(buffer.slice(100..103)).expect("utf-8");
@@ -869,11 +819,12 @@ mod tests {
             filter("gone"),
         ];
         registry.upsert(all.clone());
-        registry.begin_session(true);
+        registry.forget_answers();
         registry.apply_restore_ack(&all[1..2], &[SubscribeAckReason::NotAuthorized], None);
         assert_eq!(refused_rx.borrow().len(), 1);
 
-        assert!(registry.begin_session(true), "a fresh session waits for every entry");
+        registry.forget_answers();
+        assert!(registry.has_unanswered(), "a fresh session waits for every entry");
         assert_eq!(registry.unanswered_grouped().len(), 1, "one SUBSCRIBE granted them");
         assert!(registry.refused_grouped().is_empty(), "the restore asks, not the retry");
         assert_eq!(refused_rx.borrow().len(), 1, "the refusal stays listed until answered");
@@ -892,10 +843,9 @@ mod tests {
         assert!(registry.needs_asking("refuse"), "refused: the retry asks");
         assert_eq!(registry.refused_grouped().len(), 1, "one SUBSCRIBE granted them");
 
-        assert!(!registry.begin_session(false), "a resumed session waits for none");
-        registry.begin_session(true);
+        registry.forget_answers();
         assert!(
-            registry.begin_session(false),
+            registry.has_unanswered(),
             "a resumed session waits for what the last one left unanswered"
         );
         assert_eq!(registry.unanswered_grouped().len(), 2, "two SUBSCRIBEs granted them");
@@ -909,11 +859,11 @@ mod tests {
         let mut registry = SubscriptionRegistry::new(refused_tx);
         let filters = vec![filter("a"), filter("b"), filter("c")];
         registry.upsert(filters.clone());
-        registry.begin_session(true);
+        registry.forget_answers();
         let granted = [SubscribeAckReason::GrantedQos0; 3];
         registry.apply_restore_ack(&filters, &granted, None);
         assert!(!registry.has_refused());
-        registry.begin_session(true);
+        registry.forget_answers();
         assert!(!refused_rx.has_changed().unwrap(), "nothing refused: not republished");
 
         let refused = [SubscribeAckReason::NotAuthorized; 3];

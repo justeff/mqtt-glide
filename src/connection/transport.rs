@@ -241,7 +241,13 @@ where
         progress.last_write = Some(tokio::time::Instant::now());
     };
     let session = match apply_connack(options.keep_alive, session_expiry, client_id, &ack) {
-        Ok(session) => session,
+        // What the CONNACK settles holds from here on, also for a DISCONNECT the checks below
+        // send ([MQTT-3.2.2-15]) and for the caller if they end the connection.
+        Ok(session) => {
+            progress.broker_session_absent = !session.session_present;
+            apply_session_limits_to_codecs(framed_write, &session);
+            session
+        }
         Err(outcome) => {
             // The broker refused the CONNECT; it closes the connection, nothing more is owed.
             progress.disconnect_owed = false;
@@ -249,9 +255,11 @@ where
             return Err(auth_failed(outcome).await);
         }
     };
-    // A CONNECT without Client Identifier starts a new one ([MQTT-3.1.3-7]): no session can be
-    // present. Reconnecting into the same claim would loop, so this stops the driver.
-    if client_id.is_empty() && session.session_present {
+    // No session can be present for a CONNECT without Client Identifier, which starts a new one
+    // ([MQTT-3.1.3-7]), nor after Clean Start ([MQTT-3.2.2-2]). Reconnecting into the same claim
+    // would loop, so this stops the driver. After Clean Start 0 either answer is valid
+    // ([MQTT-3.2.2-4]): the client's state may be empty, after a process restart for example.
+    if session.session_present && (client_id.is_empty() || options.clean_start) {
         let outcome = ConnectionOutcome::Fatal(crate::FatalError::SessionPresentInconsistent);
         return Err(refuse_after_connect(progress, framed_write, DisconnectReason::ProtocolError, outcome).await);
     }
@@ -282,7 +290,6 @@ where
             protocol_violation("CONNACK Authentication Method or Data without a method in CONNECT ([MQTT-4.12.0-6])");
         return Err(refuse_after_connect(progress, framed_write, DisconnectReason::ProtocolError, outcome).await);
     }
-    apply_session_limits_to_codecs(framed_write, &session);
     Ok(session)
 }
 
@@ -295,6 +302,9 @@ pub(crate) struct HandshakeProgress {
     pub(crate) disconnect_owed: bool,
     /// Where a CONNACK that refused the client redirected it (§4.11).
     pub(crate) redirect: Option<ServerRedirect>,
+    /// A successful CONNACK said Session Present 0: the broker holds no session for this
+    /// client, whether or not the handshake goes on.
+    pub(crate) broker_session_absent: bool,
     /// When the client last wrote to the broker (CONNECT or an AUTH answer): Keep Alive counts
     /// from there ([MQTT-3.1.2-22]), not from the start of the session.
     pub(crate) last_write: Option<tokio::time::Instant>,

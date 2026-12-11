@@ -366,7 +366,7 @@ mod tests {
         for filter in filters(names) {
             registry.upsert(vec![filter]);
         }
-        registry.begin_session(true);
+        registry.forget_answers();
         let all = filters(names);
         registry.apply_restore_ack(&all, &vec![SubscribeAckReason::NotAuthorized; all.len()], None);
         Arc::new(RwLock::new(registry))
@@ -690,7 +690,7 @@ mod tests {
             let mut registry = harness.registry.write().unwrap();
             registry.upsert(filters(&["restore/a"]));
             registry.upsert(filters(&["restore/b"]));
-            registry.begin_session(true);
+            registry.forget_answers();
         }
         let (ready_tx, mut ready_rx) = oneshot::channel();
         harness.restore = Restore::new(Some(ready_tx), Duration::from_secs(30), FilterSupport::default(), true);
@@ -715,7 +715,7 @@ mod tests {
             let mut registry = harness.registry.write().unwrap();
             registry.upsert(filters(&["restore/a"]));
             registry.upsert(filters(&["restore/b"]));
-            registry.begin_session(true);
+            registry.forget_answers();
         }
         let unsubscribe = harness.unsubscribe("restore/b");
         let (ready_tx, mut ready_rx) = oneshot::channel();
