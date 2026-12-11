@@ -527,7 +527,7 @@ impl Reauth {
             let _ = reply.send(Err(ClientError::ConnectionLost));
             return Err(Failure {
                 reason: None,
-                outcome: ReadOutcome::PeerClosed,
+                outcome: ReadOutcome::WriteTaskGone,
             });
         }
         self.arm();

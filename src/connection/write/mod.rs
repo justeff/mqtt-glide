@@ -834,20 +834,16 @@ where
     async fn end_lost(
         &mut self,
         framed: &mut FramedWrite<W, V5Codec>,
-        mut outcome: WriteOutcome,
+        outcome: WriteOutcome,
         mut reason: Option<DisconnectReason>,
     ) -> WriteOutcome {
         let pending_acks = self.links.shared.pending_acks();
-        match self.apply_queued_acks() {
-            Ok(queued) => reason = reason.or(pending_acks.owed_disconnect()).or(queued),
-            // A broken acknowledgement in the queue is the broker's violation.
-            Err(broken) => {
-                reason = Some(DisconnectReason::ProtocolError);
-                if matches!(outcome, WriteOutcome::Cancelled) {
-                    outcome = broken;
-                }
-            }
-        }
+        reason = match self.apply_queued_acks() {
+            Ok(queued) => reason.or(pending_acks.owed_disconnect()).or(queued),
+            // A broken acknowledgement in the queue is the broker's violation. The outcome
+            // stays: a cancel came from the read task's end, whose reason decides.
+            Err(_) => Some(DisconnectReason::ProtocolError),
+        };
         if !matches!(outcome, WriteOutcome::Transport(_)) {
             io::send_last_disconnect(framed, reason, pending_acks, io::PENDING_DISCONNECT_BUDGET).await;
         }

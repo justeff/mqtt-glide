@@ -1491,6 +1491,41 @@ async fn protocol_disconnect_does_not_wait_for_a_stalled_close() {
     peer.abort();
 }
 
+/// A protocol DISCONNECT queued behind inbound PUBACKs goes out with them and closes the
+/// transport once: a close that never completes holds the write task for one budget after the
+/// cancel, not two.
+#[tokio::test(start_paused = true)]
+async fn a_queued_protocol_disconnect_waits_for_a_stalled_close_once() {
+    let (task_end, mut peer_end) = tokio::io::duplex(DUPLEX_BUFFER);
+    let framed = FramedWrite::new(StalledClose(task_end), V5Codec::with_max_packet_size(0));
+    let peer = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut peer_end, &mut seen).await;
+    });
+    let harness = spawn_write_task(framed, WriteSessionOverrides::default());
+    // Queued before the write task first runs, so the DISCONNECT is taken up behind the PUBACKs.
+    harness.queue_inbound_acks(&[1, 2]);
+    harness
+        .control_tx
+        .try_send(ControlMessage::ProtocolDisconnect(DisconnectReason::ProtocolError))
+        .expect("protocol disconnect");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let cancelled_at = tokio::time::Instant::now();
+    harness.cancel.cancel();
+    let outcome = timeout(Duration::from_secs(5), harness.join)
+        .await
+        .expect("the write task gives up on the close")
+        .expect("write join");
+    assert_eq!(outcome, WriteOutcome::Cancelled);
+    let waited = cancelled_at.elapsed();
+    assert!(
+        waited <= io::PENDING_DISCONNECT_BUDGET,
+        "waited {waited:?} for the stalled close after the cancel"
+    );
+    peer.abort();
+}
+
 /// PUBACKs that are already queued are all taken before the publishes parked behind the
 /// broker's Receive Maximum go out, so the freed slots share one write instead of one each.
 #[tokio::test(start_paused = true)]
@@ -3325,6 +3360,61 @@ async fn a_bad_suback_ends_the_session_but_completes_the_puback_behind_it() {
         .expect("join");
     assert!(matches!(outcome, WriteOutcome::Protocol(_)), "{outcome:?}");
     assert!(matches!(ticket.rx.await, Ok(Ok(_))), "the PUBACK was dropped");
+    let frame = timeout(Duration::from_secs(2), peer.next()).await.expect("a frame");
+    assert!(
+        matches!(
+            frame,
+            Some(Ok((DecodedFrame::Control(Packet::Disconnect(ref d)), _))) if d.reason_code == DisconnectReason::ProtocolError
+        ),
+        "{frame:?}"
+    );
+}
+
+/// A bad SUBACK still queued when the read task's end cancels the write task: the DISCONNECT
+/// says 0x82, but the outcome stays `Cancelled`, so the read task's reason (a broker DISCONNECT,
+/// a closed inbound sink) decides the session's end.
+#[tokio::test(start_paused = true)]
+async fn a_bad_suback_left_at_a_cancel_leaves_the_end_to_the_read_task() {
+    use crate::codec::{DecodedFrame, Packet};
+
+    let (framed, peer_end) = duplex_framed_write();
+    let harness = spawn_write_task(framed, WriteSessionOverrides::default());
+    let (subscribed, _subscribe_rx) = oneshot::channel();
+    harness
+        .command_tx
+        .send(ClientCommand::Subscribe {
+            id: None,
+            filters: vec![(ByteString::from_static("t/s"), SubscriptionOptions::default())],
+            reply: subscribed,
+        })
+        .await
+        .expect("subscribe");
+    let mut peer = FramedRead::new(peer_end, V5Codec::with_max_packet_size(0));
+    let subscribe_id = loop {
+        let frame = timeout(Duration::from_secs(2), peer.next())
+            .await
+            .expect("a frame")
+            .expect("open")
+            .expect("decodes");
+        if let DecodedFrame::Control(Packet::Subscribe(subscribe)) = frame.0 {
+            break subscribe.packet_id;
+        }
+    };
+    let ControlMessage::SubscribeAck { mut ack, generation } = subscribe_ack(subscribe_id) else {
+        unreachable!()
+    };
+    ack.status.push(crate::codec::SubscribeAckReason::GrantedQos1);
+    harness
+        .control_tx
+        .try_send(ControlMessage::SubscribeAck { ack, generation })
+        .expect("suback");
+    harness.cancel.cancel();
+
+    let outcome = timeout(Duration::from_secs(3), harness.join)
+        .await
+        .expect("write task ends")
+        .expect("join");
+    assert_eq!(outcome, WriteOutcome::Cancelled);
     let frame = timeout(Duration::from_secs(2), peer.next()).await.expect("a frame");
     assert!(
         matches!(

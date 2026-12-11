@@ -684,17 +684,14 @@ where
     match control {
         #[cfg(test)]
         ControlMessage::PingReq => send_packet(framed, Packet::PingRequest, flush_abort).await.err(),
-        ControlMessage::ProtocolDisconnect(reason) => {
-            if let Err(outcome) = send_protocol_disconnect(framed, reason, flush_abort, pending_acks).await {
-                return Some(outcome);
-            }
-            // Bounded: a TLS or WebSocket close waits for a peer that may have stopped reading.
-            let _ = tokio::time::timeout(PENDING_DISCONNECT_BUDGET, framed.close()).await;
-            if let FlushAbort::Hot { cancel, .. } = flush_abort {
-                cancel.cancelled().await;
-            }
-            Some(WriteOutcome::Cancelled)
-        }
+        // The hot exit that follows closes the transport at once, within its budget; the read
+        // task that asked has ended with its reason, which decides (see `read_decides`).
+        ControlMessage::ProtocolDisconnect(reason) => Some(
+            send_protocol_disconnect(framed, reason, flush_abort, pending_acks)
+                .await
+                .err()
+                .unwrap_or(WriteOutcome::Cancelled),
+        ),
         ControlMessage::AcksPending => {
             if let Err(outcome) = pending_acks.feed(framed, inbound_publish_ack_counter) {
                 return Some(outcome);

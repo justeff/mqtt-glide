@@ -2366,3 +2366,34 @@ async fn a_panicking_lifecycle_hook_is_not_called_again_while_unwinding() {
         *phase.borrow()
     );
 }
+
+/// One outcome from both session tasks, whatever order they ended in: a read task that only
+/// found the write task gone, or was stopped, leaves it to the write task's outcome.
+#[rstest::rstest]
+#[case::write_gone_defers_to_the_write(
+    ReadOutcome::WriteTaskGone,
+    WriteOutcome::BrokerViolation(ProtocolError::TopicAliasNotSupported),
+    false
+)]
+#[case::shutdown_drain_wins(ReadOutcome::PeerClosed, WriteOutcome::Shutdown, false)]
+#[case::stopped_write_defers(ReadOutcome::PeerClosed, WriteOutcome::Cancelled, true)]
+#[case::stopped_read_defers(ReadOutcome::Cancelled, WriteOutcome::CommandChannelClosed, false)]
+#[case::read_knows_why_the_write_failed(ReadOutcome::Protocol(ProtocolError::TopicAliasNotSupported), WriteOutcome::Transport(TransportError::Connection("reset".into())), true)]
+#[case::a_closed_sink_beats_a_broken_suback(
+    ReadOutcome::InboundSinkClosed,
+    WriteOutcome::Protocol(ProtocolError::TopicAliasNotSupported),
+    true
+)]
+#[case::a_broker_disconnect_beats_a_broken_suback(
+    ReadOutcome::BrokerDisconnect(Default::default()),
+    WriteOutcome::BrokerViolation(ProtocolError::TopicAliasNotSupported),
+    true
+)]
+#[case::both_lost_the_link(ReadOutcome::PeerClosed, WriteOutcome::Transport(TransportError::Connection("reset".into())), false)]
+fn one_outcome_from_both_session_tasks(
+    #[case] read: ReadOutcome,
+    #[case] write: WriteOutcome,
+    #[case] read_decides: bool,
+) {
+    assert_eq!(<Connection>::read_decides(&Ok(read), &Ok(write)), read_decides);
+}

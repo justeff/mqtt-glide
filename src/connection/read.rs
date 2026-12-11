@@ -32,6 +32,8 @@ pub(crate) enum ReadOutcome {
     InboundSinkClosed,
     /// Peer closed the TCP stream.
     PeerClosed,
+    /// The write task ended first and dropped the control channel: its outcome decides.
+    WriteTaskGone,
     /// Socket / decode I/O failure.
     Transport(TransportError),
     /// Broker sent DISCONNECT with a reason code (classified in the coordinator).
@@ -295,7 +297,7 @@ where
                     return outcome;
                 }
                 if acks.send(control_tx).await.is_err() {
-                    return ReadOutcome::PeerClosed;
+                    return ReadOutcome::WriteTaskGone;
                 }
             }
         }
@@ -571,7 +573,7 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
             PublishAccept::Accepted => {}
             PublishAccept::CutOff => return Some(ReadOutcome::Cancelled),
             PublishAccept::Closed => return Some(ReadOutcome::InboundSinkClosed),
-            PublishAccept::WriteTaskGone => return Some(ReadOutcome::PeerClosed),
+            PublishAccept::WriteTaskGone => return Some(ReadOutcome::WriteTaskGone),
         }
     }
     // PUBACK only after successful handoff accept (enqueue-before-ack); written with the burst.
@@ -773,7 +775,7 @@ async fn send_ack(control_tx: &mpsc::Sender<ControlMessage>, message: ControlMes
         Err(mpsc::error::TrySendError::Full(message)) => control_tx.send(message).await.is_ok(),
         Err(mpsc::error::TrySendError::Closed(_)) => false,
     };
-    (!sent).then_some(ReadOutcome::PeerClosed)
+    (!sent).then_some(ReadOutcome::WriteTaskGone)
 }
 
 /// Hands the PUBACKs read so far to the write task: one message for the burst, not one each.
@@ -1301,7 +1303,7 @@ mod tests {
         drop(control_rx);
         assert_eq!(
             super::send_ack(&control_tx, super::ControlMessage::FlushWrites).await,
-            Some(super::ReadOutcome::PeerClosed)
+            Some(super::ReadOutcome::WriteTaskGone)
         );
     }
 }

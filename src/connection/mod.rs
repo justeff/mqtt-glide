@@ -1140,16 +1140,10 @@ impl<H: InboundSink> Connection<H> {
             ),
             _ => (None, None),
         };
-        match first {
+        let (read_result, write_result) = match first {
             FirstResult::Read(read_result) => {
                 write_cancel.cancel();
-                let write_result = write_handle.as_mut().await;
-                // Prefer write's graceful DISCONNECT over read cut-off Cancelled.
-                if matches!(&write_result, Ok(WriteOutcome::Shutdown)) {
-                    return (Self::map_write_outcome(write_result), None, None);
-                }
-                let (redirect, broker_reason) = redirect_of(&read_result);
-                (Self::map_read_outcome(read_result), redirect, broker_reason)
+                (read_result, write_handle.as_mut().await)
             }
             FirstResult::Write(write_result) => {
                 // A write that failed on the socket the broker is closing: the read task may
@@ -1168,25 +1162,46 @@ impl<H: InboundSink> Connection<H> {
                     Some(read_result) => read_result,
                     None => read_handle.as_mut().await,
                 };
-                let (redirect, broker_reason) = redirect_of(&read_result);
-                // The read task knows why the link ended, and the write failed on the closing
-                // socket: that reason decides, not the write error it caused. A broker's
-                // DISCONNECT (a takeover waits longer, 0x87 drops the credentials), a refused
-                // re-authentication, an inbound sink the application closed, which must stop
-                // the client rather than reconnect, or a protocol violation of the broker.
-                if write_failed
-                    && matches!(
-                        &read_result,
-                        Ok(ReadOutcome::BrokerDisconnect(_)
-                            | ReadOutcome::Auth(_)
-                            | ReadOutcome::InboundSinkClosed
-                            | ReadOutcome::Protocol(_))
-                    )
-                {
-                    return (Self::map_read_outcome(read_result), redirect, broker_reason);
-                }
-                (Self::map_write_outcome(write_result), redirect, broker_reason)
+                (read_result, write_result)
             }
+        };
+        if !Self::read_decides(&read_result, &write_result) {
+            return (Self::map_write_outcome(write_result), None, None);
+        }
+        let (redirect, broker_reason) = redirect_of(&read_result);
+        (Self::map_read_outcome(read_result), redirect, broker_reason)
+    }
+
+    /// Whether the read task's outcome ends the session rather than the write task's, whichever
+    /// ended first. Only then do the broker's redirect and DISCONNECT reason count.
+    fn read_decides(
+        read: &Result<ReadOutcome, tokio::task::JoinError>,
+        write: &Result<WriteOutcome, tokio::task::JoinError>,
+    ) -> bool {
+        match (read, write) {
+            // A `shutdown()` drain ended the session; the read task was only cut off.
+            (_, Ok(WriteOutcome::Shutdown)) => false,
+            (Err(_), _) => true,
+            (_, Err(_)) => false,
+            // The task the other's end stopped knows nothing of its own.
+            (Ok(ReadOutcome::Cancelled | ReadOutcome::WriteTaskGone), _) => false,
+            (_, Ok(WriteOutcome::Cancelled)) => true,
+            // The read task knows why the connection ends: that reason decides, not the write
+            // error it caused on the closing socket, nor a broken acknowledgement the write task
+            // came across meanwhile. A broker's DISCONNECT (a redirect, a takeover waits longer,
+            // 0x87 drops the credentials), a refused re-authentication, an inbound sink the
+            // application closed, which must stop the client rather than reconnect, or a
+            // protocol violation of the broker.
+            (
+                Ok(
+                    ReadOutcome::BrokerDisconnect(_)
+                    | ReadOutcome::Auth(_)
+                    | ReadOutcome::InboundSinkClosed
+                    | ReadOutcome::Protocol(_),
+                ),
+                Ok(WriteOutcome::Transport(_) | WriteOutcome::Protocol(_) | WriteOutcome::BrokerViolation(_)),
+            ) => true,
+            _ => false,
         }
     }
 
@@ -1198,6 +1213,9 @@ impl<H: InboundSink> Connection<H> {
             Ok(ReadOutcome::InboundSinkClosed) => ConnectionOutcome::Fatal(FatalError::InboundSinkClosed),
             Ok(ReadOutcome::PeerClosed) => {
                 ConnectionOutcome::Transport(TransportError::Connection("peer closed".into()))
+            }
+            Ok(ReadOutcome::WriteTaskGone) => {
+                ConnectionOutcome::Fatal(FatalError::Internal("the write task dropped its channel".into()))
             }
             Ok(ReadOutcome::BrokerDisconnect(disconnect)) => map_broker_disconnect_outcome(&disconnect),
             Ok(ReadOutcome::Transport(error)) => ConnectionOutcome::Transport(error),
