@@ -299,20 +299,20 @@ Up to the broker: dropping messages after their Message Expiry Interval, rebalan
 
 ## Performance
 
-Mosquitto `2.1.2-alpine` with its default flow control, 256 B, QoS 1. Linux in a Podman VM on Apple M5 Max, client on 4 pinned vCPUs, broker and publisher on their own. Median of 5 runs, clients taking turns (msg/s · CPU ns/msg; **bold** = best in row):
+Mosquitto `2.1.2-alpine` with its default flow control, 256 B, QoS 1. Linux on an Intel Core Ultra 7 258V laptop, client on 2 pinned P-cores, broker and publisher on one each. Median of 5 runs, clients taking turns (msg/s · CPU ns/msg; **bold** = best in row):
 
 | Scenario | glide | rumqttc-v5-next 0.34.0 | mqtt5 0.50.0 |
 |----------|------:|--------:|------:|
-| 8 callers sharing one client | **148 635** · **7 429** | 137 952 · 7 727 | 83 025 · 13 476 |
-| 64 callers sharing one client | **245 808** · **5 970** | 162 071 · 9 578 | 114 131 · 14 295 |
-| 512 callers sharing one client | **245 557** · **6 006** | 162 979 · 9 483 | 114 442 · 14 324 |
-| 50 000 msg/s offered, p50 / p99 | **642 / 1 624 µs** · **18 619** | 832 / 1 870 µs · 21 993 | 826 / 1 879 µs · 27 229 |
-| Receiving, PUBACK after the app queue | **102 461** · **3 550** | 102 166 · 4 698 | n/a |
+| 8 callers sharing one client | **331 667** · **4 047** | 219 416 · 5 539 | 167 515 · 8 567 |
+| 64 callers sharing one client | **362 616** · **3 961** | 234 304 · 6 310 | 179 111 · 8 657 |
+| 512 callers sharing one client | **360 898** · **3 945** | 236 607 · 6 212 | 179 145 · 8 613 |
+| 50 000 msg/s offered, p50 / p99 | **133 / 232 µs** · **4 884** | 208 / 354 µs · 6 914 | 259 / 475 µs · 9 153 |
+| Receiving, PUBACK after the app queue | 184 746 · **2 959** | **197 721** · 3 861 | n/a |
 
-- glide publishes fastest and cheapest at every caller count and has the lowest latency at a fixed load. Against a broker that is never the bottleneck (mock), its pipelined publishing is 5 to 22× the peers'.
-- Receiving, all three reach Mosquitto's ceiling (about 100k msg/s at QoS 1); glide at the least CPU per message.
+- glide publishes fastest and cheapest at every caller count and has the lowest latency at a fixed load. Against a broker that is never the bottleneck (mock), its pipelined publishing is 6 to 11× the peers'.
+- Receiving, all three reach Mosquitto's ceiling (about 190k msg/s at QoS 1); glide at the least CPU per message.
 
-[`BENCHMARKS.md`](BENCHMARKS.md) has the other scenarios, the fairness rules and an x86 cross-check; [`benches/README.md`](benches/README.md) how to run them yourself.
+[`BENCHMARKS.md`](BENCHMARKS.md) has the other scenarios and the fairness rules; [`benches/README.md`](benches/README.md) how to run them yourself.
 
 ## License
 

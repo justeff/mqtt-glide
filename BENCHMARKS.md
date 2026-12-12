@@ -6,14 +6,14 @@ Detail pages with every scenario and level: [stock Mosquitto](benches/results/mo
 
 ## Verdict
 
-- **Publishing (Mosquitto, QoS 1):** glide leads at every caller count with the lowest CPU and latency: 149k / 246k / 246k msg/s at 8 / 64 / 512 callers, rumqttc 138k to 163k, mqtt5 83k to 114k.
-- **Publishing at 50 000 msg/s offered:** all three keep up; glide 18.6 µs CPU per publish, p50 / p99 0.64 / 1.6 ms; rumqttc 22.0 µs, 0.83 / 1.9 ms; mqtt5 27.2 µs, 0.83 / 1.9 ms.
-- **Receiving from Mosquitto:** the broker is the limit, all three get about 102k msg/s at QoS 1 and 220k at QoS 0. glide at the lowest CPU: 3.6 µs per QoS 1 message (PUBACK after the app queue), rumqttc 4.7 µs with the same policy and 4.1 µs with PUBACK on decode, mqtt5 4.3 µs.
-- **Mosquitto without flow control** (Receive Maximum 65 535, a separate run): glide about the same at 232k / 249k msg/s with 64 / 512 callers; mqtt5 80k, rumqttc 7.9k.
-- **Client ceiling (mock):** publishing QoS 0 pipelined 3.23M msg/s against 195k and 146k; QoS 1 882k against 174k and 135k. Receiving QoS 0 3.81M against 2.60M and 1.40M; QoS 1 2.51M, 11× rumqttc with the same ack policy.
-- **QoS 0 publish latency:** rumqttc's `publish().await` returns sooner (p50 51 vs 110 µs at 50 000 msg/s on the mock); the return points differ, see [Fairness rules](#fairness-rules).
-- **Broker capping deliveries at 32:** glide receives 836k msg/s, rumqttc 245k with the same policy and 781k with PUBACK on decode, mqtt5 244k.
-- **Payload size:** glide leads at every size, closest receiving 16 KiB at QoS 0 (270k vs 252k); publishing 16 KiB at QoS 1 it reaches 399k msg/s against 133k and 121k.
+- **Publishing (Mosquitto, QoS 1):** glide leads at every caller count with the lowest CPU and latency: 332k / 363k / 361k msg/s at 8 / 64 / 512 callers, rumqttc 219k to 237k, mqtt5 168k to 179k.
+- **Publishing at 50 000 msg/s offered:** all three keep up; glide 4.9 µs CPU per publish, p50 / p99 0.13 / 0.23 ms; rumqttc 6.9 µs, 0.21 / 0.35 ms; mqtt5 9.2 µs, 0.26 / 0.48 ms.
+- **Receiving from Mosquitto:** the broker is the limit, all three get about 190k msg/s at QoS 1 and 385k at QoS 0. glide at the lowest CPU: 3.0 µs per QoS 1 message (PUBACK after the app queue), rumqttc 3.9 µs with the same policy and 3.6 µs with PUBACK on decode, mqtt5 3.5 µs.
+- **Mosquitto without flow control** (Receive Maximum 65 535, a separate run): glide about the same at 372k / 396k msg/s with 64 / 512 callers; mqtt5 156k / 157k, rumqttc 4.6k / 4.7k.
+- **Client ceiling (mock):** publishing QoS 0 pipelined 2.60M msg/s against 282k and 229k; QoS 1 1.49M against 226k and 201k. Receiving QoS 0 4.80M against 2.26M and 1.71M; QoS 1 3.98M, 13× rumqttc with the same ack policy.
+- **QoS 0 publish latency:** rumqttc's `publish().await` returns sooner (p50 32 vs 54 µs at 50 000 msg/s on the mock); the return points differ, see [Fairness rules](#fairness-rules).
+- **Broker capping deliveries at 32:** glide receives 1.41M msg/s, rumqttc 320k with the same policy and 1.17M with PUBACK on decode, mqtt5 329k.
+- **Payload size:** glide leads at every size, closest receiving 16 KiB at QoS 0 (250k vs 236k); publishing 16 KiB at QoS 1 it reaches 422k msg/s against 168k and 132k.
 
 ## Summary
 
@@ -23,28 +23,28 @@ Detail pages with every scenario and level: [stock Mosquitto](benches/results/mo
 
 | Scenario | glide | rumqttc | mqtt5 |
 |---|---:|---:|---:|
-| Outbound concurrent, 8 callers | **148 635** ±1% · **7 429** · **53.0** / **94.5** / **110** µs | 137 952 ±1% · 7 727 · 58.3 / 102 / 118 µs | 83 025 ±1% · 13 476 · 97.3 / 143 / 162 µs |
-| Outbound concurrent, 64 callers | **245 808** ±0% · **5 970** · **259** / **325** / **360** µs | 162 071 ±1% · 9 578 · 393 / 478 / 514 µs | 114 131 ±1% · 14 295 · 558 / 784 / 851 µs |
-| Outbound concurrent, 512 callers | **245 557** ±1% · **6 006** · **2 085** / **2 222** / **2 262** µs | 162 979 ±1% · 9 483 · 3 140 / 3 365 / 3 432 µs | 114 442 ±1% · 14 324 · 4 473 / 5 066 / 5 211 µs |
-| Outbound pipelined | **254 104** ±1% · **3 056** | 218 380 ±11% · 3 883 | 130 316 ±1% · 16 060 |
-| Outbound rate, 50 000 msg/s offered | 49 041 ±0% · **18 619** · **642** / **1 624** / **2 151** µs | 49 259 ±0% · 21 993 · 832 / 1 870 / 2 444 µs | **49 357** ±0% · 27 229 · 826 / 1 879 / 2 243 µs |
-| Ingress load, QoS 0 | 216 919 ±1% · **1 602** | **222 875** ±0% · 1 977 | 221 468 ±2% · 1 849 |
-| Ingress load, QoS 1, PUBACK after the app queue | **102 461** ±0% · **3 550** | 102 166 ±1% · 4 698 | n/a (`no_manual_ack`) |
-| Ingress load, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | 103 706 ±1% · **4 080** | **104 431** ±0% · 4 254 |
-| Ingress rate 50 000 msg/s, QoS 1, PUBACK after the app queue | **49 848** ±0% · **4 495** · **237** / 317 / **353** µs | 49 847 ±0% · 5 808 · 240 / **316** / 369 µs | n/a (`no_manual_ack`) |
-| Ingress rate 50 000 msg/s, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | 49 849 ±0% · **5 209** · **237** / **313** / **358** µs | **49 860** ±0% · 5 471 · 243 / 318 / 462 µs |
+| Outbound concurrent, 8 callers | **331 667** ±2% · **4 047** · **23.3** / **40.6** / **48.1** µs | 219 416 ±3% · 5 539 · 36.2 / 54.0 / 64.5 µs | 167 515 ±1% · 8 567 · 50.4 / 67.0 / 77.9 µs |
+| Outbound concurrent, 64 callers | **362 616** ±0% · **3 961** · **175** / **205** / **217** µs | 234 304 ±1% · 6 310 · 269 / 304 / 546 µs | 179 111 ±0% · 8 657 · 356 / 453 / 739 µs |
+| Outbound concurrent, 512 callers | **360 898** ±1% · **3 945** · **1 411** / **1 481** / **2 955** µs | 236 607 ±2% · 6 212 · 2 160 / 2 270 / 3 895 µs | 179 145 ±1% · 8 613 · 2 846 / 3 224 / 4 733 µs |
+| Outbound pipelined | **417 767** ±1% · **2 030** | 305 853 ±4% · 2 628 | 191 190 ±1% · 8 783 |
+| Outbound rate, 50 000 msg/s offered | **49 612** ±0% · **4 884** · **133** / **232** / **266** µs | 49 581 ±0% · 6 914 · 208 / 354 / 420 µs | 49 541 ±0% · 9 153 · 259 / 475 / 1 238 µs |
+| Ingress load, QoS 0 | 374 278 ±2% · **1 748** | **388 609** ±2% · 2 186 | 382 722 ±1% · 2 020 |
+| Ingress load, QoS 1, PUBACK after the app queue | 184 746 ±1% · **2 959** | **197 721** ±2% · 3 861 | n/a (`no_manual_ack`) |
+| Ingress load, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | 184 889 ±4% · 3 569 | **184 980** ±1% · **3 535** |
+| Ingress rate 50 000 msg/s, QoS 1, PUBACK after the app queue | **49 929** ±0% · **2 979** · **106** / 144 / **162** µs | 49 923 ±0% · 3 878 · 106 / **143** / 163 µs | n/a (`no_manual_ack`) |
+| Ingress rate 50 000 msg/s, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | **49 934** ±0% · **3 582** · **104** / **140** / **161** µs | 49 929 ±0% · 3 584 · 106 / 143 / 175 µs |
 
 **Client ceiling**: mock broker, 256 B.
 
 | Scenario | glide | rumqttc | mqtt5 |
 |---|---:|---:|---:|
-| Outbound concurrent 512, QoS 0 | **1 600 212** ±1% · **1 764** · **316** / **412** / **447** µs | 188 584 ±2% · 7 857 · 2 708 / 2 968 / 3 486 µs | 195 514 ±2% · 3 671 · 2 619 / 2 733 / 2 783 µs |
-| Outbound concurrent 512, QoS 1 | **1 438 610** ±1% · **1 902** · **353** / **469** / **509** µs | 123 272 ±1% · 9 543 · 4 152 / 4 384 / 4 504 µs | 81 079 ±2% · 13 218 · 6 285 / 7 017 / 7 205 µs |
-| Outbound pipelined, QoS 0 | **3 225 995** ±4% · **274** | 195 009 ±7% · 7 685 | 146 221 ±13% · 7 860 |
-| Outbound pipelined, QoS 1 | **881 863** ±4% · **474** | 173 914 ±1% · 4 996 | 134 903 ±2% · 14 454 |
-| Ingress load, QoS 0 | **3 808 696** ±4% · **225** | 2 604 834 ±2% · 392 | 1 404 834 ±3% · 1 505 |
-| Ingress load, QoS 1, PUBACK after the app queue | **2 512 178** ±5% · **322** | 223 911 ±1% · 3 669 | n/a (`no_manual_ack`) |
-| Ingress load, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | **1 706 951** ±4% · **572** | 243 527 ±14% · 3 547 |
+| Outbound concurrent 512, QoS 0 | **1 794 386** ±8% · **1 027** · **239** / **1 020** / **1 655** µs | 261 636 ±6% · 5 717 · 1 971 / 2 261 / 3 203 µs | 317 270 ±5% · 2 765 · 1 600 / 1 788 / 1 934 µs |
+| Outbound concurrent 512, QoS 1 | **1 608 153** ±5% · **1 156** · **289** / **703** / **925** µs | 183 060 ±2% · 6 728 · 2 764 / 3 226 / 4 840 µs | 148 886 ±1% · 8 427 · 3 512 / 3 781 / 5 076 µs |
+| Outbound pipelined, QoS 0 | **2 602 495** ±1% · **392** | 281 714 ±1% · 5 244 | 228 703 ±3% · 5 783 |
+| Outbound pipelined, QoS 1 | **1 487 189** ±0% · **485** | 225 536 ±1% · 4 774 | 201 115 ±1% · 8 340 |
+| Ingress load, QoS 0 | **4 802 065** ±1% · **198** | 2 263 956 ±1% · 433 | 1 708 187 ±4% · 910 |
+| Ingress load, QoS 1, PUBACK after the app queue | **3 979 295** ±3% · **254** | 303 602 ±0% · 3 388 | n/a (`no_manual_ack`) |
+| Ingress load, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | **1 563 372** ±2% · **608** | 347 416 ±6% · 2 917 |
 
 Units: msg/s ±spread · CPU ns/msg · p50 / p99 / p99.9 µs where the scenario has latency.
 **Bold** = best value in the row (highest msg/s, lowest CPU ns/msg and latency) among clients that ran; `±` = half the min–max range of the runs relative to the median.
@@ -60,11 +60,11 @@ A cross-check with Mosquitto's flow control switched off (`max_inflight_messages
 
 | Scenario | glide | rumqttc | mqtt5 |
 |---|---:|---:|---:|
-| Outbound concurrent, 64 callers | **232 187** ±0% · **6 374** · **274** / **367** / **458** µs | 7 887 ±2% · 133 802 · 8 103 / 8 484 / 8 842 µs | 79 870 ±1% · 14 230 · 804 / 966 / 1 019 µs |
-| Outbound concurrent, 512 callers | **249 235** ±5% · **6 067** · **2 053** / **2 221** / **2 310** µs | 7 842 ±1% · 134 664 · 65 075 / 67 234 / 73 554 µs | 78 660 ±1% · 14 441 · 6 514 / 7 132 / 7 339 µs |
-| Outbound pipelined | **256 599** ±1% · **3 103** | 8 963 ±2% · 108 819 | 124 254 ±1% · 15 607 |
-| Ingress load, QoS 1, PUBACK after the app queue | **106 543** ±1% · **3 538** | 16 215 ±1% · 57 639 | n/a (`no_manual_ack`) |
-| Ingress load, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | **136 952** ±4% · 7 100 | 105 742 ±0% · **4 224** |
+| Outbound concurrent, 64 callers | **372 215** ±1% · **3 690** · **171** / **201** / **228** µs | 4 570 ±5% · 218 407 · 14 053 / 14 649 / 15 635 µs | 156 073 ±2% · 8 646 · 412 / 480 / 505 µs |
+| Outbound concurrent, 512 callers | **395 730** ±4% · **3 864** · **1 293** / **1 398** / **1 438** µs | 4 675 ±1% · 213 994 · 110 075 / 111 187 / 115 200 µs | 157 103 ±1% · 8 467 · 3 289 / 3 785 / 4 836 µs |
+| Outbound pipelined | **396 174** ±1% · **2 297** | 4 886 ±1% · 203 159 | 203 897 ±1% · 8 316 |
+| Ingress load, QoS 1, PUBACK after the app queue | **201 160** ±1% · **2 903** | 9 864 ±3% · 100 443 | n/a (`no_manual_ack`) |
+| Ingress load, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | **238 711** ±4% · 4 066 | 200 047 ±2% · **3 432** |
 
 Units: msg/s ±spread · CPU ns/msg · p50 / p99 / p99.9 µs per publish.
 
@@ -78,14 +78,14 @@ Some brokers deliver fewer unacknowledged QoS 1 messages than the client's Recei
 
 | Scenario | glide | rumqttc | mqtt5 |
 |---|---:|---:|---:|
-| Ingress load, QoS 1, PUBACK after the app queue | **836 134** ±1% · **341** | 245 317 ±1% · 2 765 | n/a (`no_manual_ack`) |
-| Ingress load, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | **780 909** ±3% · **627** | 244 038 ±0% · 3 525 |
-| Ingress rate 10 000 msg/s, QoS 1, PUBACK after the app queue | 9 933 ±0% · **2 647** · **174** / **212** / **268** µs | **9 942** ±0% · 12 046 · 376 / 458 / 766 µs | n/a (`no_manual_ack`) |
-| Ingress rate 10 000 msg/s, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | **9 946** ±0% · **4 153** · **195** / **241** / **334** µs | 9 933 ±0% · 10 472 · 296 / 372 / 826 µs |
-| Ingress rate 50 000 msg/s, QoS 1, PUBACK after the app queue | 49 687 ±0% · **1 348** · **308** / **423** / **625** µs | **49 772** ±0% · 8 708 · 837 / 1 369 / 1 458 µs | n/a (`no_manual_ack`) |
-| Ingress rate 50 000 msg/s, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | 49 680 ±0% · **2 427** · **359** / **461** / **642** µs | **49 682** ±0% · 9 283 · 663 / 1 172 / 1 457 µs |
-| Ingress rate 200 000 msg/s, QoS 1, PUBACK after the app queue | 199 378 ±0% · **908** · **728** / 1 458 / 1 607 µs | **199 414** ±0% · 2 814 · 779 / **1 443** / **1 564** µs | n/a (`no_manual_ack`) |
-| Ingress rate 200 000 msg/s, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | **199 358** ±0% · **1 613** · 759 / 1 549 / 1 873 µs | 199 342 ±0% · 3 292 · **705** / **1 398** / **1 794** µs |
+| Ingress load, QoS 1, PUBACK after the app queue | **1 408 473** ±7% · **285** | 320 125 ±1% · 2 409 | n/a (`no_manual_ack`) |
+| Ingress load, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | **1 169 973** ±1% · **632** | 328 852 ±1% · 3 008 |
+| Ingress rate 10 000 msg/s, QoS 1, PUBACK after the app queue | 9 985 ±0% · **2 113** · **84.4** / **111** / 553 µs | **9 987** ±0% · 4 421 · 114 / 143 / **258** µs | n/a (`no_manual_ack`) |
+| Ingress rate 10 000 msg/s, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | **9 987** ±0% · **2 601** · **90.2** / **118** / 276 µs | 9 986 ±0% · 3 741 · 105 / 132 / **230** µs |
+| Ingress rate 50 000 msg/s, QoS 1, PUBACK after the app queue | 49 929 ±0% · **765** · **116** / **168** / **258** µs | **49 936** ±0% · 2 994 · 214 / 315 / 451 µs | n/a (`no_manual_ack`) |
+| Ingress rate 50 000 msg/s, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | **49 939** ±0% · **1 138** · **129** / **175** / **252** µs | 49 929 ±0% · 3 241 · 176 / 283 / 557 µs |
+| Ingress rate 200 000 msg/s, QoS 1, PUBACK after the app queue | 199 720 ±0% · **328** · **103** / **165** / **396** µs | **199 725** ±0% · 2 645 · 489 / 834 / 1 189 µs | n/a (`no_manual_ack`) |
+| Ingress rate 200 000 msg/s, QoS 1, PUBACK on decode | n/a (`no_auto_ack`) | **199 750** ±0% · **775** · **163** / **256** / **720** µs | 199 678 ±0% · 3 043 · 431 / 760 / 1 601 µs |
 
 Units: msg/s ±spread · CPU ns/msg · p50 / p99 / p99.9 µs. Ingress QoS 1 has a row per ack policy: `after_enqueue` sends PUBACK once the message is in the app queue, `before` on decode. Each client runs the policies it has (glide only `after_enqueue`, mqtt5 only `before`); `before` saves the client work and can lose a message the app never saw.
 
@@ -101,37 +101,37 @@ Mock broker, the [matrix](#matrix) otherwise unchanged; 256 B is the peer run.
 
 | Payload | glide | rumqttc | mqtt5 |
 |---|---:|---:|---:|
-| 16 B | **4 774 312** ±11% · **186** · 76 MB/s | 3 084 499 ±5% · 340 · 49 MB/s | 2 179 762 ±2% · 930 · 35 MB/s |
-| 256 B | **3 808 696** ±4% · **225** · 975 MB/s | 2 604 834 ±2% · 392 · 667 MB/s | 1 404 834 ±3% · 1 505 · 360 MB/s |
-| 1 024 B | **2 084 207** ±11% · **282** · 2 134 MB/s | 1 825 508 ±4% · 554 · 1 869 MB/s | 1 064 366 ±7% · 1 400 · 1 090 MB/s |
-| 16 384 B | **270 426** ±5% · **2 257** · 4 431 MB/s | 251 741 ±11% · 2 382 · 4 125 MB/s | 236 155 ±6% · 3 095 · 3 869 MB/s |
+| 16 B | **5 592 610** ±2% · **173** · 89 MB/s | 2 573 944 ±2% · 395 · 41 MB/s | 2 216 556 ±1% · 738 · 35 MB/s |
+| 256 B | **4 802 065** ±1% · **198** · 1 229 MB/s | 2 263 956 ±1% · 433 · 580 MB/s | 1 708 187 ±4% · 910 · 437 MB/s |
+| 1 024 B | **2 637 947** ±0% · **300** · 2 701 MB/s | 1 921 404 ±3% · 495 · 1 968 MB/s | 1 163 749 ±4% · 1 279 · 1 192 MB/s |
+| 16 384 B | **249 884** ±1% · **1 675** · 4 094 MB/s | 234 511 ±17% · 2 312 · 3 842 MB/s | 236 437 ±12% · 3 185 · 3 874 MB/s |
 
 **Ingress load, QoS 1, PUBACK after the app queue (`after_enqueue`)**:
 
 | Payload | glide | rumqttc | mqtt5 |
 |---|---:|---:|---:|
-| 16 B | **2 542 495** ±14% · **267** · 41 MB/s | 229 560 ±1% · 3 545 · 4 MB/s | n/a (`no_manual_ack`) |
-| 256 B | **2 512 178** ±5% · **322** · 643 MB/s | 223 911 ±1% · 3 669 · 57 MB/s | n/a (`no_manual_ack`) |
-| 1 024 B | **1 468 459** ±2% · **417** · 1 504 MB/s | 257 758 ±1% · 2 653 · 264 MB/s | n/a (`no_manual_ack`) |
-| 16 384 B | **261 833** ±2% · **2 473** · 4 290 MB/s | 168 273 ±1% · 4 843 · 2 757 MB/s | n/a (`no_manual_ack`) |
+| 16 B | **2 779 812** ±2% · **218** · 44 MB/s | 305 098 ±1% · 3 471 · 5 MB/s | n/a (`no_manual_ack`) |
+| 256 B | **3 979 295** ±3% · **254** · 1 019 MB/s | 303 602 ±0% · 3 388 · 78 MB/s | n/a (`no_manual_ack`) |
+| 1 024 B | **2 537 934** ±2% · **298** · 2 599 MB/s | 319 222 ±1% · 2 577 · 327 MB/s | n/a (`no_manual_ack`) |
+| 16 384 B | **238 627** ±7% · **1 731** · 3 910 MB/s | 215 295 ±2% · 4 229 · 3 527 MB/s | n/a (`no_manual_ack`) |
 
 **Outbound pipelined, QoS 0**:
 
 | Payload | glide | rumqttc | mqtt5 |
 |---|---:|---:|---:|
-| 16 B | **4 281 149** ±4% · **217** · 68 MB/s | 200 469 ±1% · 7 301 · 3 MB/s | 154 178 ±1% · 7 372 · 2 MB/s |
-| 256 B | **3 225 995** ±4% · **274** · 826 MB/s | 195 009 ±7% · 7 685 · 50 MB/s | 146 221 ±13% · 7 860 · 37 MB/s |
-| 1 024 B | **2 106 209** ±0% · **406** · 2 157 MB/s | 188 949 ±1% · 7 890 · 193 MB/s | 140 156 ±0% · 8 129 · 144 MB/s |
-| 16 384 B | **445 457** ±1% · **2 163** · 7 298 MB/s | 138 850 ±1% · 10 648 · 2 275 MB/s | 99 000 ±1% · 12 313 · 1 622 MB/s |
+| 16 B | **2 824 580** ±2% · **645** · 45 MB/s | 287 607 ±1% · 5 163 · 5 MB/s | 237 118 ±2% · 5 740 · 4 MB/s |
+| 256 B | **2 602 495** ±1% · **392** · 666 MB/s | 281 714 ±1% · 5 244 · 72 MB/s | 228 703 ±3% · 5 783 · 59 MB/s |
+| 1 024 B | **1 953 652** ±1% · **484** · 2 001 MB/s | 268 372 ±1% · 5 400 · 275 MB/s | 199 722 ±5% · 5 765 · 205 MB/s |
+| 16 384 B | **513 155** ±1% · **1 742** · 8 408 MB/s | 192 056 ±1% · 7 569 · 3 147 MB/s | 121 748 ±7% · 9 698 · 1 995 MB/s |
 
 **Outbound pipelined, QoS 1**:
 
 | Payload | glide | rumqttc | mqtt5 |
 |---|---:|---:|---:|
-| 16 B | **993 472** ±5% · **426** · 16 MB/s | 179 748 ±0% · 4 746 · 3 MB/s | 149 967 ±2% · 13 868 · 2 MB/s |
-| 256 B | **881 863** ±4% · **474** · 226 MB/s | 173 914 ±1% · 4 996 · 45 MB/s | 134 903 ±2% · 14 454 · 35 MB/s |
-| 1 024 B | **925 248** ±0% · **575** · 947 MB/s | 171 911 ±0% · 5 071 · 176 MB/s | 146 434 ±1% · 15 371 · 150 MB/s |
-| 16 384 B | **399 202** ±1% · **2 361** · 6 541 MB/s | 132 882 ±1% · 6 991 · 2 177 MB/s | 121 000 ±1% · 19 115 · 1 982 MB/s |
+| 16 B | **1 614 944** ±1% · **452** · 26 MB/s | 230 306 ±0% · 4 731 · 4 MB/s | 209 639 ±0% · 8 024 · 3 MB/s |
+| 256 B | **1 487 189** ±0% · **485** · 381 MB/s | 225 536 ±1% · 4 774 · 58 MB/s | 201 115 ±1% · 8 340 · 51 MB/s |
+| 1 024 B | **1 272 492** ±2% · **1 154** · 1 303 MB/s | 216 270 ±1% · 5 072 · 221 MB/s | 185 798 ±0% · 9 061 · 190 MB/s |
+| 16 384 B | **421 872** ±0% · **3 048** · 6 912 MB/s | 167 801 ±1% · 6 093 · 2 749 MB/s | 131 536 ±7% · 12 815 · 2 155 MB/s |
 
 Units: msg/s ±spread · CPU ns/msg · payload MB/s. 256 B comes from the peer run.
 
@@ -173,21 +173,21 @@ Both policies go through the same app queue; they only decide when PUBACK is sen
 
 | | |
 |--|--|
-| Machine | Apple M5 Max, 36 GB, macOS 27.0.1 |
-| Linux | Podman 6.1.4 machine (applehv): Fedora CoreOS 44, kernel 7.1.4 aarch64, 12 vCPU, 16 GB |
+| Machine | Laptop, Intel Core Ultra 7 258V (4 P-cores, 4 E-cores), 32 GB, on AC power, power profile `performance` |
+| Linux | Fedora 44, kernel 7.3.7 x86_64, Podman 5.8.9 (native, no VM) |
 | Bench container | `rust:1-trixie` (Debian 13), `--cap-add SYS_NICE` for `taskset` |
 | Broker | eclipse-mosquitto `2.1.2-alpine` containers in the same Podman pod (loopback) |
 | Build | Cargo's `bench` profile with its defaults (no LTO, 16 codegen units), one binary for all three clients |
 
-Linux, because that is where MQTT clients run in production and the only place all three processes can be pinned. A VM makes wake-ups and syscalls dearer than bare metal, for every client alike; the core cells were [cross-checked on x86](#x86-cross-check).
+Linux, because that is where MQTT clients run in production and the only place all three processes can be pinned. Two cores for the client, as an application gets on a small VM or edge box.
 
 ### CPU pinning
 
 | Process | CPUs |
 |---------|------|
-| Client under test (whole bench process, Tokio multi-thread runtime with 4 workers) | 0-3 |
-| Broker (mock child or Mosquitto) | 4-7 |
-| Ingress publisher child | 8-11 |
+| Client under test (whole bench process, Tokio multi-thread runtime with 2 workers) | P-cores 0-1 |
+| Broker (mock child or Mosquitto) | P-core 2 |
+| Ingress publisher child | P-core 3 |
 
 ### Matrix
 
@@ -224,30 +224,16 @@ Client versions: each detail page (`meta.json` of the run).
 - **QoS 0 `publish().await` returns at different points:** glide once its write task has encoded the message, rumqttc when the request is on its event-loop channel, mqtt5 after encode and write on the caller. QoS 0 latency measures that point; throughput is always wire-complete.
 - **Clients take turns.** Each run of a cell measures every client once, the first client rotating, so host drift hits all clients alike.
 
-## x86 cross-check
-
-The core cells on native Linux x86: Intel Core Ultra 7 258V, Fedora 44 (kernel 7.2), client on P-cores 0-3, mock on 4-5, publisher on 6-7, 256 B, median of 3, clients taking turns. Same versions as above. glide is ahead in every cell it runs except receiving QoS 0, a tie at about half rumqttc's CPU per message (279 vs 490 ns).
-
-| Cell (msg/s) | glide | rumqttc | mqtt5 |
-|---|---:|---:|---:|
-| Ingress load, QoS 0 | 2.02M | **2.03M** | 1.24M |
-| Ingress load, QoS 1, PUBACK after the app queue | **2.18M** | 214k | n/a |
-| Ingress load, QoS 1, PUBACK on decode | n/a | **1.40M** | 243k |
-| Outbound pipelined, QoS 0 | **2.08M** | 207k | 159k |
-| Outbound pipelined, QoS 1 | **937k** | 167k | 222k |
-| Outbound concurrent 64, QoS 0 | **1.74M** | 213k | 236k |
-| Outbound concurrent 64, QoS 1 | **688k** | 155k | 149k |
-
 ## Reproduce
 
-All published numbers come from [`benches/run_all.sh`](benches/run_all.sh) on the [host above](#host). It starts a Podman pod with tuned (1883) and stock (1884) Mosquitto and a Rust container that shares the pod's network and PID namespaces, so the bench can pin the broker with `taskset` and connect over loopback; it needs 12 CPUs (client 0-3, broker 4-7, publisher 8-11). Next to the results it writes `host.txt` (commit, toolchain, kernel, CPUs) and `run.log`, and packs them into `target/bench-results.tar.gz`.
+All published numbers come from [`benches/run_all.sh`](benches/run_all.sh) on the [host above](#host). It starts a Podman pod with tuned (1883) and stock (1884) Mosquitto and a Rust container that shares the pod's network and PID namespaces, so the bench can pin the broker with `taskset` and connect over loopback. It pins as [above](#cpu-pinning); on another machine `CLIENT_CPUS`, `BROKER_CPUS` and `PUBLISHER_CPUS` pick the CPUs (performance cores, a separate set per role; the client gets one Tokio worker per CPU). Next to the results it writes `host.txt` (commit, toolchain, kernel, CPUs) and `run.log`, and packs them into `target/bench-results.tar.gz`.
 
 ```shell
 benches/run_all.sh                    # every run below; or name some: benches/run_all.sh peers-mock payload
 python3 benches/render_benchmarks.py  # rewrites the blocks above and benches/results/*.md
 ```
 
-Every run uses 4 Tokio workers, QoS 0 and 1 and 1 000 000 messages unless noted:
+Every run uses one Tokio worker per client CPU, QoS 0 and 1 and 1 000 000 messages unless noted:
 
 | Run (`target/bench-results/…`) | Settings |
 |---|---|
