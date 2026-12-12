@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
 ### Changed
 
 - `ConnectOptions` fields are private: `options.tcp_nodelay = false` → `options.tcp_nodelay(false)`. Settings off by default (Will, HTTP proxy, authenticator, TLS, TCP keepalive) cannot be unset; build the options without them
