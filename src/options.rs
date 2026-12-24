@@ -568,6 +568,38 @@ impl ConnectOptions {
         self.will_message = Some(will);
         self
     }
+
+    /// What no connection attempt could work with, checked before the first.
+    pub(crate) fn validate(&self) -> Result<(), crate::ErrorDetail> {
+        if let Some(will) = self.will_message.as_ref() {
+            crate::connection::validate_will_message(will)?;
+        }
+        if let Some(authenticator) = self.authenticator.as_ref() {
+            authenticator.validate()?;
+        }
+        // Tokio's channel holds at most this many; it panics above.
+        if self.command_channel_capacity.get() > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(detail!(
+                "command_channel_capacity must be at most {}",
+                tokio::sync::Semaphore::MAX_PERMITS
+            ));
+        }
+        // Every attempt would fail the socket setup or the name lookup.
+        if let Some(reason) = self.tcp_keepalive.as_ref().and_then(TcpKeepalive::invalid_reason) {
+            return Err(reason.into());
+        }
+        if self.http_proxy.as_ref().is_some_and(|proxy| !proxy.has_valid_host()) {
+            return Err("HTTP proxy host must be a host name or IP address, without port or brackets".into());
+        }
+        // Basic splits at the first ':'; `HttpProxy::parse` refuses such a name, `basic_auth`
+        // cannot, and every attempt would send other credentials than the ones given.
+        if let Some((user, _)) = self.http_proxy.as_ref().and_then(HttpProxy::credentials)
+            && user.contains(':')
+        {
+            return Err("HTTP proxy user name must not contain ':' (Basic authentication)".into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

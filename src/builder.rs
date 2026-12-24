@@ -329,14 +329,8 @@ impl Drop for ShutdownUnlessReturned {
 
 /// Awaits the detached driver and logs join panics.
 async fn supervise_driver(handle: tokio::task::JoinHandle<Result<(), ConnectionOutcome>>) {
-    match handle.await {
-        Ok(_) => {}
-        Err(join_err) if join_err.is_panic() => {
-            tracing::error!(error = %join_err, "mqtt-glide connection driver panicked");
-        }
-        Err(join_err) => {
-            tracing::error!(error = %join_err, "mqtt-glide connection driver join failed");
-        }
+    if let Err(join_err) = handle.await {
+        tracing::error!(error = %join_err, "mqtt-glide connection driver panicked or was aborted");
     }
 }
 

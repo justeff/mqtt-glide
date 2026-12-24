@@ -234,8 +234,7 @@ impl From<PublishMessage> for Publish {
 pub struct PublishBuilder<'a> {
     client: &'a MqttClient,
     publish: Publish,
-    /// `None`: the client's [`ConnectOptions::ack_timeout`](crate::ConnectOptions::ack_timeout).
-    ack_timeout: Option<Option<Duration>>,
+    ack_timeout: Option<Duration>,
 }
 
 impl<'a> PublishBuilder<'a> {
@@ -244,7 +243,7 @@ impl<'a> PublishBuilder<'a> {
         Self {
             client,
             publish,
-            ack_timeout: None,
+            ack_timeout: Some(client.ack_timeout),
         }
     }
 
@@ -262,20 +261,14 @@ impl<'a> PublishBuilder<'a> {
     /// for room, and [`PublishCompletion::wait`](crate::PublishCompletion::wait) gets it anew.
     #[inline]
     pub fn ack_timeout(mut self, ack_timeout: Option<Duration>) -> Self {
-        self.ack_timeout = Some(ack_timeout);
+        self.ack_timeout = ack_timeout;
         self
-    }
-
-    #[inline]
-    fn effective_ack_timeout(&self) -> Option<Duration> {
-        self.ack_timeout.unwrap_or(Some(self.client.ack_timeout))
     }
 
     /// Sends and waits for completion (same as `.await`, without boxing).
     #[inline]
     pub fn send(self) -> impl Future<Output = Result<PublishResponse, PublishError>> + Send + 'a {
-        let ack_timeout = self.effective_ack_timeout();
-        self.client.send_with(self.publish, ack_timeout)
+        self.client.send_with(self.publish, self.ack_timeout)
     }
 
     /// Enqueues, waiting for room in the command channel, and returns the completion without
@@ -283,8 +276,7 @@ impl<'a> PublishBuilder<'a> {
     /// An error here is always [`Delivery::NotSent`](crate::Delivery::NotSent).
     #[inline]
     pub fn start(self) -> impl Future<Output = Result<PublishCompletion, PublishError>> + Send + 'a {
-        let ack_timeout = self.effective_ack_timeout();
-        self.client.start_publish_with(self.publish, ack_timeout)
+        self.client.start_publish_with(self.publish, self.ack_timeout)
     }
 
     /// Enqueues without waiting at all; see
@@ -292,8 +284,7 @@ impl<'a> PublishBuilder<'a> {
     /// An error here is always [`Delivery::NotSent`](crate::Delivery::NotSent).
     #[inline]
     pub fn try_start(self) -> Result<PublishCompletion, PublishError> {
-        let ack_timeout = self.effective_ack_timeout();
-        self.client.try_start_publish_with(self.publish, ack_timeout)
+        self.client.try_start_publish_with(self.publish, self.ack_timeout)
     }
 
     /// Returns the built [`Publish`] without sending it.

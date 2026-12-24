@@ -79,9 +79,8 @@ impl InboundSink for flume::Sender<InboundMessage> {
         }
     }
 
-    fn send(&self, message: InboundMessage) -> impl Future<Output = Result<(), InboundSinkClosed>> + Send {
-        let sender = self.clone();
-        async move { sender.send_async(message).await.map_err(|_| InboundSinkClosed) }
+    async fn send(&self, message: InboundMessage) -> Result<(), InboundSinkClosed> {
+        self.send_async(message).await.map_err(|_| InboundSinkClosed)
     }
 }
 
@@ -102,13 +101,10 @@ impl InboundSink for async_channel::Sender<InboundMessage> {
         }
     }
 
-    fn send(&self, message: InboundMessage) -> impl Future<Output = Result<(), InboundSinkClosed>> + Send {
-        let sender = self.clone();
-        async move {
-            async_channel::Sender::send(&sender, message)
-                .await
-                .map_err(|_| InboundSinkClosed)
-        }
+    async fn send(&self, message: InboundMessage) -> Result<(), InboundSinkClosed> {
+        async_channel::Sender::send(self, message)
+            .await
+            .map_err(|_| InboundSinkClosed)
     }
 }
 
@@ -127,13 +123,10 @@ impl InboundSink for tokio::sync::mpsc::Sender<InboundMessage> {
         }
     }
 
-    fn send(&self, message: InboundMessage) -> impl Future<Output = Result<(), InboundSinkClosed>> + Send {
-        let sender = self.clone();
-        async move {
-            tokio::sync::mpsc::Sender::send(&sender, message)
-                .await
-                .map_err(|_| InboundSinkClosed)
-        }
+    async fn send(&self, message: InboundMessage) -> Result<(), InboundSinkClosed> {
+        tokio::sync::mpsc::Sender::send(self, message)
+            .await
+            .map_err(|_| InboundSinkClosed)
     }
 }
 
@@ -194,12 +187,9 @@ where
         Ok(())
     }
 
-    fn send(&self, message: InboundMessage) -> impl Future<Output = Result<(), InboundSinkClosed>> + Send {
-        let handler = Arc::clone(&self.handler);
-        async move {
-            handler(message);
-            Ok(())
-        }
+    async fn send(&self, message: InboundMessage) -> Result<(), InboundSinkClosed> {
+        (self.handler)(message);
+        Ok(())
     }
 }
 

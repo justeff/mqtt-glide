@@ -824,29 +824,28 @@ impl MqttClient {
     /// Sends a command without waiting, mapping a full channel to [`ClientError::Backpressure`].
     #[inline]
     fn try_send_command(&self, command: ClientCommand) -> Result<(), ClientError> {
-        self.check_accepting()?;
-        // ArcSwap load — no lock across await; sender is only swapped on reconnect.
-        self.command_tx.load().try_send(command).map_err(|error| match error {
-            TrySendError::Full(_) => ClientError::Backpressure(crate::BackpressureKind::CommandQueue),
-            TrySendError::Closed(_) => ClientError::Stopped,
-        })
+        match self.try_send_or_return(command)? {
+            None => Ok(()),
+            Some(_) => Err(ClientError::Backpressure(crate::BackpressureKind::CommandQueue)),
+        }
     }
 
-    /// Sends a command, waiting up to [`ConnectOptions::ack_timeout`] for channel room.
-    ///
-    /// Fast path is a plain `try_send`. When full, reserves a slot on the current sender;
-    /// if that sender closes because the driver swapped it on reconnect, retries on the
-    /// new one. Times out with [`ClientError::Backpressure`]. Returns what is left of the timeout
-    /// for the acknowledgement: one deadline bounds both waits.
-    async fn send_command_within(&self, command: ClientCommand) -> Result<Duration, ClientError> {
-        match self.try_send_or_return(command)? {
-            None => Ok(self.ack_timeout),
-            // Boxed so the rare wait state (timer + reserve) does not inflate every
-            // publish future on the hot path.
-            #[allow(clippy::expect_used, reason = "a limit leaves a rest")]
-            Some(command) => Ok(Box::pin(self.wait_for_room(command, Some(self.ack_timeout)))
-                .await?
-                .expect("a limit leaves a rest")),
+    /// Sends the command `command` builds around its reply channel and waits for the answer.
+    /// [`ConnectOptions::ack_timeout`] bounds both waits together: for channel room
+    /// ([`ClientError::Backpressure`]) and for the answer ([`ClientError::Timeout`]).
+    async fn request<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<Result<T, ClientError>>) -> ClientCommand,
+    ) -> Result<T, ClientError> {
+        let (reply, answer) = oneshot::channel();
+        let deadline = crate::util::deadline_after(self.ack_timeout);
+        if let Some(command) = self.try_send_or_return(command(reply))? {
+            Box::pin(self.wait_for_room(command, Some(self.ack_timeout))).await?;
+        }
+        match tokio::time::timeout_at(deadline, answer).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_closed)) => Err(ClientError::Stopped),
+            Err(_elapsed) => Err(ClientError::Timeout(self.ack_timeout)),
         }
     }
 
@@ -1195,21 +1194,15 @@ impl MqttClient {
         filters: impl IntoIterator<Item = impl Into<Subscription>>,
         id: Option<NonZeroU32>,
     ) -> Result<SubscribeResponse, ClientError> {
-        let filters: Vec<_> = filters
+        let filters = filters
             .into_iter()
             .map(|sub| {
                 let sub = sub.into();
                 (sub.filter, sub.options)
             })
             .collect();
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let command = ClientCommand::Subscribe {
-            filters,
-            id,
-            reply: reply_tx,
-        };
-        let left = self.send_command_within(command).await?;
-        await_ack(left, self.ack_timeout, reply_rx).await
+        self.request(|reply| ClientCommand::Subscribe { filters, id, reply })
+            .await
     }
 
     /// Unsubscribes from topic filters and returns the UNSUBACK: **per-filter** reason codes
@@ -1232,15 +1225,9 @@ impl MqttClient {
         &self,
         filters: impl IntoIterator<Item = impl Into<ByteString>>,
     ) -> Result<UnsubscribeResponse, ClientError> {
-        let filters: Vec<_> = filters.into_iter().map(Into::into).collect();
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let left = self
-            .send_command_within(ClientCommand::Unsubscribe {
-                filters,
-                reply: reply_tx,
-            })
-            .await?;
-        await_ack(left, self.ack_timeout, reply_rx).await
+        let filters = filters.into_iter().map(Into::into).collect();
+        self.request(|reply| ClientCommand::Unsubscribe { filters, reply })
+            .await
     }
 
     /// The signal of [`Self::shutdown`], without waiting for the driver.
@@ -1331,19 +1318,6 @@ impl MqttClient {
     }
 }
 
-/// Waits `wait` for the acknowledgement; a timeout names `limit`, the whole budget.
-async fn await_ack<T>(
-    wait: Duration,
-    limit: Duration,
-    reply_rx: oneshot::Receiver<Result<T, ClientError>>,
-) -> Result<T, ClientError> {
-    match timeout(wait, reply_rx).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_closed)) => Err(ClientError::Stopped),
-        Err(_elapsed) => Err(ClientError::Timeout(limit)),
-    }
-}
-
 /// Establishes an MQTT 5 session and returns a client handle, driver, and phase watch.
 ///
 /// `inbound` is the injectable [`InboundSink`] for inbound PUBLISH delivery (for example
@@ -1386,41 +1360,7 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     if inbound.is_closed() {
         return Err(ConnectError::InvalidOptions("inbound sink closed".into()));
     }
-    if let Some(will) = options.will_message.as_ref() {
-        crate::connection::validate_will_message(will).map_err(ConnectError::InvalidOptions)?;
-    }
-    if let Some(authenticator) = options.authenticator.as_ref() {
-        authenticator.validate().map_err(ConnectError::InvalidOptions)?;
-    }
-    // Tokio's channel holds at most this many; it panics above.
-    if options.command_channel_capacity.get() > tokio::sync::Semaphore::MAX_PERMITS {
-        return Err(ConnectError::InvalidOptions(detail!(
-            "command_channel_capacity must be at most {}",
-            tokio::sync::Semaphore::MAX_PERMITS
-        )));
-    }
-    // Every attempt would fail the socket setup or the name lookup.
-    if let Some(reason) = options
-        .tcp_keepalive
-        .as_ref()
-        .and_then(crate::TcpKeepalive::invalid_reason)
-    {
-        return Err(ConnectError::InvalidOptions(reason.into()));
-    }
-    if options.http_proxy.as_ref().is_some_and(|proxy| !proxy.has_valid_host()) {
-        return Err(ConnectError::InvalidOptions(
-            "HTTP proxy host must be a host name or IP address, without port or brackets".into(),
-        ));
-    }
-    // Basic splits at the first ':'; `HttpProxy::parse` refuses such a name, `basic_auth`
-    // cannot, and every attempt would send other credentials than the ones given.
-    if let Some((user, _)) = options.http_proxy.as_ref().and_then(crate::HttpProxy::credentials)
-        && user.contains(':')
-    {
-        return Err(ConnectError::InvalidOptions(
-            "HTTP proxy user name must not contain ':' (Basic authentication)".into(),
-        ));
-    }
+    options.validate().map_err(ConnectError::InvalidOptions)?;
     let (reauth_tx, reauth_link) = match options.authenticator.clone() {
         Some(authenticator) => {
             let (tx, link) = crate::connection::reauth::reauth_channel(authenticator, options.ack_timeout);

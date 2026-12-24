@@ -272,29 +272,31 @@ impl TlsConfig {
             }
         };
 
-        // Explicit provider: MQTT TLS works even if the host process also enables
-        // another rustls crypto feature (no reliance on process-global install_default).
-        let roots = Arc::new(roots);
-        let builder = || {
-            rustls::ClientConfig::builder_with_provider(Arc::new(selected_crypto_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|error| {
-                    crate::ErrorDetail::caused_by(
-                        format!("rustls protocol versions unavailable for selected crypto provider: {error}"),
-                        error,
-                    )
-                })
-                .map(|builder| builder.with_root_certificates(Arc::clone(&roots)))
-        };
-        let mut config = match &self.client_auth {
-            None => builder()?.with_no_client_auth(),
-            Some(ClientAuth::Parsed { chain, key }) => builder()?
-                .with_client_auth_cert(chain.to_vec(), key.clone_key())
-                .map_err(|error| crate::ErrorDetail::caused_by(format!("client certificate: {error}"), error))?,
+        // The chain, the key and the file to name in an error.
+        let client_auth = match &self.client_auth {
+            None => None,
+            Some(ClientAuth::Parsed { chain, key }) => Some((chain.to_vec(), key.clone_key(), String::new())),
             Some(ClientAuth::Files { chain, key }) => {
                 let (chain_pem, key_pem) = (read_file(chain)?, Zeroizing::new(read_file(key)?));
-                client_auth_from_pem(builder()?, chain, &chain_pem, key, &key_pem)?
+                let certificates = parse_certificates(&chain_pem).map_err(at(chain))?;
+                let key = parse_private_key(&key_pem).map_err(at(key))?;
+                Some((certificates, key, format!(" {}", chain.display())))
             }
+        };
+
+        let builder = client_config_builder()
+            .map_err(|error| {
+                crate::ErrorDetail::caused_by(
+                    format!("rustls protocol versions unavailable for selected crypto provider: {error}"),
+                    error,
+                )
+            })?
+            .with_root_certificates(roots);
+        let mut config = match client_auth {
+            None => builder.with_no_client_auth(),
+            Some((chain, key, file)) => builder
+                .with_client_auth_cert(chain, key)
+                .map_err(|error| crate::ErrorDetail::caused_by(format!("client certificate{file}: {error}"), error))?,
         };
         config.alpn_protocols = self.alpn.clone();
         Ok(config)
@@ -311,18 +313,12 @@ thread_local! {
     pub(crate) static BEFORE_REREAD: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
-fn client_auth_from_pem(
-    builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
-    chain: &Path,
-    chain_pem: &[u8],
-    key: &Path,
-    key_pem: &[u8],
-) -> Result<rustls::ClientConfig, crate::ErrorDetail> {
-    let certificates = parse_certificates(chain_pem).map_err(at(chain))?;
-    let key_der = parse_private_key(key_pem).map_err(at(key))?;
-    builder.with_client_auth_cert(certificates, key_der).map_err(|error| {
-        crate::ErrorDetail::caused_by(format!("client certificate {}: {error}", chain.display()), error)
-    })
+/// Explicit provider: MQTT TLS works even if the host process also enables another rustls crypto
+/// feature (no reliance on process-global install_default).
+fn client_config_builder() -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, rustls::Error>
+{
+    rustls::ClientConfig::builder_with_provider(Arc::new(selected_crypto_provider()))
+        .with_safe_default_protocol_versions()
 }
 
 impl fmt::Debug for TlsConfig {
@@ -446,11 +442,12 @@ fn system_root_store(mut store: RootCertStore, required: bool) -> Result<RootCer
 
 /// Checks the pair with rustls now, so a key that does not fit fails at configuration time.
 fn check_client_auth(chain: &[CertificateDer<'static>], key: &PrivateKeyDer<'static>) -> Result<(), TlsConfigError> {
-    rustls::ClientConfig::builder_with_provider(Arc::new(selected_crypto_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|error| TlsConfigError::Rejected(crate::ErrorDetail::from_error(error)))?
-        .with_root_certificates(RootCertStore::empty())
-        .with_client_auth_cert(chain.to_vec(), key.clone_key())
+    client_config_builder()
+        .and_then(|builder| {
+            builder
+                .with_root_certificates(RootCertStore::empty())
+                .with_client_auth_cert(chain.to_vec(), key.clone_key())
+        })
         .map(drop)
         .map_err(|error| TlsConfigError::Rejected(crate::ErrorDetail::from_error(error)))
 }
