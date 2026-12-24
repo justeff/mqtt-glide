@@ -335,7 +335,7 @@ async fn broker_breaking_the_connect_exchange_gets_a_protocol_error() {
 }
 
 /// The authenticator failing during the CONNECT exchange ends the attempt with DISCONNECT 0x80
-/// and an auth error; one slower than the connect budget ends it as a timeout.
+/// and an auth error; one slower than the connect budget ends it the same way, as a timeout.
 #[tokio::test]
 async fn authenticator_failing_or_stalling_during_connect_ends_the_attempt() {
     let failing = Scripted {
@@ -366,7 +366,7 @@ async fn authenticator_failing_or_stalling_during_connect_ends_the_attempt() {
         delay: Duration::from_secs(30),
         ..Scripted::default()
     };
-    let (_client, driver, _report) = run(
+    let (_client, driver, report) = run(
         Some(stalling),
         |options| options.connect_timeout(Duration::from_millis(100)),
         |mut read, mut write| async move {
@@ -376,6 +376,10 @@ async fn authenticator_failing_or_stalling_during_connect_ends_the_attempt() {
         },
     )
     .await;
+    assert_eq!(
+        timeout(WAIT, report).await.expect("script").expect("report"),
+        Some(DisconnectReason::UnspecifiedError)
+    );
     match driver_result(driver).await {
         Err(ConnectionOutcome::Transport(TransportError::Connection(message))) => {
             assert!(

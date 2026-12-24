@@ -217,11 +217,15 @@ where
             "enhanced authentication",
             exchange.respond(challenge.auth_data),
         )
-        .await?;
-        let data = match answered.and_then(|data| check_auth_data(&data).map(|()| data)) {
+        .await
+        .and_then(|answer| {
+            answer
+                .and_then(|data| check_auth_data(&data).map(|()| data))
+                .map_err(ConnectionOutcome::Auth)
+        });
+        let data = match answered {
             Ok(data) => data,
-            Err(error) => {
-                let outcome = ConnectionOutcome::Auth(error);
+            Err(outcome) => {
                 return Err(
                     refuse_after_connect(progress, framed_write, DisconnectReason::UnspecifiedError, outcome).await,
                 );
@@ -269,15 +273,15 @@ where
             let outcome = protocol_violation("CONNACK without the CONNECT's Authentication Method ([MQTT-4.12.0-5])");
             return Err(refuse_after_connect(progress, framed_write, DisconnectReason::ProtocolError, outcome).await);
         }
-        if let Err(error) = within_connect(
+        let finished = within_connect(
             deadline,
             options,
             "enhanced authentication",
             exchange.finish(ack.auth_data),
         )
-        .await?
-        {
-            let outcome = ConnectionOutcome::Auth(error);
+        .await
+        .and_then(|finished| finished.map_err(ConnectionOutcome::Auth));
+        if let Err(outcome) = finished {
             return Err(
                 refuse_after_connect(progress, framed_write, DisconnectReason::UnspecifiedError, outcome).await,
             );
