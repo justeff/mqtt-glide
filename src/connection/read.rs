@@ -44,6 +44,39 @@ pub(crate) enum ReadOutcome {
     Auth(crate::error::AuthError),
 }
 
+/// How the read loop ends the connection: a DISCONNECT with `reason`, if the broker is to be told,
+/// then `outcome`. Only [`run`] queues the DISCONNECT, after the PUBACKs still held.
+#[derive(Debug)]
+pub(crate) struct ReadEnd {
+    pub(crate) reason: Option<DisconnectReason>,
+    pub(crate) outcome: ReadOutcome,
+}
+
+impl ReadEnd {
+    fn protocol(error: ProtocolError, reason: DisconnectReason) -> Self {
+        Self {
+            reason: Some(reason),
+            outcome: ReadOutcome::Protocol(error),
+        }
+    }
+
+    /// A packet the codec rejected: tell the broker why (Malformed Packet, Packet too large, …)
+    /// before closing ([MQTT-3.14.1-1], §4.13). A broken socket gets no DISCONNECT.
+    fn decode(error: DecodeError) -> Self {
+        Self {
+            reason: (!matches!(error, DecodeError::Io(_))).then(|| error.to_reason_code()),
+            outcome: map_decode_error(error),
+        }
+    }
+}
+
+/// An end the broker is told nothing about.
+impl From<ReadOutcome> for ReadEnd {
+    fn from(outcome: ReadOutcome) -> Self {
+        Self { reason: None, outcome }
+    }
+}
+
 /// Session tokens and generation for the read task.
 #[derive(Debug, Clone)]
 pub(crate) struct ReadSession {
@@ -114,7 +147,7 @@ where
         .reauth
         .as_ref()
         .and_then(|link| Reauth::new(link, session.generation.0));
-    let outcome = read_frames(
+    let ReadEnd { reason, outcome } = read_frames(
         session,
         #[cfg(test)]
         stub_exit_rx,
@@ -127,6 +160,11 @@ where
     .await;
     // Before `read_done`: a graceful drain must see every PUBACK of an accepted message.
     acks.send_now(&control_tx);
+    // After them: the write task sends nothing behind the DISCONNECT, and the broker would
+    // deliver the messages again on a resumed session.
+    if let Some(reason) = reason {
+        let _ = control_tx.send(ControlMessage::ProtocolDisconnect(reason)).await;
+    }
     if let Some(reauth) = reauth.as_mut() {
         reauth.conclude(&outcome);
     }
@@ -142,7 +180,7 @@ async fn read_frames<H: InboundSink, R, W>(
     control_tx: &mpsc::Sender<ControlMessage>,
     acks: &mut AcksOut<W>,
     reauth: &mut Option<Reauth>,
-) -> ReadOutcome
+) -> ReadEnd
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -178,7 +216,7 @@ where
 
         tokio::select! {
             // Session end or shutdown drain done: stop consuming the read half.
-            () = &mut cancel_wait => return ReadOutcome::Cancelled,
+            () = &mut cancel_wait => return ReadOutcome::Cancelled.into(),
             event = next_reauth_event(reauth), if reauth.is_some() && read_ahead.is_none() => {
                 if let Some(state) = reauth.as_mut() {
                     // The broker's answer may have arrived while the timer ran out: read what
@@ -190,8 +228,8 @@ where
                         read_ahead = Some(frame);
                         continue;
                     }
-                    if let Err(failure) = state.handle(event, control_tx).await {
-                        return reauth_failure(control_tx, failure).await;
+                    if let Err(end) = state.handle(event, control_tx).await {
+                        return end;
                     }
                 }
             }
@@ -199,9 +237,9 @@ where
                 #[cfg(test)]
                 {
                     if msg.is_some() {
-                        return ReadOutcome::StubExit;
+                        return ReadOutcome::StubExit.into();
                     }
-                    return ReadOutcome::PeerClosed;
+                    return ReadOutcome::PeerClosed.into();
                 }
                 #[cfg(not(test))]
                 {
@@ -223,24 +261,24 @@ where
                         if let Some(Ok((DecodedFrame::Control(packet @ Packet::Disconnect(_)), _))) = pending {
                             return dispatch_control(packet, generation, control_tx, &mut publish_acks)
                                 .await
-                                .unwrap_or(outcome);
+                                .unwrap_or(outcome.into());
                         }
-                        return outcome;
+                        return outcome.into();
                     }
                     match pending {
-                        None => return ReadOutcome::PeerClosed,
-                        Some(Err(error)) => return decode_error_disconnect(control_tx, error).await,
+                        None => return ReadOutcome::PeerClosed.into(),
+                        Some(Err(error)) => return ReadEnd::decode(error),
                         Some(Ok((DecodedFrame::Publish(mut packet), _wire_len))) => {
                             inbound_activity.store(true, Ordering::Release);
                             if let Err(error) = topic_aliases.resolve(&mut packet) {
                                 let reason = super::topic_alias::disconnect_reason(&error);
-                                return protocol_error_disconnect(control_tx, error, reason).await;
+                                return ReadEnd::protocol(error, reason);
                             }
                             let reauth_waiting_since = reauth
                                 .as_ref()
                                 .is_some_and(Reauth::busy)
                                 .then(tokio::time::Instant::now);
-                            if let Some(outcome) = handle_inbound_publish(
+                            if let Some(end) = handle_inbound_publish(
                                 packet,
                                 &mut inherited_qos2,
                                 &stats,
@@ -254,7 +292,7 @@ where
                             )
                             .await
                             {
-                                return outcome;
+                                return end;
                             }
                             // Time spent on a full inbound sink is not the broker's delay.
                             if let (Some(since), Some(state)) = (reauth_waiting_since, reauth.as_mut()) {
@@ -264,22 +302,22 @@ where
                         Some(Ok((DecodedFrame::Control(Packet::Auth(auth)), _wire_len))) if reauth.is_some() => {
                             inbound_activity.store(true, Ordering::Release);
                             if let Some(state) = reauth.as_mut()
-                                && let Err(failure) = state.on_broker_auth(auth)
+                                && let Err(end) = state.on_broker_auth(auth)
                             {
-                                return reauth_failure(control_tx, failure).await;
+                                return end;
                             }
                         }
                         Some(Ok((DecodedFrame::Control(packet), _wire_len))) => {
                             inbound_activity.store(true, Ordering::Release);
-                            if let Some(outcome) = dispatch_control(packet, generation, control_tx, &mut publish_acks).await {
-                                return outcome;
+                            if let Some(end) = dispatch_control(packet, generation, control_tx, &mut publish_acks).await {
+                                return end;
                             }
                         }
                     }
 
                     if cancel.is_cancelled() {
                         let _ = send_publish_acks(control_tx, &mut publish_acks, generation).await;
-                        return ReadOutcome::Cancelled;
+                        return ReadOutcome::Cancelled.into();
                     }
                     if burst_idx + 1 == read_burst {
                         break;
@@ -294,10 +332,10 @@ where
                 // Only now: nothing more is buffered, so a broker that waits for these PUBACKs
                 // before it sends more (its window is full) gets them without delay.
                 if let Some(outcome) = send_publish_acks(control_tx, &mut publish_acks, generation).await {
-                    return outcome;
+                    return outcome.into();
                 }
                 if acks.send(control_tx).await.is_err() {
-                    return ReadOutcome::WriteTaskGone;
+                    return ReadOutcome::WriteTaskGone.into();
                 }
             }
         }
@@ -529,29 +567,21 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
     cancel: &StopSignal,
     handoff_stalled: &HandoffStall,
     inbound_activity: &AtomicBool,
-) -> Option<ReadOutcome> {
+) -> Option<ReadEnd> {
     if packet.meta.qos == QoS::ExactlyOnce && *inherited_qos2 != InheritedQos2::Impossible {
         return refuse_inherited_qos2_publish(control_tx, &packet, inherited_qos2).await;
     }
     let puback_id = match inbound_publish_policy(&packet) {
         Ok(id) => id,
-        Err(error) => {
-            return Some(protocol_error_disconnect(control_tx, error, DisconnectReason::ProtocolError).await);
-        }
+        Err(error) => return Some(ReadEnd::protocol(error, DisconnectReason::ProtocolError)),
     };
     // A QoS 1 PUBLISH while the broker is owed the Receive Maximum of PUBACKs: it broke
-    // [MQTT-3.3.4-9]. The PUBACKs of the messages taken go out before the DISCONNECT 0x93, so
-    // they are not redelivered; this one is neither delivered nor acknowledged.
+    // [MQTT-3.3.4-9]. This one is neither delivered nor acknowledged.
     if puback_id.is_some() && acks.window_full() {
-        let _ = acks.send(control_tx).await;
-        return Some(
-            protocol_error_disconnect(
-                control_tx,
-                ProtocolError::ReceiveMaximumExceeded,
-                DisconnectReason::ReceiveMaximumExceeded,
-            )
-            .await,
-        );
+        return Some(ReadEnd::protocol(
+            ProtocolError::ReceiveMaximumExceeded,
+            DisconnectReason::ReceiveMaximumExceeded,
+        ));
     }
     // Counted once it is taken: a refused PUBLISH is not received.
     stats.publish_received(packet.meta.qos, packet.meta.dup);
@@ -571,9 +601,9 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
         .await
         {
             PublishAccept::Accepted => {}
-            PublishAccept::CutOff => return Some(ReadOutcome::Cancelled),
-            PublishAccept::Closed => return Some(ReadOutcome::InboundSinkClosed),
-            PublishAccept::WriteTaskGone => return Some(ReadOutcome::WriteTaskGone),
+            PublishAccept::CutOff => return Some(ReadOutcome::Cancelled.into()),
+            PublishAccept::Closed => return Some(ReadOutcome::InboundSinkClosed.into()),
+            PublishAccept::WriteTaskGone => return Some(ReadOutcome::WriteTaskGone.into()),
         }
     }
     // PUBACK only after successful handoff accept (enqueue-before-ack); written with the burst.
@@ -738,10 +768,10 @@ async fn refuse_inherited_qos2_publish(
     control_tx: &mpsc::Sender<ControlMessage>,
     packet: &PublishPacket,
     inherited_qos2: &mut InheritedQos2,
-) -> Option<ReadOutcome> {
+) -> Option<ReadEnd> {
     let Some(packet_id) = packet.meta.packet_id else {
         let error = ProtocolError::Violation("QoS 2 PUBLISH missing packet identifier".into());
-        return Some(protocol_error_disconnect(control_tx, error, DisconnectReason::ProtocolError).await);
+        return Some(ReadEnd::protocol(error, DisconnectReason::ProtocolError));
     };
     // A QoS 2 subscription sends one per message: the first warns, the rest would flood the log.
     if *inherited_qos2 == InheritedQos2::NotSeen {
@@ -760,7 +790,9 @@ async fn refuse_inherited_qos2_publish(
         properties: Default::default(),
         reason_string: None,
     };
-    send_ack(control_tx, ControlMessage::RefuseQos2(Packet::PublishReceived(refusal))).await
+    send_ack(control_tx, ControlMessage::RefuseQos2(Packet::PublishReceived(refusal)))
+        .await
+        .map(ReadEnd::from)
 }
 
 /// Hands an acknowledgement to the write task, waiting only while the channel is full.
@@ -804,7 +836,7 @@ async fn dispatch_control(
     generation: Generation,
     control_tx: &mpsc::Sender<ControlMessage>,
     publish_acks: &mut Vec<PublishAck>,
-) -> Option<ReadOutcome> {
+) -> Option<ReadEnd> {
     match packet {
         Packet::PingResponse => None,
         Packet::Disconnect(disconnect) => {
@@ -813,10 +845,14 @@ async fn dispatch_control(
             if let Some(seconds) = disconnect.session_expiry_interval {
                 tracing::debug!(seconds, "ignoring Session Expiry Interval in broker DISCONNECT");
             }
-            Some(ReadOutcome::BrokerDisconnect(Box::new(disconnect)))
+            Some(ReadOutcome::BrokerDisconnect(Box::new(disconnect)).into())
         }
-        Packet::SubscribeAck(ack) => send_ack(control_tx, ControlMessage::SubscribeAck { ack, generation }).await,
-        Packet::UnsubscribeAck(ack) => send_ack(control_tx, ControlMessage::UnsubscribeAck { ack, generation }).await,
+        Packet::SubscribeAck(ack) => send_ack(control_tx, ControlMessage::SubscribeAck { ack, generation })
+            .await
+            .map(ReadEnd::from),
+        Packet::UnsubscribeAck(ack) => send_ack(control_tx, ControlMessage::UnsubscribeAck { ack, generation })
+            .await
+            .map(ReadEnd::from),
         // Handed over with the rest of the burst: see `send_publish_acks`.
         Packet::PublishAck(ack) => {
             publish_acks.push(ack);
@@ -840,32 +876,25 @@ async fn dispatch_control(
                 ControlMessage::RefuseQos2(Packet::PublishComplete(complete)),
             )
             .await
+            .map(ReadEnd::from)
         }
         // PUBREC and PUBCOMP answer a QoS 2 PUBLISH or PUBREL, which this client never sends.
-        Packet::PublishReceived(_) | Packet::PublishComplete(_) => Some(
-            protocol_error_disconnect(
-                control_tx,
-                ProtocolError::Violation("QoS 2 control packets are not supported".into()),
-                DisconnectReason::ProtocolError,
-            )
-            .await,
-        ),
+        Packet::PublishReceived(_) | Packet::PublishComplete(_) => Some(ReadEnd::protocol(
+            ProtocolError::Violation("QoS 2 control packets are not supported".into()),
+            DisconnectReason::ProtocolError,
+        )),
         // Without an Authentication Method in CONNECT the broker must not send AUTH
         // ([MQTT-4.12.0-6], §3.15): a Protocol Error, as before the CONNACK.
-        Packet::Auth(_) => Some(
-            protocol_error_disconnect(
-                control_tx,
-                ProtocolError::Violation("AUTH without an Authentication Method in CONNECT".into()),
-                DisconnectReason::ProtocolError,
-            )
-            .await,
-        ),
+        Packet::Auth(_) => Some(ReadEnd::protocol(
+            ProtocolError::Violation("AUTH without an Authentication Method in CONNECT".into()),
+            DisconnectReason::ProtocolError,
+        )),
         other => {
             let error = ProtocolError::Violation(detail!(
                 "unexpected control packet on connected session: {:?}",
                 other.packet_type()
             ));
-            Some(protocol_error_disconnect(control_tx, error, DisconnectReason::ProtocolError).await)
+            Some(ReadEnd::protocol(error, DisconnectReason::ProtocolError))
         }
     }
 }
@@ -900,36 +929,6 @@ async fn next_reauth_event(reauth: &mut Option<Reauth>) -> reauth::Event {
         Some(state) => state.next_event().await,
         None => std::future::pending().await,
     }
-}
-
-/// A failed re-authentication ends the connection, with a DISCONNECT when the write side is
-/// still there ([MQTT-4.12.1-2]).
-async fn reauth_failure(control_tx: &mpsc::Sender<ControlMessage>, failure: reauth::Failure) -> ReadOutcome {
-    if let Some(reason) = failure.reason {
-        let _ = control_tx.send(ControlMessage::ProtocolDisconnect(reason)).await;
-    }
-    failure.outcome
-}
-
-/// Queues a protocol-error DISCONNECT on the control path, then surfaces the typed error.
-async fn protocol_error_disconnect(
-    control_tx: &mpsc::Sender<ControlMessage>,
-    error: ProtocolError,
-    reason: DisconnectReason,
-) -> ReadOutcome {
-    let _ = control_tx.send(ControlMessage::ProtocolDisconnect(reason)).await;
-    ReadOutcome::Protocol(error)
-}
-
-/// A packet the codec rejected: tell the broker why (Malformed Packet, Packet too large, …)
-/// before closing ([MQTT-3.14.1-1], §4.13). A broken socket gets no DISCONNECT.
-async fn decode_error_disconnect(control_tx: &mpsc::Sender<ControlMessage>, error: DecodeError) -> ReadOutcome {
-    if !matches!(error, DecodeError::Io(_)) {
-        let _ = control_tx
-            .send(ControlMessage::ProtocolDisconnect(error.to_reason_code()))
-            .await;
-    }
-    map_decode_error(error)
 }
 
 fn map_decode_error(error: DecodeError) -> ReadOutcome {

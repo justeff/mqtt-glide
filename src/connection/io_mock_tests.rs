@@ -55,6 +55,7 @@ struct ReadTaskHandle {
     inbound_activity: Arc<AtomicBool>,
     handoff_stalled: Arc<crate::connection::read::HandoffStall>,
     handoff_rx: flume::Receiver<InboundMessage>,
+    control_tx: mpsc::Sender<ControlMessage>,
     control_rx: mpsc::Receiver<ControlMessage>,
     writer: crate::connection::write::SharedWriter<tokio::io::Sink>,
     join: JoinHandle<ReadOutcome>,
@@ -109,7 +110,7 @@ where
         stub_rx,
         framed,
         handoff_tx,
-        control_tx,
+        control_tx.clone(),
         writer.clone(),
         read_done_tx,
     ));
@@ -119,6 +120,7 @@ where
         inbound_activity,
         handoff_stalled,
         handoff_rx,
+        control_tx,
         control_rx,
         writer,
         join,
@@ -657,6 +659,34 @@ async fn read_task_malformed_or_truncated_inbound(#[case] bytes: &[u8], #[case] 
         "DISCONNECT the read task asked the write task to send"
     );
     assert!(harness.handoff_rx.is_empty(), "bad inbound must not deliver a publish");
+}
+
+/// The PUBACK of a message taken in the same burst as a malformed packet is queued before the
+/// DISCONNECT: the write task sends nothing after that, and a resumed session would deliver the
+/// message again.
+#[tokio::test(start_paused = true)]
+async fn read_task_hands_over_pubacks_before_a_malformed_packet_ends_it() {
+    let (task_end, mut peer) = tokio::io::duplex(256);
+    let mut harness = spawn_read_task(FramedRead::new(task_end, V5Codec::with_max_packet_size(0)));
+    // Full, so the read task still waits to queue its DISCONNECT when the PUBACKs are looked at.
+    for _ in 0..harness.control_tx.capacity() {
+        harness.control_tx.try_send(ControlMessage::PingReq).expect("room");
+    }
+
+    // PUBLISH QoS 1, topic "t", id 7, no properties; then a DISCONNECT with a reserved bit set.
+    peer.write_all(&[0x32, 0x06, 0x00, 0x01, b't', 0x00, 0x07, 0x00, 0xE1, 0x00])
+        .await
+        .expect("inject burst");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(harness.handoff_rx.len(), 1, "the message was taken");
+    assert_eq!(harness.writer.pending_acks().len(), 1, "its PUBACK goes first");
+    while !matches!(
+        harness.control_rx.recv().await,
+        Some(ControlMessage::ProtocolDisconnect(_))
+    ) {}
+    let outcome = harness.join.await.expect("join");
+    assert!(matches!(outcome, ReadOutcome::Protocol(_)), "{outcome:?}");
 }
 
 /// Cancel / shutdown_notify while poll_write is Pending: task exits without releasing the stall.

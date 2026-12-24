@@ -22,7 +22,7 @@ use crate::codec::{Auth, AuthReasonCode, DisconnectReason};
 use crate::connection::channels::OutboundAuth;
 use crate::error::{AuthError, ClientError, ConnectionOutcome, ProtocolError, TransportError};
 
-use super::read::ReadOutcome;
+use super::read::{ReadEnd, ReadOutcome};
 
 /// Answer to one [`crate::MqttClient::reauthenticate`] call.
 pub(crate) type ReauthReply = oneshot::Sender<Result<(), ClientError>>;
@@ -190,14 +190,6 @@ pub(crate) enum Event {
     TimedOut,
 }
 
-/// Ends the connection: DISCONNECT with `reason` (none when the write side is gone), then the
-/// read task returns `outcome`.
-#[derive(Debug)]
-pub(crate) struct Failure {
-    pub(crate) reason: Option<DisconnectReason>,
-    pub(crate) outcome: ReadOutcome,
-}
-
 /// Re-authentication state of one connection's read task.
 pub(crate) struct Reauth {
     authenticator: SharedAuthenticator,
@@ -327,7 +319,7 @@ impl Reauth {
         &mut self,
         event: Event,
         control_tx: &mpsc::Sender<ControlMessage>,
-    ) -> Result<(), Failure> {
+    ) -> Result<(), ReadEnd> {
         match (std::mem::replace(&mut self.state, State::Idle), event) {
             (State::Idle, Event::Request(reply)) => {
                 if !reply.is_closed() {
@@ -387,7 +379,7 @@ impl Reauth {
             (State::Waiting { reply, .. }, Event::TimedOut) => {
                 let _ = reply.send(Err(ClientError::Timeout(self.ack_timeout)));
                 // [MQTT-4.12.1-2] A failed re-authentication closes the connection.
-                Err(Failure {
+                Err(ReadEnd {
                     reason: Some(DisconnectReason::UnspecifiedError),
                     outcome: ReadOutcome::Transport(TransportError::Connection(crate::error::ErrorDetail::timed_out(
                         format!("no answer to re-authentication within {:?}", self.ack_timeout),
@@ -403,7 +395,7 @@ impl Reauth {
     }
 
     /// An AUTH from the broker.
-    pub(crate) fn on_broker_auth(&mut self, auth: Auth) -> Result<(), Failure> {
+    pub(crate) fn on_broker_auth(&mut self, auth: Auth) -> Result<(), ReadEnd> {
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Waiting {
                 reply, mut exchange, ..
@@ -495,7 +487,7 @@ impl Reauth {
         reply: ReauthReply,
         exchange: Box<dyn ExchangeErased>,
         control_tx: &mpsc::Sender<ControlMessage>,
-    ) -> Result<(), Failure> {
+    ) -> Result<(), ReadEnd> {
         let auth = Auth {
             reason_code,
             auth_method: Some(self.authenticator.method().clone()),
@@ -525,10 +517,7 @@ impl Reauth {
         };
         if control_tx.send(ControlMessage::Auth(Box::new(outbound))).await.is_err() {
             let _ = reply.send(Err(ClientError::ConnectionLost));
-            return Err(Failure {
-                reason: None,
-                outcome: ReadOutcome::WriteTaskGone,
-            });
+            return Err(ReadOutcome::WriteTaskGone.into());
         }
         self.arm();
         self.state = State::Waiting {
@@ -594,16 +583,16 @@ impl Drop for Reauth {
 }
 
 /// The authenticator gave up mid-exchange: DISCONNECT 0x80 ([MQTT-4.12.1-2]).
-fn failed(reply: ReauthReply, error: AuthError) -> Failure {
+fn failed(reply: ReauthReply, error: AuthError) -> ReadEnd {
     let _ = reply.send(Err(ClientError::Auth(error.clone())));
-    Failure {
+    ReadEnd {
         reason: Some(DisconnectReason::UnspecifiedError),
         outcome: ReadOutcome::Auth(error),
     }
 }
 
-fn protocol_failure(error: ProtocolError) -> Failure {
-    Failure {
+fn protocol_failure(error: ProtocolError) -> ReadEnd {
+    ReadEnd {
         reason: Some(DisconnectReason::ProtocolError),
         outcome: ReadOutcome::Protocol(error),
     }
@@ -718,7 +707,7 @@ mod tests {
 
         /// One event, handled; an AUTH it queued counts as written at once, as by a write task
         /// with nothing else to do.
-        async fn step(&mut self) -> Result<(), Failure> {
+        async fn step(&mut self) -> Result<(), ReadEnd> {
             let event = self.reauth.next_event().await;
             let result = self.reauth.handle(event, &self.control_tx).await;
             if let State::Waiting { written, .. } = &self.reauth.state {
