@@ -801,6 +801,36 @@ async fn a_waiting_request_ends_when_the_driver_shuts_down() {
     assert_eq!(failed, ClientError::ShuttingDown);
 }
 
+/// A response that arrived counts even when the request's own PUBACK never does: the caller
+/// would otherwise ask again for what was already answered.
+#[tokio::test]
+async fn a_response_wins_over_a_missing_puback() {
+    let broker = TestBroker::start().await.expect("broker");
+    let (service, mut requests) = client(&broker.url(), "service").await;
+    service
+        .subscribe([("service/echo", QoS::AtLeastOnce)])
+        .await
+        .expect("subscribe");
+    let asking = ClientBuilder::new(broker.url())
+        .expect("url")
+        .options(|options| options.ack_timeout(Duration::from_millis(500)))
+        .discard_inbound()
+        .connect()
+        .await
+        .expect("connect");
+    let requester = asking.requester("replies/unacknowledged").await.expect("requester");
+
+    broker.withhold_pubacks(true);
+    let answering = async {
+        let request = next(&mut requests).await;
+        let reply = Publish::reply_to(&request, "pong").expect("response topic");
+        service.send(reply).await.expect("reply");
+    };
+    let asked = requester.request("service/echo", "ping").qos(QoS::AtLeastOnce);
+    let (response, ()) = tokio::join!(asked.send(), answering);
+    assert_eq!(response.expect("the response arrived").payload, "pong");
+}
+
 /// A broker that refuses the response topic's SUBSCRIBE or UNSUBSCRIBE says so with its reason
 /// code. After a refused close the subscription remains: the responses that keep coming reach
 /// the inbound sink, and the client can unsubscribe once the broker lets it.

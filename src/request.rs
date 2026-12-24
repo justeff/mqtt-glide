@@ -433,7 +433,7 @@ impl RequestBuilder<'_> {
         }
         let router = requester.client.response_router();
         let correlation = Bytes::copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
         // Registered before the request leaves, so even an instant response finds it.
         router.register(correlation.clone(), requester.response_topic.clone(), reply_tx);
         let _pending = PendingGuard {
@@ -444,7 +444,10 @@ impl RequestBuilder<'_> {
             .publish
             .response_topic(requester.response_topic.clone())
             .correlation_data(correlation);
-        requester.client.send(publish).await?;
+        if let Err(error) = requester.client.send(publish).await {
+            // The answer says more than a PUBACK that never came.
+            return reply_rx.try_recv().map_err(|_| error.into());
+        }
         match tokio::time::timeout(self.timeout, reply_rx).await {
             Ok(Ok(response)) => Ok(response),
             // The driver stopped and dropped every waiting request.
