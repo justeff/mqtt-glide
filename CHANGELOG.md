@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A connection that publishes and receives much QoS 1 at once no longer stalls until it counts as dead (more publishes in flight than the client's Receive Maximum, and a broker that stops reading while it writes)
+- After a redirect (`follow_server_redirects`), a client that returns to a session on another server subscribes again to what it is missing there
 - Messages taken right before the client ends the connection over a bad packet are acknowledged first; a resumed session could deliver them again
 
 ## [0.6.0] - 2026-12-12

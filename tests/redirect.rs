@@ -8,12 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{PeerSession, join_peer, spawn_peer_broker, static_credentials, wait_for_phase};
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use mqtt_glide::NoReconnect;
 use mqtt_glide::codec::{ConnectAck, ConnectAckReason, Disconnect, Packet};
 use mqtt_glide::{
     BrokerUrl, ClientBuilder, ClientId, ConnectOptions, ConnectionOutcome, DisconnectReason, InboundMessage,
-    NoopLifecycle, ReconnectPolicy, SessionPhase, TransportError, connect,
+    NoopLifecycle, QoS, ReconnectPolicy, SessionPhase, TransportError, connect,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -448,5 +448,71 @@ async fn redirects_in_a_row_are_capped() {
         "{outcome:?}"
     );
     assert_eq!(connects.load(Ordering::SeqCst), 6, "first attempt plus five redirects");
+    origin.abort();
+}
+
+/// A subscription made on the server a temporary redirect led to is unknown to the session that
+/// waits on the origin: coming back to that one, the client asks for it there.
+#[tokio::test]
+async fn a_subscription_made_on_the_redirect_target_is_restored_on_the_origin() {
+    let (target_port, target) = spawn_peer_broker(|broker| async move {
+        let mut session = broker.accept_connected().await;
+        for expected in ["old", "new"] {
+            let subscribe = session.next_subscribe().await.expect("SUBSCRIBE");
+            assert_eq!(subscribe.topic_filters[0].0, expected);
+            session.grant_qos1(&subscribe).await;
+        }
+        // The client has the answer once it asks to go on.
+        session.read.next().await;
+    })
+    .await;
+    let (asked_tx, asked) = tokio::sync::oneshot::channel();
+    let (port, origin) = spawn_peer_broker(move |broker| async move {
+        let mut session = broker.accept_connected().await;
+        let subscribe = session.next_subscribe().await.expect("SUBSCRIBE old");
+        session.grant_qos1(&subscribe).await;
+        disconnect_with_redirect(
+            &mut session,
+            DisconnectReason::UseAnotherServer,
+            format!("127.0.0.1:{target_port}"),
+        )
+        .await;
+        let mut back = broker.accept_session().await;
+        back.expect_connect().await;
+        back.send_connack(ConnectAck {
+            session_present: true,
+            ..ConnectAck::default()
+        })
+        .await;
+        let mut filters = Vec::new();
+        while filters.len() < 2 {
+            let subscribe = back.next_subscribe().await.expect("SUBSCRIBE on the way back");
+            filters.extend(subscribe.topic_filters.iter().map(|(filter, _)| filter.to_string()));
+            back.grant_qos1(&subscribe).await;
+        }
+        let _ = asked_tx.send(filters);
+        back.hold().await;
+    })
+    .await;
+
+    let (tx, _rx) = mpsc::channel::<InboundMessage>(4);
+    let options = options(port, true).clean_start(false).session_expiry_interval(3600);
+    let mut client = common::TestClient::connected(options, static_credentials(), Immediately, tx).await;
+    client.client.subscribe([("old", QoS::AtLeastOnce)]).await.expect("old");
+    wait_for_phase(&mut client.phase, Duration::from_secs(5), |phase| {
+        matches!(phase, SessionPhase::Connected { generation: 2, .. })
+    })
+    .await;
+    client.client.subscribe([("new", QoS::AtLeastOnce)]).await.expect("new");
+    client.client.publish("t", "granted").await.expect("publish");
+
+    let mut filters = timeout(Duration::from_secs(5), asked)
+        .await
+        .expect("asked for on the origin again")
+        .expect("origin");
+    filters.sort();
+    assert_eq!(filters, ["new", "old"]);
+    join_peer(target).await;
+    client.shutdown().await;
     origin.abort();
 }

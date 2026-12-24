@@ -301,6 +301,9 @@ impl ConnectOptions {
     /// the streak) the client stops following and leaves the next attempt to the reconnect
     /// policy, towards the configured broker or the last 0x9D target.
     ///
+    /// On every change of server the client subscribes again to all it is subscribed to. A filter
+    /// unsubscribed on one server can remain in a session kept on another.
+    ///
     /// Default `false`: a redirect is then reported like any other refusal or disconnect (its
     /// Server Reference is in the error text).
     pub fn follow_server_redirects(mut self, follow: bool) -> Self {

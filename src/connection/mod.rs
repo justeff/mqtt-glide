@@ -197,8 +197,10 @@ pub struct Connection<H: InboundSink = mpsc::Sender<crate::codec::InboundMessage
     /// Without a configured Client Identifier: the one a server assigned, and that server.
     /// Later connections to it present this id; another server would not know it.
     assigned_client_id: Option<(crate::util::ClientId, crate::util::broker_url::BrokerUrl)>,
-    /// Without a configured Client Identifier: the server of the current attempt.
+    /// The server of the current attempt.
     attempt_server: Option<crate::util::broker_url::BrokerUrl>,
+    /// The server of the last session: the one whose answers the subscription registry holds.
+    session_server: Option<crate::util::broker_url::BrokerUrl>,
 }
 
 impl<H: InboundSink> std::fmt::Debug for Connection<H> {
@@ -241,6 +243,7 @@ impl<H: InboundSink> Connection<H> {
             redirect_once: None,
             assigned_client_id: None,
             attempt_server: None,
+            session_server: None,
             tls_load: transport::TlsConfigLoad::default(),
             redirects_in_row: 0,
             session_up_since: None,
@@ -379,7 +382,7 @@ impl<H: InboundSink> Connection<H> {
         if self.options.client_id.is_some() || self.assigned_client_id.is_some() || session.client_id.is_empty() {
             return;
         }
-        let Some(server) = self.attempt_server.take() else {
+        let Some(server) = self.attempt_server.clone() else {
             return;
         };
         match crate::util::ClientId::try_new(&*session.client_id) {
@@ -387,6 +390,17 @@ impl<H: InboundSink> Connection<H> {
             Err(error) => {
                 let client_id = crate::util::printable(&session.client_id, BROKER_TEXT_MAX);
                 tracing::warn!(%client_id, %error, "not keeping the assigned Client Identifier");
+            }
+        }
+    }
+
+    /// A session on another server than the last one does not know what that one answered since:
+    /// every remembered subscription waits for its answer again.
+    fn adopt_session_server(&mut self) {
+        if self.session_server != self.attempt_server {
+            self.session_server.clone_from(&self.attempt_server);
+            if let Ok(mut registry) = self.subscription_registry.write() {
+                registry.forget_answers();
             }
         }
     }
@@ -457,17 +471,15 @@ impl<H: InboundSink> Connection<H> {
             broker_url,
             ..self.options.clone()
         });
-        if self.options.client_id.is_none() {
-            let server = redirected
-                .as_ref()
-                .map_or(&self.options.broker_url, |options| &options.broker_url);
-            // A server the client moved to for good does not know the old server's id. A
-            // one-off redirect keeps it: the next attempt goes back to that server.
-            if redirected.is_none() && self.assigned_client_id.as_ref().is_some_and(|(_, from)| from != server) {
-                self.assigned_client_id = None;
-            }
-            self.attempt_server = Some(server.clone());
+        let server = redirected
+            .as_ref()
+            .map_or(&self.options.broker_url, |options| &options.broker_url);
+        // A server the client moved to for good does not know the old server's id. A
+        // one-off redirect keeps it: the next attempt goes back to that server.
+        if redirected.is_none() && self.assigned_client_id.as_ref().is_some_and(|(_, from)| from != server) {
+            self.assigned_client_id = None;
         }
+        self.attempt_server = Some(server.clone());
         let options = redirected.as_ref().unwrap_or(&self.options);
         let websocket = options.broker_url.websocket_path().is_some();
         // Any bytes from the broker prove it alive, not only whole packets: a large PUBLISH on
@@ -597,6 +609,7 @@ impl<H: InboundSink> Connection<H> {
         let session = match established {
             Some(Ok(session)) if !self.cancel.is_cancelled() => {
                 self.adopt_assigned_client_id(&session);
+                self.adopt_session_server();
                 session
             }
             Some(Err(outcome)) => {
