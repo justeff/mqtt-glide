@@ -2065,3 +2065,67 @@ async fn a_session_the_broker_lost_is_discarded_even_if_that_connection_fails() 
     let _ = timeout(Duration::from_secs(5), run).await;
     peer.abort();
 }
+
+/// More PUBACKs come in than the client's Receive Maximum, while the write task waits for room in
+/// the socket: the read task must keep taking them. A broker that reads on only once its own
+/// output is written would wait for the client, and the client for the broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pubacks_beyond_the_receive_maximum_do_not_block_a_full_socket() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Above the default Receive Maximum of 256.
+    const PUBLISHES: usize = 1_000;
+    /// More than the socket buffers hold, in each direction.
+    const LARGE: usize = 32 * 1024 * 1024;
+
+    let (all_received_tx, all_received) = tokio::sync::oneshot::channel();
+    let (port, broker) = spawn_peer_broker(move |broker| async move {
+        // No Receive Maximum: the client may have 65,535 publishes under way.
+        let mut peer = broker.accept_connected().await;
+        let mut answers = Vec::new();
+        for _ in 0..PUBLISHES {
+            let Some(Ok((DecodedFrame::Publish(publish), _))) = peer.read.next().await else {
+                panic!("expected a PUBLISH");
+            };
+            let id = publish.meta.packet_id.expect("QoS 1").get().to_be_bytes();
+            // An empty QoS 0 message before each PUBACK keeps them from going over as one burst.
+            answers.extend([0x30, 4, 0, 1, b't', 0, 0x40, 2, id[0], id[1]]);
+        }
+        // Few and large, so that taking them costs the client no time that matters here.
+        let mut filler = vec![0x30, 0x84, 0x80, 0x04, 0, 1, b't', 0]; // QoS 0, 64 KiB of payload
+        filler.resize(filler.len() + 64 * 1024, 0);
+        let filler = filler.repeat(LARGE / filler.len());
+        let _ = all_received_tx.send(());
+
+        let mut reader = peer.read.into_inner();
+        let writer = peer.write.get_mut();
+        // The large PUBLISH has begun; the rest is read only after everything is written.
+        reader.read_u8().await.expect("large PUBLISH");
+        writer.write_all(&answers).await.expect("PUBACKs");
+        writer.write_all(&filler).await.expect("filler");
+        let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+    })
+    .await;
+
+    let client = mqtt_glide::ClientBuilder::new(format!("mqtt://127.0.0.1:{port}"))
+        .expect("url")
+        .reconnect(NoReconnect)
+        .discard_inbound()
+        .connect()
+        .await
+        .expect("connect");
+    let window = std::num::NonZeroUsize::new(PUBLISHES).expect("nonzero");
+    let publishes = (0..PUBLISHES).map(|_| Publish::new("t", "x").qos(QoS::AtLeastOnce));
+    let batch = client.publish_batch(publishes, window);
+    let large = async {
+        all_received.await.expect("broker read the batch");
+        client.publish("t", vec![0; LARGE]).await.expect("large publish queued");
+    };
+    // Well under the 90 s after which the stalled connection counts as dead.
+    let (acknowledged, ()) = timeout(Duration::from_secs(20), async { tokio::join!(batch, large) })
+        .await
+        .expect("the PUBACKs arrive while the socket is full");
+    acknowledged.expect("every publish acknowledged");
+    client.shutdown().await;
+    join_peer(broker).await;
+}

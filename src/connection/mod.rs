@@ -46,12 +46,9 @@ use bytestring::ByteString;
 #[cfg(test)]
 pub(crate) const COMMAND_CHANNEL_CAPACITY: usize = crate::options::DEFAULT_COMMAND_CHANNEL_CAPACITY.get();
 pub(crate) use ack_deadlines::AckDeadlines;
-#[cfg(test)]
-use channels::CONTROL_CHANNEL_CAPACITY;
-pub(crate) use channels::control_channel_capacity;
 pub(crate) use channels::{
-    Abandoned, ClientCommand, CommandReceiver, CommandSender, ControlMessage, ControlReceiver, PublishReply,
-    PublishTicket, SubscribeReply, UnsubscribeReply, publish_reply,
+    Abandoned, CONTROL_CHANNEL_CAPACITY, ClientCommand, CommandReceiver, CommandSender, ControlMessage,
+    ControlReceiver, PublishReply, PublishTicket, SubscribeReply, UnsubscribeReply, publish_reply,
 };
 pub use handshake::SessionParams;
 pub(crate) use handshake::validate_will_message;
@@ -127,12 +124,8 @@ impl<H: InboundSink> ConnectionChannels<H> {
     /// Only if its receiver was lost (a panicked write task) is it replaced, and the shared
     /// sender swapped. Under `cfg(test)`, stub-exit channels are also replenished so supervision
     /// hooks that clone senders before [`Connection::run`] remain valid across reconnect sessions.
-    pub(crate) fn replenish_session_channels(
-        &mut self,
-        command_channel_capacity: usize,
-        control_channel_capacity: usize,
-    ) {
-        let (control_tx, control_rx) = mpsc::channel(control_channel_capacity);
+    pub(crate) fn replenish_session_channels(&mut self, command_channel_capacity: usize) {
+        let (control_tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         self.control_tx = control_tx;
         self.control_rx = control_rx;
         if self.command_rx.is_none() {
@@ -722,10 +715,7 @@ impl<H: InboundSink> Connection<H> {
         let read_stub_exit_rx = std::mem::replace(&mut self.channels.read_stub_exit_rx, mpsc::channel(1).1);
         #[cfg(test)]
         let write_stub_exit_rx = std::mem::replace(&mut self.channels.write_stub_exit_rx, mpsc::channel(1).1);
-        let control_rx = std::mem::replace(
-            &mut self.channels.control_rx,
-            mpsc::channel(control_channel_capacity(self.options.receive_maximum)).1,
-        );
+        let control_rx = std::mem::replace(&mut self.channels.control_rx, mpsc::channel(CONTROL_CHANNEL_CAPACITY).1);
         let inflight = std::mem::replace(
             &mut self.inflight,
             packet_id::InflightPots::new(self.options.receive_maximum),
@@ -1048,10 +1038,8 @@ impl<H: InboundSink> Connection<H> {
     async fn backoff_then_retry(&mut self, delay: Duration) -> SessionDisposition {
         // A fresh control channel for the next session; the command channel only if a
         // panicked write task lost its receiver.
-        self.channels.replenish_session_channels(
-            self.options.command_channel_capacity.get(),
-            control_channel_capacity(self.options.receive_maximum),
-        );
+        self.channels
+            .replenish_session_channels(self.options.command_channel_capacity.get());
 
         if self.cancel.is_cancelled() {
             return SessionDisposition::Stop(Ok(()));

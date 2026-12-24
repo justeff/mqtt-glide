@@ -18,8 +18,8 @@ use zeroize::Zeroizing;
 use crate::ack::{Delivery, PublishError, PublishResponse, SubscribeResponse, UnsubscribeResponse};
 use crate::codec::{QoS, RetainHandling, SubscriptionOptions};
 use crate::connection::{
-    Abandoned, AckDeadlines, ClientCommand, CommandSender, Connection, ConnectionChannels, LifecycleHook,
-    PublishTicket, SessionPhase, control_channel_capacity, publish_reply,
+    Abandoned, AckDeadlines, CONTROL_CHANNEL_CAPACITY, ClientCommand, CommandSender, Connection, ConnectionChannels,
+    LifecycleHook, PublishTicket, SessionPhase, publish_reply,
 };
 use crate::error::{AuthError, ClientError, ConnectError, ConnectionOutcome};
 use crate::inbound_sink::InboundSink;
@@ -1428,7 +1428,7 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     let command_channel_capacity = options.command_channel_capacity.get();
     let (command_tx, command_rx) = mpsc::channel(command_channel_capacity);
     let command_tx = Arc::new(ArcSwap::from_pointee(command_tx));
-    let (control_tx, control_rx) = mpsc::channel(control_channel_capacity(options.receive_maximum));
+    let (control_tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
     let (phase_tx, phase_rx) = watch::channel(SessionPhase::initial());
     let (refused_tx, refused_rx) = watch::channel(Vec::new());
     #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Per-connection channel types and capacities.
 
+#[cfg(test)]
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -14,21 +15,13 @@ use crate::error::ClientError;
 
 use super::Generation;
 
-/// Floor for the prioritized control path to the write task.
+/// Capacity of the read→write control channel.
 ///
-/// Used as [`control_channel_capacity`] when `receive_maximum` is smaller. Keeps a
-/// modest queue for read-burst PUBACK coalescing under default session windows.
-pub(super) const CONTROL_CHANNEL_CAPACITY: usize = 128;
-
-/// Capacity of the read→write control channel for a session.
-///
-/// `max([`CONTROL_CHANNEL_CAPACITY`], receive_maximum)` so the broker's PUBACKs can queue up
-/// to one full MQTT receive window without parking the read task, while default sessions stay
-/// at the 128 floor.
-#[inline]
-pub(crate) fn control_channel_capacity(receive_maximum: NonZeroU16) -> usize {
-    CONTROL_CHANNEL_CAPACITY.max(usize::from(receive_maximum.get()))
-}
+/// Room for the answer to every packet identifier there is, whatever Receive Maximum the broker
+/// announces, plus some for the read task's own messages. The read task must not wait here for a
+/// write task that waits for a full socket: a broker that reads on only once its output is
+/// written would then wait for the read task. The channel allocates as it fills.
+pub(crate) const CONTROL_CHANNEL_CAPACITY: usize = u16::MAX as usize + 128;
 
 /// Prioritized control messages to the write task (PUBACK, protocol DISCONNECT, SUBACK).
 ///
@@ -342,24 +335,5 @@ pub(crate) fn fail_queued_commands(command_rx: &mut CommandReceiver, refused: &C
     command_rx.close();
     while let Ok(command) = command_rx.try_recv() {
         command.fail(ClientError::ConnectionLost, refused.clone());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nonzero_ext::nonzero;
-
-    /// The control channel holds `max(128, receive_maximum)`.
-    #[rstest::rstest]
-    #[case::below_floor(nonzero!(32u16), 128)]
-    #[case::at_floor(nonzero!(128u16), 128)]
-    #[case::above_floor(nonzero!(256u16), 256)]
-    #[case::large(nonzero!(1024u16), 1024)]
-    fn control_capacity_is_receive_maximum_floored_at_128(
-        #[case] receive_maximum: NonZeroU16,
-        #[case] expected: usize,
-    ) {
-        assert_eq!(control_channel_capacity(receive_maximum), expected);
     }
 }

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A connection that publishes and receives much QoS 1 at once no longer stalls until it counts as dead (more publishes in flight than the client's Receive Maximum, and a broker that stops reading while it writes)
+
 ## [0.6.0] - 2026-12-12
 
 ### Changed

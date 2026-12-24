@@ -1011,8 +1011,8 @@ fn replenish_session_channels_keeps_the_command_channel() {
         .try_send(ClientCommand::Noop)
         .expect("queued while disconnected");
 
-    channels.replenish_session_channels(COMMAND_CHANNEL_CAPACITY, CONTROL_CHANNEL_CAPACITY);
-    channels.replenish_session_channels(COMMAND_CHANNEL_CAPACITY, CONTROL_CHANNEL_CAPACITY);
+    channels.replenish_session_channels(COMMAND_CHANNEL_CAPACITY);
+    channels.replenish_session_channels(COMMAND_CHANNEL_CAPACITY);
 
     let receiver = channels.command_rx.as_mut().expect("receiver kept");
     assert!(matches!(receiver.try_recv(), Ok(ClientCommand::Noop)));
@@ -1026,7 +1026,7 @@ fn replenish_session_channels_replaces_a_lost_command_receiver() {
     let old_receiver = channels.command_rx.take().expect("receiver");
     drop(old_receiver);
 
-    channels.replenish_session_channels(COMMAND_CHANNEL_CAPACITY, CONTROL_CHANNEL_CAPACITY);
+    channels.replenish_session_channels(COMMAND_CHANNEL_CAPACITY);
 
     shared.load().try_send(ClientCommand::Noop).expect("post-swap send");
     let receiver = channels.command_rx.as_mut().expect("new receiver");
