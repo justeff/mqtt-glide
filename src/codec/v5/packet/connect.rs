@@ -59,7 +59,7 @@ pub struct Connect {
 }
 
 /// Will Message fields carried in CONNECT (§3.1.2.5, §3.1.3.2–§3.1.3.4).
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(PartialEq, Eq, Clone)]
 #[non_exhaustive]
 pub struct WillMessage {
     /// Will QoS (§3.1.2.6).
@@ -85,6 +85,24 @@ pub struct WillMessage {
     pub payload_format_indicator: bool,
     /// Response Topic (§3.1.3.2.6).
     pub response_topic: Option<ByteString>,
+}
+
+impl std::fmt::Debug for WillMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WillMessage")
+            .field("qos", &self.qos)
+            .field("retain", &self.retain)
+            .field("topic", &self.topic)
+            .field("payload", &"<REDACTED>")
+            .field("will_delay_interval", &self.will_delay_interval)
+            .field("correlation_data", &self.correlation_data)
+            .field("message_expiry_interval", &self.message_expiry_interval)
+            .field("content_type", &self.content_type)
+            .field("user_properties", &self.user_properties)
+            .field("payload_format_indicator", &self.payload_format_indicator)
+            .field("response_topic", &self.response_topic)
+            .finish()
+    }
 }
 
 impl WillMessage {
@@ -508,6 +526,14 @@ mod tests {
 
     use super::*;
     use crate::codec::error::{DecodeError, EncodeError};
+
+    /// Like every other message, the Will keeps its payload out of logs.
+    #[test]
+    fn will_debug_leaves_out_the_payload() {
+        let shown = format!("{:?}", WillMessage::new("status", "SECRET"));
+        assert!(shown.contains("status") && shown.contains("<REDACTED>"), "{shown}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+    }
 
     /// Builds a CONNECT body: header + `flags` + fixed keep-alive + `properties` + `tail`.
     ///

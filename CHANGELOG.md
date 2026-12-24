@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After a redirect (`follow_server_redirects`), a client that returns to a session on another server subscribes again to what it is missing there
 - Messages taken right before the client ends the connection over a bad packet are acknowledged first; a resumed session could deliver them again
 - A QoS 1 request returns a response that arrived even when its PUBACK did not
+- `Debug` of `BrokerUrl`, `ConnectOptions` and `WillMessage` leaves out a WebSocket URL's query, which can hold a token, and the Will payload
 
 ## [0.6.0] - 2026-12-12
 

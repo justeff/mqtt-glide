@@ -13,13 +13,29 @@ const DEFAULT_WS_PORT: u16 = 80;
 const DEFAULT_WSS_PORT: u16 = 443;
 
 /// Parsed MQTT broker endpoint (host, port, TLS requirement, WebSocket path).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BrokerUrl {
     host: String,
     port: u16,
     use_tls: bool,
     /// `Some(path)` for MQTT over WebSocket.
     websocket_path: Option<String>,
+}
+
+impl std::fmt::Debug for BrokerUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The query can carry a token (a presigned URL).
+        let path = self.websocket_path.as_deref().map(|path| match path.split_once('?') {
+            Some((path, _query)) => format!("{path}?<REDACTED>"),
+            None => path.to_owned(),
+        });
+        f.debug_struct("BrokerUrl")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("use_tls", &self.use_tls)
+            .field("websocket_path", &path)
+            .finish()
+    }
 }
 
 /// Errors returned when a broker URL cannot be parsed.
@@ -207,6 +223,17 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    /// The query of a presigned WebSocket URL carries a token: it stays out of logs.
+    #[cfg(feature = "websocket")]
+    #[test]
+    fn debug_leaves_out_the_websocket_query() {
+        let url = BrokerUrl::parse("wss://host/mqtt?token=SECRET").expect("url");
+        let shown = format!("{url:?}");
+        assert!(shown.contains("/mqtt?<REDACTED>"), "{shown}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert_eq!(url.websocket_path(), Some("/mqtt?token=SECRET"));
+    }
 
     /// Broker URL scheme determines TLS; port defaults to 8883 (TLS) or 1883 (plain).
     #[rstest]
