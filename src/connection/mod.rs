@@ -48,7 +48,8 @@ pub(crate) const COMMAND_CHANNEL_CAPACITY: usize = crate::options::DEFAULT_COMMA
 pub(crate) use ack_deadlines::AckDeadlines;
 pub(crate) use channels::{
     Abandoned, CONTROL_CHANNEL_CAPACITY, ClientCommand, CommandReceiver, CommandSender, ControlMessage,
-    ControlReceiver, PublishReply, PublishTicket, SubscribeReply, UnsubscribeReply, publish_reply,
+    ControlReceiver, PendingOutboundPublish, PublishReply, PublishTicket, SubscribeReply, UnsubscribeReply,
+    publish_reply,
 };
 pub use handshake::SessionParams;
 pub(crate) use handshake::validate_will_message;
@@ -64,8 +65,6 @@ use self::read::ReadOutcome;
 
 /// Per-connection channel bundle created by [`crate::connect`].
 pub(crate) struct ConnectionChannels<H: InboundSink> {
-    pub control_tx: channels::ControlSender,
-    pub control_rx: ControlReceiver,
     /// Shared with [`crate::MqttClient`]. One channel for the life of the client, so commands
     /// queued while disconnected wait for the next session; only replaced if its receiver was
     /// lost with a panicked write task.
@@ -118,16 +117,12 @@ impl<H: InboundSink> std::fmt::Debug for ConnectionChannels<H> {
 }
 
 impl<H: InboundSink> ConnectionChannels<H> {
-    /// Recreates the per-session control channel after a connection loss.
+    /// Readies the channels for the next session.
     ///
     /// The command channel stays: [`crate::MqttClient`] keeps sending into it across reconnects.
     /// Only if its receiver was lost (a panicked write task) is it replaced, and the shared
-    /// sender swapped. Under `cfg(test)`, stub-exit channels are also replenished so supervision
-    /// hooks that clone senders before [`Connection::run`] remain valid across reconnect sessions.
+    /// sender swapped. Under `cfg(test)`, the stub-exit channels are replenished.
     pub(crate) fn replenish_session_channels(&mut self, command_channel_capacity: usize) {
-        let (control_tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
-        self.control_tx = control_tx;
-        self.control_rx = control_rx;
         if self.command_rx.is_none() {
             let (command_tx, command_rx) = mpsc::channel(command_channel_capacity);
             self.command_tx.store(Arc::new(command_tx));
@@ -325,17 +320,10 @@ impl<H: InboundSink> Connection<H> {
         entry.reply.send(Err(give_up_with));
     }
 
-    /// The broker holds no session: unacknowledged publishes are not resent (never-sent ones
-    /// still go) and every remembered subscription waits for its answer again.
+    /// The broker holds no session: unacknowledged publishes fail, as there is none to resend
+    /// into (never-sent ones still go), and every remembered subscription waits for its answer
+    /// again.
     fn discard_session_state(&self) {
-        self.fail_carried_unacked();
-        if let Ok(mut registry) = self.subscription_registry.write() {
-            registry.forget_answers();
-        }
-    }
-
-    /// Fails carried *unacknowledged* publishes: the broker has no session to resend into.
-    fn fail_carried_unacked(&self) {
         let unacked = std::mem::take(
             &mut self
                 .session_carry
@@ -345,6 +333,9 @@ impl<H: InboundSink> Connection<H> {
         );
         for entry in unacked {
             entry.reply.send(Err(ClientError::ConnectionLost));
+        }
+        if let Ok(mut registry) = self.subscription_registry.write() {
+            registry.forget_answers();
         }
     }
 
@@ -358,12 +349,6 @@ impl<H: InboundSink> Connection<H> {
     #[cfg(test)]
     pub(crate) fn write_stub_exit_sender(&self) -> mpsc::Sender<()> {
         self.channels.write_stub_exit_tx.clone()
-    }
-
-    /// Returns a clone of the control-path sender (test hook for dual-task isolation tests).
-    #[cfg(test)]
-    pub(crate) fn control_sender(&self) -> channels::ControlSender {
-        self.channels.control_tx.clone()
     }
 
     /// Publishes `phase` on the phase watch and invokes the lifecycle hook (sync).
@@ -553,9 +538,9 @@ impl<H: InboundSink> Connection<H> {
                 self.run_one_session_from_halves(read_half, write_half, deadline, link)
                     .await
             }
-            Some(Err(outcome)) => self.finish_session(outcome).await,
+            Some(Err(outcome)) => self.finish_session(outcome, None).await,
             None => {
-                self.finish_session(ConnectionOutcome::Shutdown(ShutdownError::Cancelled))
+                self.finish_session(ConnectionOutcome::Shutdown(ShutdownError::Cancelled), None)
                     .await
             }
         }
@@ -627,7 +612,7 @@ impl<H: InboundSink> Connection<H> {
                 }
                 // Closed now, not held open (with whatever the broker sent) through the backoff.
                 drop((framed_read, framed_write));
-                return self.finish_session_or_redirect(outcome, false, progress.redirect).await;
+                return self.finish_session(outcome, progress.redirect).await;
             }
             // `shutdown()` after the CONNECT went out, or as its CONNACK came: the broker may have
             // accepted it, and a dropped connection would make it publish the Will. DISCONNECT
@@ -637,7 +622,7 @@ impl<H: InboundSink> Connection<H> {
                     self.disconnect_normally(&mut framed_write).await;
                 }
                 return self
-                    .finish_session(ConnectionOutcome::Shutdown(ShutdownError::Cancelled))
+                    .finish_session(ConnectionOutcome::Shutdown(ShutdownError::Cancelled), None)
                     .await;
             }
         };
@@ -695,9 +680,11 @@ impl<H: InboundSink> Connection<H> {
             .options
             .outbound_topic_aliases
             .min(session.server_topic_alias_maximum);
-        let max_qos = session.maximum_qos;
         let broker_max_packet_size = session.maximum_packet_size.map(std::num::NonZeroU32::get);
-        let retain_available = session.retain_available;
+        let publish_limits = write::BrokerPublishLimits {
+            max_qos: session.maximum_qos,
+            retain_available: session.retain_available,
+        };
         self.inflight.set_publish_capacity(session.server_receive_maximum);
 
         let resumed_session = session.session_present;
@@ -710,7 +697,7 @@ impl<H: InboundSink> Connection<H> {
             .ok();
         let Some(restoring) = unanswered else {
             let poisoned = FatalError::Internal("subscription registry lock poisoned".into());
-            return self.finish_session(ConnectionOutcome::Fatal(poisoned)).await;
+            return self.finish_session(ConnectionOutcome::Fatal(poisoned), None).await;
         };
 
         // Not tied to the driver cancel: `MqttClient::shutdown` cancels that too, but an
@@ -720,7 +707,10 @@ impl<H: InboundSink> Connection<H> {
         let read_cancel = StopSignal::new();
         let write_cancel = StopSignal::new();
 
-        let control_tx = self.channels.control_tx.clone();
+        // One of its own for every session, so an acknowledgement cannot reach the next one. This
+        // sender stays until both tasks have ended: the write task must not take the read task's
+        // end for a closed channel.
+        let (control_tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         let handoff = self.channels.handoff.clone();
         let generation = self.generation;
 
@@ -728,7 +718,6 @@ impl<H: InboundSink> Connection<H> {
         let read_stub_exit_rx = std::mem::replace(&mut self.channels.read_stub_exit_rx, mpsc::channel(1).1);
         #[cfg(test)]
         let write_stub_exit_rx = std::mem::replace(&mut self.channels.write_stub_exit_rx, mpsc::channel(1).1);
-        let control_rx = std::mem::replace(&mut self.channels.control_rx, mpsc::channel(CONTROL_CHANNEL_CAPACITY).1);
         let inflight = std::mem::replace(
             &mut self.inflight,
             packet_id::InflightPots::new(self.options.receive_maximum),
@@ -740,12 +729,12 @@ impl<H: InboundSink> Connection<H> {
         // The link is up before anyone can see Connected: a fail-fast command issued on it
         // must be taken.
         let link_up = LinkUp::new(&self.channels.link_up);
-        let (restore_ready, unannounced, mut announced) = if restoring {
+        let (restore_ready, unannounced) = if restoring {
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            (Some(ready_tx), Some((ready_rx, session)), false)
+            (Some(ready_tx), Some((ready_rx, session)))
         } else {
-            let announced = self.announce(session);
-            (None, None, announced)
+            self.announce(session);
+            (None, None)
         };
 
         // Read-join before DISCONNECT: write waits for this oneshot (fired when read drops).
@@ -776,7 +765,7 @@ impl<H: InboundSink> Connection<H> {
             read_stub_exit_rx,
             framed_read,
             handoff,
-            control_tx,
+            control_tx.clone(),
             framed_write.clone(),
             read_done_tx,
         ));
@@ -791,14 +780,12 @@ impl<H: InboundSink> Connection<H> {
             .take()
             .expect("command receiver between sessions");
         let write_session = write::WriteSession {
-            generation,
             keep_alive: Duration::from_secs(u64::from(keep_alive)),
             subscription_registry: Arc::clone(&self.subscription_registry),
             cancel: write_cancel.clone(),
             shutdown_notify: self.shutdown_notify.clone(),
             shutdown_timeout: self.options.shutdown_timeout,
-            max_qos,
-            retain_available,
+            publish_limits,
             handoff_stalled,
             inbound_activity,
             bench_inbound_publish_ack_counter: self.options.bench_inbound_publish_ack_counter.clone(),
@@ -855,7 +842,7 @@ impl<H: InboundSink> Connection<H> {
                     biased;
                     ended = &mut supervise => ended,
                     Ok(()) = &mut ready_rx => {
-                        announced = self.announce(session);
+                        self.announce(session);
                         supervise.await
                     }
                 },
@@ -867,15 +854,15 @@ impl<H: InboundSink> Connection<H> {
         drop(link_up);
         self.channels.stats.outbound_window(0, 0);
         self.count_broker_refusal(&outcome, broker_reason);
-        self.finish_session_or_redirect(outcome, announced, redirect).await
+        self.finish_session(outcome, redirect).await
     }
 
     /// The session is up: `Connected` on the phase watch and to the lifecycle hook, and the
     /// session counted and timed from here. Not once `shutdown()` was asked for: that session
-    /// only drains. Returns whether it was announced.
-    fn announce(&mut self, session: SessionParams) -> bool {
+    /// only drains.
+    fn announce(&mut self, session: SessionParams) {
         if self.cancel.is_cancelled() {
-            return false;
+            return;
         }
         self.report_phase(SessionPhase::Connected {
             generation: self.generation.0,
@@ -883,43 +870,39 @@ impl<H: InboundSink> Connection<H> {
         });
         self.channels.stats.session_up();
         self.session_up_since = Some(Instant::now());
-        true
     }
 
-    /// Like [`Self::finish_session`], but a broker redirect that is followed starts the next
-    /// connection at once, towards the referenced server (§4.11).
-    async fn finish_session_or_redirect(
+    /// Ends a connection: a broker redirect that is followed starts the next one at once, towards
+    /// the referenced server (§4.11), otherwise [`Self::conclude_session`] decides.
+    async fn finish_session(
         &mut self,
         outcome: ConnectionOutcome,
-        from_active_session: bool,
         redirect: Option<redirect::ServerRedirect>,
     ) -> SessionDisposition {
-        let session_lasted = self.end_session_clock(from_active_session);
+        let session_lasted = self.end_session_clock();
         if redirect::ends_streak(session_lasted) {
             self.redirects_in_row = 0;
         }
         if let Some(redirect) = redirect
             && self.follow_redirect(&redirect)
         {
-            self.count_session_end(&outcome, from_active_session);
+            self.count_session_end(&outcome, session_lasted);
             // A redirecting CONNACK ended no session: the connect goes on, towards the other
             // server. Reporting it as a disconnect made `ClientBuilder::connect` give up on the
             // first connection instead of following.
-            if from_active_session {
+            if session_lasted.is_some() {
                 self.report_phase(SessionPhase::Disconnected(outcome));
             }
             return self.backoff_then_retry(Duration::ZERO).await;
         }
-        self.conclude_session(outcome, from_active_session, session_lasted)
-            .await
+        self.conclude_session(outcome, session_lasted).await
     }
 
     /// How long the session that just ended was up (`None` if it never got ready), and the
     /// end of the reconnect streak if that was long enough. Taken once per session end, so a
     /// stale start time cannot count again.
-    fn end_session_clock(&mut self, from_active_session: bool) -> Option<Duration> {
-        let up_since = self.session_up_since.take();
-        let session_lasted = up_since.filter(|_| from_active_session).map(|since| since.elapsed());
+    fn end_session_clock(&mut self) -> Option<Duration> {
+        let session_lasted = self.session_up_since.take().map(|since| since.elapsed());
         if session_lasted.is_some_and(|lasted| lasted >= self.reconnect.stable_after()) {
             self.reconnect_attempt = 0;
             self.last_outcome = None;
@@ -982,18 +965,11 @@ impl<H: InboundSink> Connection<H> {
         true
     }
 
-    /// Emits `Disconnected`, applies reconnect policy, and decides whether to retry, for a
-    /// connection that ended before its session came up.
-    async fn finish_session(&mut self, outcome: ConnectionOutcome) -> SessionDisposition {
-        self.session_up_since = None;
-        self.conclude_session(outcome, false, None).await
-    }
-
-    /// Ends a connection, once it is known whether its session was up and for how long.
+    /// Emits `Disconnected`, applies reconnect policy, and decides whether to retry.
+    /// `session_lasted`: `None` for a connection that ended before its session came up.
     async fn conclude_session(
         &mut self,
         outcome: ConnectionOutcome,
-        from_active_session: bool,
         session_lasted: Option<Duration>,
     ) -> SessionDisposition {
         let outcome = match outcome {
@@ -1002,7 +978,7 @@ impl<H: InboundSink> Connection<H> {
             }
             outcome => outcome,
         };
-        self.count_session_end(&outcome, from_active_session);
+        self.count_session_end(&outcome, session_lasted);
         self.redirects_in_row = 0;
         // The broker refused the client, in its CONNACK, its enhanced authentication or a
         // DISCONNECT: the cached credentials are gone once `Disconnected` reports it, so a
@@ -1042,15 +1018,13 @@ impl<H: InboundSink> Connection<H> {
     }
 
     /// A lost session or a failed attempt for [`crate::MqttClient::stats`]; a shutdown is neither.
-    fn count_session_end(&self, outcome: &ConnectionOutcome, from_active_session: bool) {
+    fn count_session_end(&self, outcome: &ConnectionOutcome, session_lasted: Option<Duration>) {
         if !matches!(outcome, ConnectionOutcome::Shutdown(_)) {
-            self.channels.stats.session_ended(from_active_session);
+            self.channels.stats.session_ended(session_lasted.is_some());
         }
     }
 
     async fn backoff_then_retry(&mut self, delay: Duration) -> SessionDisposition {
-        // A fresh control channel for the next session; the command channel only if a
-        // panicked write task lost its receiver.
         self.channels
             .replenish_session_channels(self.options.command_channel_capacity.get());
 
@@ -1091,34 +1065,17 @@ impl<H: InboundSink> Connection<H> {
         };
         tokio::pin!(write_handle);
 
-        enum FirstResult {
-            Read(Result<ReadOutcome, tokio::task::JoinError>),
-            Write(Result<WriteOutcome, tokio::task::JoinError>),
-        }
-
-        let first = tokio::select! {
-            read_result = read_handle.as_mut() => FirstResult::Read(read_result),
-            write_result = write_handle.as_mut() => FirstResult::Write(write_result),
-        };
-
-        let redirect_of = |result: &Result<ReadOutcome, tokio::task::JoinError>| match result {
-            Ok(ReadOutcome::BrokerDisconnect(disconnect)) => (
-                redirect::ServerRedirect::from_disconnect(disconnect),
-                Some((disconnect.reason_code, own_text(disconnect.reason_string.as_ref()))),
-            ),
-            _ => (None, None),
-        };
-        let (read_result, write_result) = match first {
-            FirstResult::Read(read_result) => {
+        let (read_result, write_result) = tokio::select! {
+            read_result = read_handle.as_mut() => {
                 write_cancel.cancel();
                 (read_result, write_handle.as_mut().await)
             }
-            FirstResult::Write(write_result) => {
+            write_result = write_handle.as_mut() => {
                 // A write that failed on the socket the broker is closing: the read task may
                 // still have the broker's DISCONNECT to decode, and a cancel would drop it.
                 // A link that broke both ways ends the read task as quickly.
                 let write_failed = matches!(&write_result, Ok(WriteOutcome::Transport(_)));
-                let read_result = if write_failed {
+                let ended = if write_failed {
                     tokio::time::timeout(READ_GRACE_AFTER_WRITE_ERROR, read_handle.as_mut())
                         .await
                         .ok()
@@ -1126,7 +1083,7 @@ impl<H: InboundSink> Connection<H> {
                     None
                 };
                 read_cancel.cancel();
-                let read_result = match read_result {
+                let read_result = match ended {
                     Some(read_result) => read_result,
                     None => read_handle.as_mut().await,
                 };
@@ -1136,7 +1093,13 @@ impl<H: InboundSink> Connection<H> {
         if !Self::read_decides(&read_result, &write_result) {
             return (Self::map_write_outcome(write_result), None, None);
         }
-        let (redirect, broker_reason) = redirect_of(&read_result);
+        let (redirect, broker_reason) = match &read_result {
+            Ok(ReadOutcome::BrokerDisconnect(disconnect)) => (
+                redirect::ServerRedirect::from_disconnect(disconnect),
+                Some((disconnect.reason_code, own_text(disconnect.reason_string.as_ref()))),
+            ),
+            _ => (None, None),
+        };
         (Self::map_read_outcome(read_result), redirect, broker_reason)
     }
 

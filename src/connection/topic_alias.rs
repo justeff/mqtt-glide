@@ -116,12 +116,6 @@ impl OutboundTopicAliases {
         }
     }
 
-    /// Whether this connection uses outbound aliases at all.
-    #[inline]
-    pub(crate) fn enabled(&self) -> bool {
-        self.capacity != 0
-    }
-
     /// Alias to use for `topic`, if aliasing is enabled.
     #[inline]
     pub(crate) fn choose(&self, topic: &ByteString) -> Option<OutboundTopicAlias> {

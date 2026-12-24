@@ -324,16 +324,13 @@ async fn a_redirect_while_connecting_does_not_end_the_streak() {
     let (_client, mut connection, _phase) =
         connect(options, static_test_credentials(), NoReconnect, tx, NoopLifecycle).expect("connect wiring");
     connection.redirects_in_row = redirect::MAX_REDIRECTS_IN_ROW;
-    connection.session_up_since = Instant::now().checked_sub(redirect::STREAK_RESET_AFTER * 2);
 
     let refused = ConnectionOutcome::Protocol(ProtocolError::Violation("CONNACK rejected: UseAnotherServer".into()));
     let redirect = redirect::ServerRedirect {
         reference: "other.example".into(),
         permanent: false,
     };
-    let disposition = connection
-        .finish_session_or_redirect(refused, false, Some(redirect))
-        .await;
+    let disposition = connection.finish_session(refused, Some(redirect)).await;
     assert!(
         matches!(disposition, SessionDisposition::Stop(Err(_))),
         "the sixth redirect in a row is not followed"
@@ -406,7 +403,7 @@ impl Connection<flume::Sender<InboundMessage>> {
     /// Ends a session that came up `lasted` ago.
     async fn end_session_after(&mut self, lasted: Duration, outcome: ConnectionOutcome) -> SessionDisposition {
         self.session_up_since = Instant::now().checked_sub(lasted);
-        self.finish_session_or_redirect(outcome, true, None).await
+        self.finish_session(outcome, None).await
     }
 }
 
@@ -417,18 +414,14 @@ impl Connection<flume::Sender<InboundMessage>> {
 async fn reconnect_attempts_count_until_a_session_lasts() {
     let (policy, _client, mut connection) = recording_driver(local_options());
     for _ in 0..2 {
-        connection.finish_session(transport_loss()).await;
+        connection.finish_session(transport_loss(), None).await;
     }
     connection
         .end_session_after(Duration::from_secs(1), transport_loss())
         .await;
-    // CONNACK came, the restore failed: not a ready session (the driver's own path for it).
-    connection.session_up_since = Some(Instant::now());
-    connection
-        .finish_session_or_redirect(transport_loss(), false, None)
-        .await;
+    connection.finish_session(transport_loss(), None).await;
     connection.end_session_after(STABLE, transport_loss()).await;
-    connection.finish_session(transport_loss()).await;
+    connection.finish_session(transport_loss(), None).await;
     assert_eq!(
         policy.attempts(),
         [(1, false), (2, false), (3, true), (4, false), (1, true), (2, false)]
@@ -457,18 +450,16 @@ async fn a_token_expiring_after_every_long_session_never_escalates() {
 async fn a_long_session_ended_by_a_followed_redirect_ends_the_streak() {
     let (policy, _client, mut connection) = recording_driver(local_options().follow_server_redirects(true));
     for _ in 0..3 {
-        connection.finish_session(transport_loss()).await;
+        connection.finish_session(transport_loss(), None).await;
     }
     connection.session_up_since = Instant::now().checked_sub(STABLE);
     let moved = redirect::ServerRedirect {
         reference: "other.example".into(),
         permanent: false,
     };
-    let disposition = connection
-        .finish_session_or_redirect(transport_loss(), true, Some(moved))
-        .await;
+    let disposition = connection.finish_session(transport_loss(), Some(moved)).await;
     assert!(matches!(disposition, SessionDisposition::Retry));
-    connection.finish_session(transport_loss()).await;
+    connection.finish_session(transport_loss(), None).await;
     assert_eq!(policy.attempts(), [(1, false), (2, false), (3, false), (1, false)]);
 }
 
@@ -1037,15 +1028,12 @@ fn test_channels() -> (
     ConnectionChannels<flume::Sender<InboundMessage>>,
     Arc<ArcSwap<CommandSender>>,
 ) {
-    let (control_tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
     let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
     let shared = Arc::new(ArcSwap::from_pointee(command_tx));
     let (handoff, _handoff_rx) = flume::bounded::<InboundMessage>(4);
     let (read_stub_exit_tx, read_stub_exit_rx) = mpsc::channel(1);
     let (write_stub_exit_tx, write_stub_exit_rx) = mpsc::channel(1);
     let channels = ConnectionChannels {
-        control_tx,
-        control_rx,
         command_tx: Arc::clone(&shared),
         command_rx: Some(command_rx),
         handoff,

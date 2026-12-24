@@ -1,7 +1,5 @@
 //! Per-connection channel types and capacities.
 
-#[cfg(test)]
-use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -12,8 +10,6 @@ use crate::codec::{
     Auth, DisconnectReason, Packet, PublishAck, PublishMessage, QoS, SubscribeAck, SubscriptionOptions, UnsubscribeAck,
 };
 use crate::error::ClientError;
-
-use super::Generation;
 
 /// Capacity of the read→write control channel.
 ///
@@ -28,9 +24,7 @@ pub(crate) const CONTROL_CHANNEL_CAPACITY: usize = u16::MAX as usize + 128;
 /// This path is separate from [`ClientCommand`] so control traffic is never
 /// displaced by application publish/subscribe work.
 ///
-/// Keep-alive PINGREQ is scheduled by the write-task timer, not via this enum. Every
-/// acknowledgement carries the generation of the read task that observed it; one from an
-/// earlier connection is discarded.
+/// Keep-alive PINGREQ is scheduled by the write-task timer, not via this enum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControlMessage {
     /// Test hook: inject a keep-alive probe on the control path (prod uses the write-task timer).
@@ -40,33 +34,13 @@ pub(crate) enum ControlMessage {
     /// task before it stops on a bad inbound packet.
     ProtocolDisconnect(DisconnectReason),
     /// Broker SUBACK — completes a subscribe waiter in the write task.
-    SubscribeAck {
-        /// Decoded SUBACK packet.
-        ack: SubscribeAck,
-        /// Connection generation of the read task that received this SUBACK.
-        generation: Generation,
-    },
+    SubscribeAck(SubscribeAck),
     /// Broker UNSUBACK — completes an unsubscribe waiter in the write task.
-    UnsubscribeAck {
-        /// Decoded UNSUBACK packet.
-        ack: UnsubscribeAck,
-        /// Connection generation of the read task that received this UNSUBACK.
-        generation: Generation,
-    },
+    UnsubscribeAck(UnsubscribeAck),
     /// Broker PUBACK — completes an outbound QoS-1 publish waiter.
-    PublishAck {
-        /// Decoded PUBACK packet.
-        ack: PublishAck,
-        /// Connection generation of the read task that received this PUBACK.
-        generation: Generation,
-    },
+    PublishAck(PublishAck),
     /// Broker PUBACKs read in one burst, in order — [`Self::PublishAck`] for each.
-    PublishAcks {
-        /// Decoded PUBACK packets.
-        acks: Vec<PublishAck>,
-        /// Connection generation of the read task that received them.
-        generation: Generation,
-    },
+    PublishAcks(Vec<PublishAck>),
     /// Client → broker AUTH of a re-authentication (§4.12.1), queued by the read task, which
     /// runs the exchange.
     Auth(Box<OutboundAuth>),
@@ -228,6 +202,16 @@ impl PublishTicket {
     }
 }
 
+/// An outbound PUBLISH on its way to the wire.
+#[derive(Debug)]
+pub(crate) struct PendingOutboundPublish {
+    pub(crate) message: PublishMessage,
+    /// 0 or 1; QoS 2 is rejected by the driver.
+    pub(crate) qos: QoS,
+    pub(crate) retain: bool,
+    pub(crate) reply: PublishReply,
+}
+
 /// Application commands routed to the write task over a bounded channel.
 #[derive(Debug)]
 pub(crate) enum ClientCommand {
@@ -239,16 +223,7 @@ pub(crate) enum ClientCommand {
     #[cfg(test)]
     Shutdown,
     /// Outbound PUBLISH; QoS 0 completes after encode, QoS 1 after PUBACK.
-    Publish {
-        /// Application message (codec [`PublishMessage`]).
-        message: PublishMessage,
-        /// Delivery QoS (0 or 1; QoS 2 is rejected by the driver).
-        qos: QoS,
-        /// MQTT Retain flag.
-        retain: bool,
-        /// Oneshot completed on success or a typed error.
-        reply: PublishReply,
-    },
+    Publish(PendingOutboundPublish),
     /// Outbound SUBSCRIBE; write allocates a packet id and completes `reply` on SUBACK.
     Subscribe {
         /// Topic filters and per-filter options.
@@ -265,36 +240,6 @@ pub(crate) enum ClientCommand {
         /// Oneshot completed with per-filter UNSUBACK reason codes (or a typed error).
         reply: UnsubscribeReply,
     },
-    /// Test-only: insert a QoS-1 publish waiter without encoding (generation / late-ACK tests).
-    ///
-    /// Does **not** allocate from the inflight pot — not the production packet-ID ownership model.
-    #[cfg(test)]
-    InsertPublishWaiter {
-        /// Packet identifier the subsequent PUBACK will target.
-        packet_id: NonZeroU16,
-        /// Oneshot completed only by a matching current-generation PUBACK.
-        reply: PublishReply,
-    },
-    /// Test-only: insert a subscribe waiter without encoding (generation / late-ACK tests).
-    ///
-    /// Does **not** allocate from the inflight pot — not the production packet-ID ownership model.
-    #[cfg(test)]
-    InsertSubscribeWaiter {
-        /// Packet identifier the subsequent SUBACK will target.
-        packet_id: NonZeroU16,
-        /// Oneshot completed only by a matching current-generation SUBACK.
-        reply: SubscribeReply,
-    },
-    /// Test-only: insert an unsubscribe waiter without encoding (generation / late-ACK tests).
-    ///
-    /// Does **not** allocate from the inflight pot — not the production packet-ID ownership model.
-    #[cfg(test)]
-    InsertUnsubscribeWaiter {
-        /// Packet identifier the subsequent UNSUBACK will target.
-        packet_id: NonZeroU16,
-        /// Oneshot completed only by a matching current-generation UNSUBACK.
-        reply: UnsubscribeReply,
-    },
 }
 
 impl ClientCommand {
@@ -303,7 +248,7 @@ impl ClientCommand {
     /// reads as a client that is gone.
     pub(crate) fn fail(self, publish: ClientError, request: ClientError) {
         match self {
-            Self::Publish { reply, .. } => reply.send(Err(publish)),
+            Self::Publish(pending) => pending.reply.send(Err(publish)),
             Self::Subscribe { reply, .. } => {
                 let _ = reply.send(Err(request));
             }
@@ -311,16 +256,10 @@ impl ClientCommand {
                 let _ = reply.send(Err(request));
             }
             #[cfg(test)]
-            Self::Noop
-            | Self::Shutdown
-            | Self::InsertPublishWaiter { .. }
-            | Self::InsertSubscribeWaiter { .. }
-            | Self::InsertUnsubscribeWaiter { .. } => {}
+            Self::Noop | Self::Shutdown => {}
         }
     }
 }
-
-pub(crate) type ControlSender = mpsc::Sender<ControlMessage>;
 
 pub(crate) type ControlReceiver = mpsc::Receiver<ControlMessage>;
 

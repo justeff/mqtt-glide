@@ -83,7 +83,7 @@ pub(crate) struct ReadSession {
     /// Stops the read task: the supervisor when the session ends, the write task once a
     /// shutdown drain is done.
     pub cancel: StopSignal,
-    /// Connection generation for stale PUBACK discard.
+    /// This connection, for re-authentication requests made on another one.
     pub generation: Generation,
     /// Set while the read task is blocked on a full handoff — keepalive watchdog must not fire.
     pub handoff_stalled: Arc<HandoffStall>,
@@ -186,7 +186,6 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let cancel = session.cancel;
-    let generation = session.generation;
     let read_burst = io_batch(false);
     let handoff_stalled = session.handoff_stalled;
     handoff_stalled.socket_drained();
@@ -254,16 +253,17 @@ where
                     // Anything else may wait or end the session: the PUBACKs before it go first.
                     if !publish_acks.is_empty()
                         && !matches!(pending, Some(Ok((DecodedFrame::Control(Packet::PublishAck(_)), _))))
-                        && let Some(outcome) = send_publish_acks(control_tx, &mut publish_acks, generation).await
+                        && let Err(end) = send_publish_acks(control_tx, &mut publish_acks).await
                     {
                         // The write task is gone, but a DISCONNECT the broker sent behind the
                         // PUBACKs still says why the connection ended (a takeover, a redirect).
                         if let Some(Ok((DecodedFrame::Control(packet @ Packet::Disconnect(_)), _))) = pending {
-                            return dispatch_control(packet, generation, control_tx, &mut publish_acks)
+                            return dispatch_control(packet, control_tx, &mut publish_acks)
                                 .await
-                                .unwrap_or(outcome.into());
+                                .err()
+                                .unwrap_or(end);
                         }
-                        return outcome.into();
+                        return end;
                     }
                     match pending {
                         None => return ReadOutcome::PeerClosed.into(),
@@ -278,7 +278,7 @@ where
                                 .as_ref()
                                 .is_some_and(Reauth::busy)
                                 .then(tokio::time::Instant::now);
-                            if let Some(end) = handle_inbound_publish(
+                            if let Err(end) = handle_inbound_publish(
                                 packet,
                                 &mut inherited_qos2,
                                 &stats,
@@ -309,14 +309,14 @@ where
                         }
                         Some(Ok((DecodedFrame::Control(packet), _wire_len))) => {
                             inbound_activity.store(true, Ordering::Release);
-                            if let Some(end) = dispatch_control(packet, generation, control_tx, &mut publish_acks).await {
+                            if let Err(end) = dispatch_control(packet, control_tx, &mut publish_acks).await {
                                 return end;
                             }
                         }
                     }
 
                     if cancel.is_cancelled() {
-                        let _ = send_publish_acks(control_tx, &mut publish_acks, generation).await;
+                        let _ = send_publish_acks(control_tx, &mut publish_acks).await;
                         return ReadOutcome::Cancelled.into();
                     }
                     if burst_idx + 1 == read_burst {
@@ -331,8 +331,8 @@ where
                 }
                 // Only now: nothing more is buffered, so a broker that waits for these PUBACKs
                 // before it sends more (its window is full) gets them without delay.
-                if let Some(outcome) = send_publish_acks(control_tx, &mut publish_acks, generation).await {
-                    return outcome.into();
+                if let Err(end) = send_publish_acks(control_tx, &mut publish_acks).await {
+                    return end;
                 }
                 if acks.send(control_tx).await.is_err() {
                     return ReadOutcome::WriteTaskGone.into();
@@ -567,18 +567,16 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
     cancel: &StopSignal,
     handoff_stalled: &HandoffStall,
     inbound_activity: &AtomicBool,
-) -> Option<ReadEnd> {
+) -> Result<(), ReadEnd> {
     if packet.meta.qos == QoS::ExactlyOnce && *inherited_qos2 != InheritedQos2::Impossible {
         return refuse_inherited_qos2_publish(control_tx, &packet, inherited_qos2).await;
     }
-    let puback_id = match inbound_publish_policy(&packet) {
-        Ok(id) => id,
-        Err(error) => return Some(ReadEnd::protocol(error, DisconnectReason::ProtocolError)),
-    };
+    let puback_id =
+        inbound_publish_policy(&packet).map_err(|error| ReadEnd::protocol(error, DisconnectReason::ProtocolError))?;
     // A QoS 1 PUBLISH while the broker is owed the Receive Maximum of PUBACKs: it broke
     // [MQTT-3.3.4-9]. This one is neither delivered nor acknowledged.
     if puback_id.is_some() && acks.window_full() {
-        return Some(ReadEnd::protocol(
+        return Err(ReadEnd::protocol(
             ProtocolError::ReceiveMaximumExceeded,
             DisconnectReason::ReceiveMaximumExceeded,
         ));
@@ -588,7 +586,7 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
     // A response to a pending request goes to that request; everything else awaits handoff
     // accept before PUBACK, while the write task stays independent.
     if let Some(message) = response_router.route(InboundMessage::from(packet)) {
-        match accept_publish_preferring_completed_push(
+        accept_publish_preferring_completed_push(
             handoff,
             message,
             control_tx,
@@ -598,33 +596,13 @@ async fn handle_inbound_publish<H: InboundSink, W: AsyncWrite + Unpin + Send + '
             handoff_stalled,
             inbound_activity,
         )
-        .await
-        {
-            PublishAccept::Accepted => {}
-            PublishAccept::CutOff => return Some(ReadOutcome::Cancelled.into()),
-            PublishAccept::Closed => return Some(ReadOutcome::InboundSinkClosed.into()),
-            PublishAccept::WriteTaskGone => return Some(ReadOutcome::WriteTaskGone.into()),
-        }
+        .await?;
     }
     // PUBACK only after successful handoff accept (enqueue-before-ack); written with the burst.
     if let Some(packet_id) = puback_id {
         acks.hold(packet_id);
     }
-    None
-}
-
-/// Result of pushing one publish into the injectable handoff under shutdown cut-off.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PublishAccept {
-    /// Message is in the handoff: the caller still owes its PUBACK (QoS 1).
-    Accepted,
-    /// Cut off before accept completed (message never entered the handoff).
-    CutOff,
-    /// Handoff channel closed.
-    Closed,
-    /// The write task has ended, so the held PUBACKs could not go to it: the connection is
-    /// going down, which is no reason to stop the driver the way a closed sink is.
-    WriteTaskGone,
+    Ok(())
 }
 
 /// Ends a [`HandoffStall`] wait when dropped, also on the cancel and cut-off paths.
@@ -704,7 +682,7 @@ impl HandoffStall {
 /// Awaits handoff push, preferring a *completed* accept over cut-off when both are ready.
 ///
 /// `biased` + [`InboundSink::send`] first: if the sink already accepted and cancel/shutdown is
-/// also ready in the same poll, we still report [`PublishAccept::Accepted`] so the caller can
+/// also ready in the same poll, we still report the accept so the caller can
 /// enqueue PUBACK. Cut-off still wins while `send` is pending on a full handoff.
 ///
 /// While the handoff is full, `handoff_stalled` is held so the write task's watchdogs do not
@@ -720,29 +698,26 @@ async fn accept_publish_preferring_completed_push<H: InboundSink, W: AsyncWrite 
     cancel: &StopSignal,
     handoff_stalled: &HandoffStall,
     inbound_activity: &AtomicBool,
-) -> PublishAccept {
+) -> Result<(), ReadEnd> {
     match handoff.try_send(message) {
-        Ok(()) => PublishAccept::Accepted,
-        Err(InboundTrySendError::Closed(_)) => PublishAccept::Closed,
+        Ok(()) => Ok(()),
+        Err(InboundTrySendError::Closed(_)) => Err(ReadOutcome::InboundSinkClosed.into()),
         Err(InboundTrySendError::Full(message)) => {
             // The wait can be long: let the broker have the PUBACKs it is owed meanwhile.
             if acks.send(control_tx).await.is_err() {
-                return PublishAccept::WriteTaskGone;
+                // The connection is going down, which is no reason to stop the driver the way a
+                // closed sink is.
+                return Err(ReadOutcome::WriteTaskGone.into());
             }
             let _stall_guard = handoff_stalled.begin();
             let _stall_timer = stats.handoff_stall();
-            let outcome = tokio::select! {
+            tokio::select! {
                 biased;
-                result = handoff.send(message) => match result {
-                    Ok(()) => PublishAccept::Accepted,
-                    Err(_) => PublishAccept::Closed,
-                },
-                _ = cancel.cancelled() => PublishAccept::CutOff,
-            };
-            if matches!(outcome, PublishAccept::Accepted) {
-                inbound_activity.store(true, Ordering::Release);
+                result = handoff.send(message) => result.map_err(|_| ReadOutcome::InboundSinkClosed)?,
+                () = cancel.cancelled() => return Err(ReadOutcome::Cancelled.into()),
             }
-            outcome
+            inbound_activity.store(true, Ordering::Release);
+            Ok(())
         }
     }
 }
@@ -768,10 +743,10 @@ async fn refuse_inherited_qos2_publish(
     control_tx: &mpsc::Sender<ControlMessage>,
     packet: &PublishPacket,
     inherited_qos2: &mut InheritedQos2,
-) -> Option<ReadEnd> {
+) -> Result<(), ReadEnd> {
     let Some(packet_id) = packet.meta.packet_id else {
         let error = ProtocolError::Violation("QoS 2 PUBLISH missing packet identifier".into());
-        return Some(ReadEnd::protocol(error, DisconnectReason::ProtocolError));
+        return Err(ReadEnd::protocol(error, DisconnectReason::ProtocolError));
     };
     // A QoS 2 subscription sends one per message: the first warns, the rest would flood the log.
     if *inherited_qos2 == InheritedQos2::NotSeen {
@@ -790,9 +765,7 @@ async fn refuse_inherited_qos2_publish(
         properties: Default::default(),
         reason_string: None,
     };
-    send_ack(control_tx, ControlMessage::RefuseQos2(Packet::PublishReceived(refusal)))
-        .await
-        .map(ReadEnd::from)
+    send_ack(control_tx, ControlMessage::RefuseQos2(Packet::PublishReceived(refusal))).await
 }
 
 /// Hands an acknowledgement to the write task, waiting only while the channel is full.
@@ -801,62 +774,54 @@ async fn refuse_inherited_qos2_publish(
 /// tasks woken through the LIFO slot (write task, then the publisher awaiting the PUBACK) share
 /// this task's budget. A burst of PUBACKs left the publisher too little to finish its window;
 /// resuming it woke a second worker, which often moved the connection to another core.
-async fn send_ack(control_tx: &mpsc::Sender<ControlMessage>, message: ControlMessage) -> Option<ReadOutcome> {
+async fn send_ack(control_tx: &mpsc::Sender<ControlMessage>, message: ControlMessage) -> Result<(), ReadEnd> {
     let sent = match control_tx.try_send(message) {
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Full(message)) => control_tx.send(message).await.is_ok(),
         Err(mpsc::error::TrySendError::Closed(_)) => false,
     };
-    (!sent).then_some(ReadOutcome::WriteTaskGone)
+    if sent {
+        Ok(())
+    } else {
+        Err(ReadOutcome::WriteTaskGone.into())
+    }
 }
 
 /// Hands the PUBACKs read so far to the write task: one message for the burst, not one each.
 async fn send_publish_acks(
     control_tx: &mpsc::Sender<ControlMessage>,
     acks: &mut Vec<PublishAck>,
-    generation: Generation,
-) -> Option<ReadOutcome> {
+) -> Result<(), ReadEnd> {
     let message = match acks.len() {
-        0 => return None,
-        1 => ControlMessage::PublishAck {
-            ack: acks.pop()?,
-            generation,
-        },
-        _ => ControlMessage::PublishAcks {
-            // The next burst starts with room for as many.
-            acks: std::mem::replace(acks, Vec::with_capacity(acks.len())),
-            generation,
-        },
+        0 => return Ok(()),
+        1 => ControlMessage::PublishAck(acks.remove(0)),
+        // The next burst starts with room for as many.
+        _ => ControlMessage::PublishAcks(std::mem::replace(acks, Vec::with_capacity(acks.len()))),
     };
     send_ack(control_tx, message).await
 }
 
 async fn dispatch_control(
     packet: Packet,
-    generation: Generation,
     control_tx: &mpsc::Sender<ControlMessage>,
     publish_acks: &mut Vec<PublishAck>,
-) -> Option<ReadEnd> {
+) -> Result<(), ReadEnd> {
     match packet {
-        Packet::PingResponse => None,
+        Packet::PingResponse => Ok(()),
         Packet::Disconnect(disconnect) => {
             // [MQTT-3.14.2-2] forbids it from a server; the connection ends anyway, so the
             // value is only ignored and named for whoever debugs the broker.
             if let Some(seconds) = disconnect.session_expiry_interval {
                 tracing::debug!(seconds, "ignoring Session Expiry Interval in broker DISCONNECT");
             }
-            Some(ReadOutcome::BrokerDisconnect(Box::new(disconnect)).into())
+            Err(ReadOutcome::BrokerDisconnect(Box::new(disconnect)).into())
         }
-        Packet::SubscribeAck(ack) => send_ack(control_tx, ControlMessage::SubscribeAck { ack, generation })
-            .await
-            .map(ReadEnd::from),
-        Packet::UnsubscribeAck(ack) => send_ack(control_tx, ControlMessage::UnsubscribeAck { ack, generation })
-            .await
-            .map(ReadEnd::from),
+        Packet::SubscribeAck(ack) => send_ack(control_tx, ControlMessage::SubscribeAck(ack)).await,
+        Packet::UnsubscribeAck(ack) => send_ack(control_tx, ControlMessage::UnsubscribeAck(ack)).await,
         // Handed over with the rest of the burst: see `send_publish_acks`.
         Packet::PublishAck(ack) => {
             publish_acks.push(ack);
-            None
+            Ok(())
         }
         // This client holds no QoS 2 exchange: a PUBREL (one another client left in a resumed
         // session) gets PUBCOMP 0x92 Packet Identifier not found ([MQTT-4.3.3-11], §3.7.2.1).
@@ -876,16 +841,15 @@ async fn dispatch_control(
                 ControlMessage::RefuseQos2(Packet::PublishComplete(complete)),
             )
             .await
-            .map(ReadEnd::from)
         }
         // PUBREC and PUBCOMP answer a QoS 2 PUBLISH or PUBREL, which this client never sends.
-        Packet::PublishReceived(_) | Packet::PublishComplete(_) => Some(ReadEnd::protocol(
+        Packet::PublishReceived(_) | Packet::PublishComplete(_) => Err(ReadEnd::protocol(
             ProtocolError::Violation("QoS 2 control packets are not supported".into()),
             DisconnectReason::ProtocolError,
         )),
         // Without an Authentication Method in CONNECT the broker must not send AUTH
         // ([MQTT-4.12.0-6], §3.15): a Protocol Error, as before the CONNACK.
-        Packet::Auth(_) => Some(ReadEnd::protocol(
+        Packet::Auth(_) => Err(ReadEnd::protocol(
             ProtocolError::Violation("AUTH without an Authentication Method in CONNECT".into()),
             DisconnectReason::ProtocolError,
         )),
@@ -894,7 +858,7 @@ async fn dispatch_control(
                 "unexpected control packet on connected session: {:?}",
                 other.packet_type()
             ));
-            Some(ReadEnd::protocol(error, DisconnectReason::ProtocolError))
+            Err(ReadEnd::protocol(error, DisconnectReason::ProtocolError))
         }
     }
 }
@@ -947,7 +911,7 @@ mod tests {
 
     use tokio::sync::mpsc;
 
-    use super::{AcksOut, PublishAccept, StopSignal, accept_publish_preferring_completed_push};
+    use super::{AcksOut, ReadOutcome, StopSignal, accept_publish_preferring_completed_push};
     use crate::codec::{InboundMessage, QoS};
 
     fn sample_publish(payload: &'static [u8]) -> InboundMessage {
@@ -996,7 +960,7 @@ mod tests {
             &activity,
         )
         .await;
-        assert_eq!(outcome, PublishAccept::Accepted);
+        assert!(outcome.is_ok());
         assert_eq!(&*rx.try_recv().expect("in flume").payload, b"in");
         assert!(!stalled.is_stalled());
         // Fast-path accept (not stalled) must not invent catch-up activity.
@@ -1041,7 +1005,7 @@ mod tests {
             .await
             .expect("cutoff timeout")
             .expect("join");
-        assert_eq!(outcome, PublishAccept::CutOff);
+        assert_eq!(outcome.expect_err("cut off").outcome, ReadOutcome::Cancelled);
         assert!(!stalled.is_stalled());
         assert!(!activity.load(std::sync::atomic::Ordering::Acquire));
     }
@@ -1084,7 +1048,7 @@ mod tests {
             .await
             .expect("accept timeout")
             .expect("join");
-        assert_eq!(outcome, PublishAccept::Accepted);
+        assert!(outcome.is_ok());
         assert!(!stalled.is_stalled());
         assert!(activity.load(std::sync::atomic::Ordering::Acquire));
     }
@@ -1154,7 +1118,7 @@ mod tests {
             &AtomicBool::new(false),
         )
         .await;
-        assert_eq!(outcome, PublishAccept::WriteTaskGone);
+        assert_eq!(outcome.expect_err("cut off").outcome, ReadOutcome::WriteTaskGone);
         assert!(!tx.is_disconnected(), "the application's sink is open");
     }
 
@@ -1237,7 +1201,7 @@ mod tests {
         tokio::spawn(async move {
             for sent in 0..200 {
                 let outcome = super::send_ack(&control_tx, super::ControlMessage::FlushWrites).now_or_never();
-                assert_eq!(outcome, Some(None), "acknowledgement {sent} waited");
+                assert!(matches!(outcome, Some(Ok(()))), "acknowledgement {sent} waited");
             }
         })
         .await
@@ -1293,16 +1257,14 @@ mod tests {
             control_rx.recv().await,
             Some(super::ControlMessage::FlushWrites)
         ));
-        assert_eq!(waiting.await, None);
+        assert!(waiting.await.is_ok());
         assert!(matches!(
             control_rx.recv().await,
             Some(super::ControlMessage::AcksPending)
         ));
 
         drop(control_rx);
-        assert_eq!(
-            super::send_ack(&control_tx, super::ControlMessage::FlushWrites).await,
-            Some(super::ReadOutcome::WriteTaskGone)
-        );
+        let gone = super::send_ack(&control_tx, super::ControlMessage::FlushWrites).await;
+        assert_eq!(gone.expect_err("closed").outcome, ReadOutcome::WriteTaskGone);
     }
 }

@@ -1,9 +1,8 @@
-//! ACK completion, generation filtering, and waiter failure helpers.
+//! ACK completion and waiter failure helpers.
 
 use std::sync::{Arc, RwLock};
 
 use crate::codec::{PublishAck, SubscribeAck, UnsubscribeAck};
-use crate::connection::Generation;
 use crate::connection::packet_id::InflightPots;
 use crate::connection::subscriptions::{
     SubscriptionRegistry, apply_subscribe_ack_to_registry, apply_unsubscribe_ack_to_registry,
@@ -12,21 +11,11 @@ use crate::error::{ClientError, ProtocolError};
 
 use super::{CarriedPublish, PublishWaiters, SubUnsubWaiters, WriteOutcome};
 
-/// Completes an outbound publish waiter when `ack_generation` matches the write task generation.
+/// Completes an outbound publish waiter.
 ///
-/// Stale-generation ACKs are ignored (waiter left pending; packet id not released).
 /// Unknown / duplicate packet ids (no waiter) are ignored.
 /// A closed oneshot (caller cancelled) still consumes the PUBACK and frees the packet id.
-pub(super) fn complete_publish_ack(
-    waiters: &mut PublishWaiters,
-    inflight: &mut InflightPots,
-    write_generation: Generation,
-    ack_generation: Generation,
-    ack: PublishAck,
-) {
-    if !write_generation.accepts(ack_generation) {
-        return;
-    }
+pub(super) fn complete_publish_ack(waiters: &mut PublishWaiters, inflight: &mut InflightPots, ack: PublishAck) {
     let Some(entry) = waiters.by_id.remove(&ack.packet_id) else {
         return;
     };
@@ -65,9 +54,8 @@ fn reason_count_violation(packet: &str, filters: usize, reasons: usize) -> Write
     )))
 }
 
-/// Completes an outbound subscribe waiter when `ack_generation` matches the write task generation.
+/// Completes an outbound subscribe waiter.
 ///
-/// Stale-generation SUBACKs are ignored (waiter left pending; packet id not released; registry untouched).
 /// Unknown / duplicate packet ids (no waiter) are ignored.
 /// A closed oneshot (app ACK timeout / cancel) still applies the registry update and frees the id.
 /// A SUBACK with the wrong number of reason codes ends the connection.
@@ -75,13 +63,8 @@ pub(super) fn complete_subscribe_ack(
     waiters: &mut SubUnsubWaiters,
     inflight: &mut InflightPots,
     subscription_registry: &Arc<RwLock<SubscriptionRegistry>>,
-    write_generation: Generation,
-    ack_generation: Generation,
     ack: SubscribeAck,
 ) -> Result<(), WriteOutcome> {
-    if !write_generation.accepts(ack_generation) {
-        return Ok(());
-    }
     let packet_id = ack.packet_id;
     let Some(pending) = waiters.remove_subscribe(packet_id) else {
         // Unknown / duplicate SUBACK (wrong pot or already completed) — ignore.
@@ -137,9 +120,8 @@ fn merge_local_refusals(
     merged
 }
 
-/// Completes an outbound unsubscribe waiter when `ack_generation` matches the write task generation.
+/// Completes an outbound unsubscribe waiter.
 ///
-/// Stale-generation UNSUBACKs are ignored (waiter left pending; packet id not released; registry untouched).
 /// Unknown / duplicate packet ids (no waiter) are ignored.
 /// A closed oneshot (app timeout / cancel) still applies the registry update and frees the id.
 /// An UNSUBACK with the wrong number of reason codes ends the connection.
@@ -147,13 +129,8 @@ pub(super) fn complete_unsubscribe_ack(
     waiters: &mut SubUnsubWaiters,
     inflight: &mut InflightPots,
     subscription_registry: &Arc<RwLock<SubscriptionRegistry>>,
-    write_generation: Generation,
-    ack_generation: Generation,
     ack: UnsubscribeAck,
 ) -> Result<(), WriteOutcome> {
-    if !write_generation.accepts(ack_generation) {
-        return Ok(());
-    }
     let packet_id = ack.packet_id;
     let Some(pending) = waiters.remove_unsubscribe(packet_id) else {
         // Unknown / duplicate UNSUBACK (wrong pot or already completed) — ignore.

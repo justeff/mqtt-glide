@@ -41,12 +41,12 @@ async fn cancelled_qos1_publish_keeps_packet_id_until_puback() {
     let reply_rx = reply_ticket.rx;
     harness
         .command_tx
-        .try_send(ClientCommand::Publish {
+        .try_send(ClientCommand::Publish(PendingOutboundPublish {
             message: message.clone(),
             qos: QoS::AtLeastOnce,
             retain: false,
             reply: reply_tx,
-        })
+        }))
         .expect("first publish command");
 
     let packet_id = timeout(Duration::from_secs(2), wired_rx.recv())
@@ -63,12 +63,12 @@ async fn cancelled_qos1_publish_keeps_packet_id_until_puback() {
     let mut reply2_rx = reply2_ticket.rx;
     harness
         .command_tx
-        .try_send(ClientCommand::Publish {
+        .try_send(ClientCommand::Publish(PendingOutboundPublish {
             message: message.clone(),
             qos: QoS::AtLeastOnce,
             retain: false,
             reply: reply2_tx,
-        })
+        }))
         .expect("second publish command");
     assert!(
         timeout(Duration::from_millis(200), &mut reply2_rx).await.is_err(),
@@ -81,15 +81,12 @@ async fn cancelled_qos1_publish_keeps_packet_id_until_puback() {
 
     harness
         .control_tx
-        .try_send(ControlMessage::PublishAck {
-            ack: PublishAck {
-                packet_id,
-                reason_code: PublishAckReason::Success,
-                properties: Vec::new(),
-                reason_string: None,
-            },
-            generation: Generation(1),
-        })
+        .try_send(ControlMessage::PublishAck(PublishAck {
+            packet_id,
+            reason_code: PublishAckReason::Success,
+            properties: Vec::new(),
+            reason_string: None,
+        }))
         .expect("puback");
 
     // PUBACK frees the slot: the parked publish goes out and now awaits its own PUBACK.
@@ -151,12 +148,12 @@ async fn closed_publish_reply_before_encode_skips_packet_id_alloc() {
     drop(reply_ticket);
     harness
         .command_tx
-        .try_send(ClientCommand::Publish {
+        .try_send(ClientCommand::Publish(PendingOutboundPublish {
             message: message.clone(),
             qos: QoS::AtLeastOnce,
             retain: false,
             reply: reply_tx,
-        })
+        }))
         .expect("cancelled publish command");
 
     // Give the write task a turn to observe the closed oneshot and skip alloc.
@@ -167,7 +164,7 @@ async fn closed_publish_reply_before_encode_skips_packet_id_alloc() {
     let reply2_rx = reply2_ticket.rx;
     harness
         .command_tx
-        .try_send(ClientCommand::Publish {
+        .try_send(ClientCommand::Publish(PendingOutboundPublish {
             message: PublishMessage {
                 topic: ByteString::from_static("t/live"),
                 ..message
@@ -175,7 +172,7 @@ async fn closed_publish_reply_before_encode_skips_packet_id_alloc() {
             qos: QoS::AtLeastOnce,
             retain: false,
             reply: reply2_tx,
-        })
+        }))
         .expect("follow-up publish command");
     assert!(
         timeout(Duration::from_millis(100), reply2_rx).await.is_err(),
@@ -274,7 +271,7 @@ async fn handle_publish_rejects_without_wire_publish(
     let rx = ticket.rx;
     harness
         .command_tx
-        .send(ClientCommand::Publish {
+        .send(ClientCommand::Publish(PendingOutboundPublish {
             message: PublishMessage {
                 topic: ByteString::from_static(topic),
                 payload: Bytes::from_static(b"x"),
@@ -283,7 +280,7 @@ async fn handle_publish_rejects_without_wire_publish(
             qos,
             retain,
             reply: tx,
-        })
+        }))
         .await
         .expect("publish command");
     let err = timeout(Duration::from_secs(1), rx)
@@ -324,15 +321,17 @@ async fn full_parked_queue_leaves_commands_in_the_channel() {
         },
     );
 
-    let publish = |reply| ClientCommand::Publish {
-        message: PublishMessage {
-            topic: ByteString::from_static("t/parked"),
-            payload: Bytes::from_static(b"x"),
-            properties: Default::default(),
-        },
-        qos: QoS::AtLeastOnce,
-        retain: false,
-        reply,
+    let publish = |reply| {
+        ClientCommand::Publish(PendingOutboundPublish {
+            message: PublishMessage {
+                topic: ByteString::from_static("t/parked"),
+                payload: Bytes::from_static(b"x"),
+                properties: Default::default(),
+            },
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            reply,
+        })
     };
     // One in flight, a full parked queue, and the command channel's capacity on top.
     let channel_capacity = harness.command_tx.max_capacity();
@@ -402,7 +401,7 @@ async fn queued_pubacks_send_the_parked_publishes_in_one_write() {
     for _ in 0..2 * WINDOW {
         let (tx, ticket) = publish_reply(true);
         replies.push(ticket.rx);
-        let command = ClientCommand::Publish {
+        let command = ClientCommand::Publish(PendingOutboundPublish {
             message: PublishMessage {
                 topic: ByteString::from_static("t/window"),
                 payload: Bytes::from_static(b"x"),
@@ -411,7 +410,7 @@ async fn queued_pubacks_send_the_parked_publishes_in_one_write() {
             qos: QoS::AtLeastOnce,
             retain: false,
             reply: tx,
-        };
+        });
         harness.command_tx.send(command).await.expect("publish command");
     }
     let mut in_flight = Vec::new();
@@ -430,15 +429,12 @@ async fn queued_pubacks_send_the_parked_publishes_in_one_write() {
     for packet_id in in_flight {
         harness
             .control_tx
-            .try_send(ControlMessage::PublishAck {
-                ack: PublishAck {
-                    packet_id,
-                    reason_code: PublishAckReason::Success,
-                    properties: Vec::new(),
-                    reason_string: None,
-                },
-                generation: Generation(1),
-            })
+            .try_send(ControlMessage::PublishAck(PublishAck {
+                packet_id,
+                reason_code: PublishAckReason::Success,
+                properties: Vec::new(),
+                reason_string: None,
+            }))
             .expect("puback");
     }
     for _ in 0..WINDOW {
@@ -500,7 +496,7 @@ async fn publishers_woken_together_share_a_write() {
         publishers.push(tokio::spawn(async move {
             gate.wait().await;
             let (reply, ticket) = publish_reply(false);
-            let command = ClientCommand::Publish {
+            let command = ClientCommand::Publish(PendingOutboundPublish {
                 message: PublishMessage {
                     topic: ByteString::from_static("t/together"),
                     payload: Bytes::from_static(b"x"),
@@ -509,7 +505,7 @@ async fn publishers_woken_together_share_a_write() {
                 qos: QoS::AtMostOnce,
                 retain: false,
                 reply,
-            };
+            });
             command_tx.send(command).await.expect("publish command");
             // Held until joined: a dropped ticket withdraws its publish.
             ticket
@@ -553,7 +549,7 @@ async fn a_publish_arriving_during_the_callers_turn_after_a_cancel_stays_queued(
     let (first, _first_ticket) = publish_reply(true);
     harness
         .command_tx
-        .try_send(ClientCommand::Publish {
+        .try_send(ClientCommand::Publish(PendingOutboundPublish {
             message: PublishMessage {
                 topic: ByteString::from_static("t"),
                 payload: Bytes::from_static(b"x"),
@@ -562,7 +558,7 @@ async fn a_publish_arriving_during_the_callers_turn_after_a_cancel_stays_queued(
             qos: QoS::AtLeastOnce,
             retain: false,
             reply: first,
-        })
+        }))
         .expect("first publish");
     // One worker: the write task takes the first publish, finds the channel empty and gives
     // the callers their turn, which is this task's next step.
@@ -570,7 +566,7 @@ async fn a_publish_arriving_during_the_callers_turn_after_a_cancel_stays_queued(
     let (second, _second_ticket) = publish_reply(true);
     harness
         .command_tx
-        .try_send(ClientCommand::Publish {
+        .try_send(ClientCommand::Publish(PendingOutboundPublish {
             message: PublishMessage {
                 topic: ByteString::from_static("t"),
                 payload: Bytes::from_static(b"x"),
@@ -579,7 +575,7 @@ async fn a_publish_arriving_during_the_callers_turn_after_a_cancel_stays_queued(
             qos: QoS::AtLeastOnce,
             retain: false,
             reply: second,
-        })
+        }))
         .expect("second publish");
     harness.cancel.cancel();
     let outcome = timeout(Duration::from_secs(2), harness.join)
@@ -631,7 +627,7 @@ async fn a_freed_window_of_large_publishes_is_flushed_at_the_hard_limit() {
     for _ in 0..2 * WINDOW {
         let (tx, ticket) = publish_reply(true);
         replies.push(ticket.rx);
-        let command = ClientCommand::Publish {
+        let command = ClientCommand::Publish(PendingOutboundPublish {
             message: PublishMessage {
                 topic: ByteString::from_static("t/large"),
                 payload: Bytes::from(vec![b'x'; PAYLOAD]),
@@ -640,7 +636,7 @@ async fn a_freed_window_of_large_publishes_is_flushed_at_the_hard_limit() {
             qos: QoS::AtLeastOnce,
             retain: false,
             reply: tx,
-        };
+        });
         harness.command_tx.send(command).await.expect("publish command");
     }
     let mut in_flight = Vec::new();
@@ -657,15 +653,12 @@ async fn a_freed_window_of_large_publishes_is_flushed_at_the_hard_limit() {
     for packet_id in in_flight {
         harness
             .control_tx
-            .try_send(ControlMessage::PublishAck {
-                ack: PublishAck {
-                    packet_id,
-                    reason_code: PublishAckReason::Success,
-                    properties: Vec::new(),
-                    reason_string: None,
-                },
-                generation: Generation(1),
-            })
+            .try_send(ControlMessage::PublishAck(PublishAck {
+                packet_id,
+                reason_code: PublishAckReason::Success,
+                properties: Vec::new(),
+                reason_string: None,
+            }))
             .expect("puback");
     }
     for _ in 0..WINDOW {
@@ -723,7 +716,7 @@ async fn large_publishes_of_one_burst_share_a_write() {
         replies.push(ticket.rx);
         harness
             .command_tx
-            .try_send(ClientCommand::Publish {
+            .try_send(ClientCommand::Publish(PendingOutboundPublish {
                 message: PublishMessage {
                     topic: ByteString::from_static("t/large"),
                     payload: payload.clone(),
@@ -732,7 +725,7 @@ async fn large_publishes_of_one_burst_share_a_write() {
                 qos: QoS::AtMostOnce,
                 retain: false,
                 reply: tx,
-            })
+            }))
             .expect("publish command");
     }
     for _ in 0..PUBLISHES {
@@ -832,15 +825,17 @@ async fn gate_reopens_when_parked_callers_give_up_later() {
             ..Default::default()
         },
     );
-    let publish = |qos, reply| ClientCommand::Publish {
-        message: PublishMessage {
-            topic: ByteString::from_static("t/parked"),
-            payload: Bytes::from_static(b"x"),
-            properties: Default::default(),
-        },
-        qos,
-        retain: false,
-        reply,
+    let publish = |qos, reply| {
+        ClientCommand::Publish(PendingOutboundPublish {
+            message: PublishMessage {
+                topic: ByteString::from_static("t/parked"),
+                payload: Bytes::from_static(b"x"),
+                properties: Default::default(),
+            },
+            qos,
+            retain: false,
+            reply,
+        })
     };
     let mut tickets = Vec::new();
     for _ in 0..1 + MAX_PARKED_PUBLISHES {
@@ -1029,12 +1024,12 @@ async fn a_full_socket_the_broker_keeps_draining_is_no_dead_broker(#[case] buffe
     while tokio::time::Instant::now() < until {
         let (reply, ticket) = publish_reply(true);
         tickets.push(ticket);
-        let publish = ClientCommand::Publish {
+        let publish = ClientCommand::Publish(PendingOutboundPublish {
             message: message.clone(),
             qos: QoS::AtMostOnce,
             retain: false,
             reply,
-        };
+        });
         if harness.command_tx.send(publish).await.is_err() {
             break;
         }

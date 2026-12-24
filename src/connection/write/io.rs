@@ -17,15 +17,15 @@ use crate::codec::{
 use crate::connection::channels::OutboundAuth;
 use crate::connection::packet_id::InflightPots;
 use crate::connection::subscriptions::SubscriptionRegistry;
-use crate::connection::{
-    ClientCommand, CommandReceiver, ControlMessage, ControlReceiver, Generation, StopSignal, io_batch,
-};
+use crate::connection::{ClientCommand, CommandReceiver, ControlMessage, ControlReceiver, StopSignal, io_batch};
 use crate::error::{ClientError, ProtocolError, TransportError};
 
-use super::acks::{complete_publish_ack, complete_subscribe_ack, complete_unsubscribe_ack, fail_all_waiters};
+use super::acks::{
+    complete_publish_ack, complete_subscribe_ack, complete_unsubscribe_ack, fail_all_waiters, fail_waiters_for_outcome,
+};
 use super::{
-    BrokerPublishLimits, MAX_READY_DRAIN, PendingAcks, PendingOutboundPublish, PublishWaiters, SubUnsubWaiters,
-    WRITE_BUFFER_SOFT_FLUSH_BYTES, WriteOutcome,
+    BrokerPublishLimits, MAX_READY_DRAIN, PendingAcks, PublishWaiters, SubUnsubWaiters, WRITE_BUFFER_SOFT_FLUSH_BYTES,
+    WriteOutcome,
 };
 
 /// How blocking socket flushes interact with cancellation.
@@ -62,17 +62,13 @@ impl FlushAbort<'_> {
 /// Mutable state for [`graceful_disconnect`] (keeps the helper under the arg limit).
 pub(super) struct GracefulDisconnectCtx<'a> {
     pub(super) control_rx: &'a mut ControlReceiver,
-    pub(super) waiters: &'a mut SubUnsubWaiters,
-    pub(super) publish_waiters: &'a mut PublishWaiters,
-    pub(super) inflight: &'a mut InflightPots,
+    pub(super) requests: &'a mut Requests,
     pub(super) flush_budget: Duration,
     /// The session's PINGREQ timer (`None` without Keep Alive), carried on: a drain that
     /// waits longer pings on schedule, or the broker closes the link for silence.
     pub(super) ping: Option<tokio::time::Interval>,
     pub(super) command_rx: &'a mut CommandReceiver,
     pub(super) publish_limits: BrokerPublishLimits,
-    pub(super) subscription_registry: &'a Arc<RwLock<SubscriptionRegistry>>,
-    pub(super) generation: Generation,
     pub(super) read_stop: &'a StopSignal,
     pub(super) pending_acks: &'a PendingAcks,
     /// [`super::WriteSession::will_on_drop`].
@@ -116,15 +112,11 @@ where
     let flush_abort = FlushAbort::Graceful;
     let GracefulDisconnectCtx {
         control_rx,
-        waiters,
-        publish_waiters,
-        inflight,
+        requests,
         flush_budget,
         mut ping,
         command_rx,
         publish_limits,
-        subscription_registry,
-        generation,
         read_stop,
         pending_acks,
         will_on_drop,
@@ -138,36 +130,34 @@ where
     });
     let drain = async {
         // A closed PUBACK queue here means a protocol DISCONNECT is already in the buffer and
-        // `shutdown()` cut its flush short: it stays the last packet ([MQTT-3.14.4-1]), so only
-        // its flush and the close are left. One owed but not yet fed goes out instead of the
+        // `shutdown()` cut its flush short; one owed but not yet fed goes out instead of the
         // drain: after a protocol error nothing more is acknowledged.
-        if !pending_acks.is_closed()
-            && let Some(reason) = owed
-        {
-            feed_last_disconnect(framed, reason, pending_acks)?;
-        }
-        if pending_acks.is_closed() {
-            flush_writes(framed, flush_abort).await?;
-            let _ = SinkExt::<Packet>::close(framed).await;
-            return Ok(());
+        if owed.is_some() || pending_acks.is_closed() {
+            return disconnect_last(framed, owed, pending_acks).await;
         }
         // A PUBACK handled just before shutdown may have freed slots; the publishes parked
         // behind it are older than anything queued and no later PUBACK would send them.
-        super::commands::send_parked_publishes(framed, inflight, publish_waiters, flush_abort).await?;
-        drain_queued_commands(framed, command_rx, inflight, publish_waiters, publish_limits).await?;
+        super::commands::send_parked_publishes(
+            framed,
+            &mut requests.inflight,
+            &mut requests.publish_waiters,
+            flush_abort,
+        )
+        .await?;
+        drain_queued_commands(
+            framed,
+            command_rx,
+            &mut requests.inflight,
+            &mut requests.publish_waiters,
+            publish_limits,
+        )
+        .await?;
         flush_writes(framed, flush_abort).await?;
 
-        let mut targets = AckTargets {
-            waiters: &mut *waiters,
-            publish_waiters: &mut *publish_waiters,
-            inflight: &mut *inflight,
-            subscription_registry,
-            generation,
-        };
         let mut read_finished = false;
-        while !targets.publish_waiters.by_id.is_empty()
-            || targets.publish_waiters.waiting_for_window() > 0
-            || targets.waiters.have_callers()
+        while !requests.publish_waiters.by_id.is_empty()
+            || requests.publish_waiters.waiting_for_window() > 0
+            || requests.waiters.have_callers()
         {
             tokio::select! {
                 biased;
@@ -183,14 +173,14 @@ where
                     Some(ControlMessage::RefuseQos2(packet)) => send_packet(framed, packet, flush_abort).await?,
                     Some(message) => {
                         let frees_slots =
-                            matches!(message, ControlMessage::PublishAck { .. } | ControlMessage::PublishAcks { .. });
-                        match targets.apply(message) {
+                            matches!(message, ControlMessage::PublishAck(_) | ControlMessage::PublishAcks(_));
+                        match requests.apply(message) {
                             // While draining, a freed slot still sends the publishes parked behind it.
                             Ok(None) if frees_slots => {
                                 super::commands::send_parked_publishes(
                                     framed,
-                                    &mut *targets.inflight,
-                                    &mut *targets.publish_waiters,
+                                    &mut requests.inflight,
+                                    &mut requests.publish_waiters,
                                     flush_abort,
                                 )
                                 .await?;
@@ -232,34 +222,21 @@ where
             framed,
             control_rx,
             pending_acks,
-            &mut targets,
+            requests,
             read_done,
             flush_abort,
             &mut disconnect_reason,
         )
         .await?;
         // Best-effort DISCONNECT so the broker sees a clean close after PUBACKs.
-        feed_last_disconnect(framed, disconnect_reason, pending_acks)?;
-        flush_writes(framed, flush_abort).await?;
-        // Then close the transport too, within the same budget: TLS sends its close_notify and
-        // WebSocket its Close frame, which brokers and gateways otherwise log as an abrupt end.
-        // Nothing follows the DISCONNECT on the MQTT level, so a failure here changes nothing.
-        let _ = SinkExt::<Packet>::close(framed).await;
-        Ok(())
+        disconnect_last(framed, Some(disconnect_reason), pending_acks).await
     };
 
     let drained = tokio::time::timeout(flush_budget, drain).await;
     read_stop.cancel();
     // Out of budget or failed: acknowledgements the read task queued still complete theirs.
-    let queued = apply_queued_acks(
-        control_rx,
-        waiters,
-        publish_waiters,
-        inflight,
-        subscription_registry,
-        generation,
-    );
-    fail_all_waiters(waiters, publish_waiters, inflight, &ClientError::ConnectionLost);
+    let queued = requests.apply_queued(control_rx);
+    requests.fail_all(&ClientError::ConnectionLost);
     // What the budget left in the channel was never taken up.
     crate::connection::channels::fail_queued_commands(command_rx, &ClientError::ShuttingDown);
     match drained {
@@ -300,31 +277,11 @@ where
     command_rx.close();
     while let Ok(command) = command_rx.try_recv() {
         match command {
-            ClientCommand::Publish {
-                message,
-                qos,
-                retain,
-                reply,
-            } => {
-                // The parked queue may exceed its usual cap here: nothing new can arrive, so it
-                // stays bounded by the command channel capacity.
-                super::commands::handle_publish(
-                    framed,
-                    inflight,
-                    publish_waiters,
-                    PendingOutboundPublish {
-                        message,
-                        qos,
-                        retain,
-                        reply,
-                    },
-                    limits,
-                )?;
+            // The parked queue may exceed its usual cap here: nothing new can arrive, so it stays
+            // bounded by the command channel capacity.
+            ClientCommand::Publish(publish) => {
+                super::commands::handle_publish(framed, inflight, publish_waiters, publish, limits)?;
                 flush_if_buffer_large(framed, FlushAbort::Graceful).await?;
-            }
-            #[cfg(test)]
-            ClientCommand::InsertPublishWaiter { packet_id, reply } if !reply.is_closed() => {
-                publish_waiters.insert(packet_id, reply);
             }
             other => other.fail(ClientError::ShuttingDown, ClientError::ShuttingDown),
         }
@@ -340,7 +297,7 @@ pub(super) async fn drain_inbound_publish_acks_until_read_done<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     control_rx: &mut ControlReceiver,
     pending_acks: &PendingAcks,
-    targets: &mut AckTargets<'_>,
+    requests: &mut Requests,
     read_done: Option<&mut oneshot::Receiver<()>>,
     flush_abort: FlushAbort<'_>,
     disconnect_reason: &mut DisconnectReason,
@@ -359,7 +316,7 @@ where
                         pending_acks.feed(framed, None)?;
                         flush_if_buffer_large(framed, flush_abort).await?;
                     }
-                    Some(message) => targets.apply_at_end(message, disconnect_reason),
+                    Some(message) => requests.apply_at_end(message, disconnect_reason),
                     None => break,
                 },
                 _ = &mut *read_done => break,
@@ -370,7 +327,7 @@ where
     // Read has exited: every PUBACK it queued is in `pending_acks` now, told or not (its exit
     // path does not wait for room in the channel).
     while let Ok(message) = control_rx.try_recv() {
-        targets.apply_at_end(message, disconnect_reason);
+        requests.apply_at_end(message, disconnect_reason);
     }
     Ok(())
 }
@@ -391,81 +348,55 @@ pub(super) async fn send_last_disconnect<W>(
 ) where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let last = async {
-        if !pending_acks.is_closed() {
-            let Some(reason) = reason else { return Ok(()) };
-            feed_last_disconnect(framed, reason, pending_acks)?;
-        }
-        flush_writes(framed, FlushAbort::Graceful).await?;
-        // As after a drained shutdown: TLS sends its close_notify and WebSocket its Close frame,
-        // which brokers otherwise log as an abrupt end. Nothing may follow the DISCONNECT, so a
-        // failure here changes nothing.
-        let _ = SinkExt::<Packet>::close(framed).await;
-        Ok::<(), WriteOutcome>(())
-    };
-    let _ = tokio::time::timeout(budget, last).await;
+    let _ = tokio::time::timeout(budget, disconnect_last(framed, reason, pending_acks)).await;
 }
 
-/// The requests a session's last acknowledgements complete.
-pub(super) struct AckTargets<'a> {
-    pub(super) waiters: &'a mut SubUnsubWaiters,
-    pub(super) publish_waiters: &'a mut PublishWaiters,
-    pub(super) inflight: &'a mut InflightPots,
-    pub(super) subscription_registry: &'a Arc<RwLock<SubscriptionRegistry>>,
-    pub(super) generation: Generation,
+/// Sends the connection's last DISCONNECT and closes the transport: TLS sends its close_notify
+/// and WebSocket its Close frame, which brokers and gateways otherwise log as an abrupt end.
+/// One in the buffer already is only flushed ([MQTT-3.14.4-1]); without a `reason` nothing is
+/// sent. Nothing may follow the DISCONNECT, so a failed close changes nothing.
+async fn disconnect_last<W>(
+    framed: &mut FramedWrite<W, V5Codec>,
+    reason: Option<DisconnectReason>,
+    pending_acks: &PendingAcks,
+) -> Result<(), WriteOutcome>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    if !pending_acks.is_closed() {
+        let Some(reason) = reason else { return Ok(()) };
+        feed_last_disconnect(framed, reason, pending_acks)?;
+    }
+    flush_writes(framed, FlushAbort::Graceful).await?;
+    let _ = SinkExt::<Packet>::close(framed).await;
+    Ok(())
 }
 
-impl AckTargets<'_> {
+/// The connection's requests waiting for an acknowledgement, and what one changes.
+pub(super) struct Requests {
+    pub(super) waiters: SubUnsubWaiters,
+    pub(super) publish_waiters: PublishWaiters,
+    pub(super) inflight: InflightPots,
+    pub(super) registry: Arc<RwLock<SubscriptionRegistry>>,
+}
+
+impl Requests {
     /// Completes the request `message` acknowledges, and returns the reason of a DISCONNECT the
     /// read task asked for.
     fn apply(&mut self, message: ControlMessage) -> Result<Option<DisconnectReason>, WriteOutcome> {
         match message {
-            ControlMessage::PublishAck {
-                ack,
-                generation: ack_generation,
-            } => complete_publish_ack(
-                self.publish_waiters,
-                self.inflight,
-                self.generation,
-                ack_generation,
-                ack,
-            ),
-            ControlMessage::PublishAcks {
-                acks,
-                generation: ack_generation,
-            } => {
+            ControlMessage::PublishAck(ack) => complete_publish_ack(&mut self.publish_waiters, &mut self.inflight, ack),
+            ControlMessage::PublishAcks(acks) => {
                 for ack in acks {
-                    complete_publish_ack(
-                        self.publish_waiters,
-                        self.inflight,
-                        self.generation,
-                        ack_generation,
-                        ack,
-                    );
+                    complete_publish_ack(&mut self.publish_waiters, &mut self.inflight, ack);
                 }
             }
-            ControlMessage::SubscribeAck {
-                ack,
-                generation: ack_generation,
-            } => complete_subscribe_ack(
-                self.waiters,
-                self.inflight,
-                self.subscription_registry,
-                self.generation,
-                ack_generation,
-                ack,
-            )?,
-            ControlMessage::UnsubscribeAck {
-                ack,
-                generation: ack_generation,
-            } => complete_unsubscribe_ack(
-                self.waiters,
-                self.inflight,
-                self.subscription_registry,
-                self.generation,
-                ack_generation,
-                ack,
-            )?,
+            ControlMessage::SubscribeAck(ack) => {
+                complete_subscribe_ack(&mut self.waiters, &mut self.inflight, &self.registry, ack)?;
+            }
+            ControlMessage::UnsubscribeAck(ack) => {
+                complete_unsubscribe_ack(&mut self.waiters, &mut self.inflight, &self.registry, ack)?;
+            }
             ControlMessage::ProtocolDisconnect(reason) => return Ok(Some(reason)),
             // Fed and flushed with the last DISCONNECT, if one goes out.
             ControlMessage::AcksPending | ControlMessage::FlushWrites => {}
@@ -487,35 +418,37 @@ impl AckTargets<'_> {
             Err(_) => *disconnect_reason = DisconnectReason::ProtocolError,
         }
     }
-}
 
-/// At the end of a session: completes the requests whose acknowledgements are already queued,
-/// and returns the reason of a DISCONNECT the read task asked for, if any.
-pub(super) fn apply_queued_acks(
-    control_rx: &mut ControlReceiver,
-    waiters: &mut SubUnsubWaiters,
-    publish_waiters: &mut PublishWaiters,
-    inflight: &mut InflightPots,
-    subscription_registry: &Arc<RwLock<SubscriptionRegistry>>,
-    generation: Generation,
-) -> Result<Option<DisconnectReason>, WriteOutcome> {
-    let mut targets = AckTargets {
-        waiters,
-        publish_waiters,
-        inflight,
-        subscription_registry,
-        generation,
-    };
-    let mut disconnect = None;
-    // A broken acknowledgement ends the session, but the ones behind it still complete.
-    let mut broken = None;
-    while let Ok(message) = control_rx.try_recv() {
-        match targets.apply(message) {
-            Ok(reason) => disconnect = disconnect.or(reason),
-            Err(outcome) => broken = broken.or(Some(outcome)),
+    /// At the end of a session: completes the requests whose acknowledgements are already
+    /// queued, and returns the reason of a DISCONNECT the read task asked for, if any.
+    pub(super) fn apply_queued(
+        &mut self,
+        control_rx: &mut ControlReceiver,
+    ) -> Result<Option<DisconnectReason>, WriteOutcome> {
+        let mut disconnect = None;
+        // A broken acknowledgement ends the session, but the ones behind it still complete.
+        let mut broken = None;
+        while let Ok(message) = control_rx.try_recv() {
+            match self.apply(message) {
+                Ok(reason) => disconnect = disconnect.or(reason),
+                Err(outcome) => broken = broken.or(Some(outcome)),
+            }
         }
+        broken.map_or(Ok(disconnect), Err)
     }
-    broken.map_or(Ok(disconnect), Err)
+
+    pub(super) fn fail_all(&mut self, error: &ClientError) {
+        fail_all_waiters(&mut self.waiters, &mut self.publish_waiters, &mut self.inflight, error);
+    }
+
+    pub(super) fn fail_for_outcome(&mut self, outcome: &WriteOutcome) {
+        fail_waiters_for_outcome(
+            &mut self.waiters,
+            &mut self.publish_waiters,
+            &mut self.inflight,
+            outcome,
+        );
+    }
 }
 
 /// Encodes a success PUBACK into the write buffer without flushing.
@@ -535,106 +468,71 @@ where
     Ok(())
 }
 
-/// Mutable borrow bundle for [`drain_ready_control_coalesce`].
-pub(super) struct ControlCoalesceCtx<'a, W>
+/// What [`handle_control`] works with.
+pub(super) struct ControlCtx<'a, W>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     pub(super) framed: &'a mut FramedWrite<W, V5Codec>,
     pub(super) control_rx: &'a mut ControlReceiver,
     pub(super) command_rx: &'a CommandReceiver,
-    pub(super) waiters: &'a mut SubUnsubWaiters,
-    pub(super) publish_waiters: &'a mut PublishWaiters,
-    pub(super) inflight: &'a mut InflightPots,
-    pub(super) subscription_registry: &'a Arc<RwLock<SubscriptionRegistry>>,
-    pub(super) generation: Generation,
+    pub(super) requests: &'a mut Requests,
     pub(super) inbound_publish_ack_counter: Option<&'a Arc<AtomicUsize>>,
     pub(super) pending_acks: &'a PendingAcks,
     pub(super) flush_abort: FlushAbort<'a>,
 }
 
-/// Drains ready coalesceable control up to the adaptive I/O batch, then yields.
+/// Applies `first` and the control messages already queued behind it, up to the I/O batch or
+/// the first one that needs a packet of its own, which it returns.
 ///
-/// Returns a deferred non-coalesceable message if one was dequeued past the batch.
-async fn drain_ready_control_coalesce<W>(
-    ctx: &mut ControlCoalesceCtx<'_, W>,
-    mut fed_publish_acks: usize,
+/// PUBACKs from concurrent publishers above all: one turn of the write loop each cost a writer
+/// lock, a token poll and the timers per PUBACK. With publishes parked behind the broker's
+/// Receive Maximum, the slots they free also go out in one write instead of one each.
+async fn drain_ready_control<W>(
+    ctx: &mut ControlCtx<'_, W>,
+    first: ControlMessage,
 ) -> Result<Option<ControlMessage>, WriteOutcome>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let batch = io_batch(!ctx.command_rx.is_empty());
-    for _ in 0..MAX_READY_DRAIN {
-        if fed_publish_acks >= batch {
-            break;
-        }
-        match ctx.control_rx.try_recv() {
-            Ok(ControlMessage::AcksPending) => {
+    let mut fed_publish_acks = 0;
+    let mut message = first;
+    for taken in 1..=MAX_READY_DRAIN {
+        match message {
+            ControlMessage::AcksPending => {
                 fed_publish_acks += ctx.pending_acks.feed(ctx.framed, ctx.inbound_publish_ack_counter)?;
                 flush_if_buffer_large(ctx.framed, ctx.flush_abort).await?;
             }
-            Ok(ControlMessage::PublishAck {
-                ack,
-                generation: ack_generation,
-            }) => {
-                complete_publish_ack(ctx.publish_waiters, ctx.inflight, ctx.generation, ack_generation, ack);
+            #[cfg(test)]
+            ControlMessage::PingReq => return Ok(Some(message)),
+            ControlMessage::ProtocolDisconnect(_) | ControlMessage::Auth(_) | ControlMessage::RefuseQos2(_) => {
+                return Ok(Some(message));
             }
-            Ok(ControlMessage::PublishAcks {
-                acks,
-                generation: ack_generation,
-            }) => {
-                for ack in acks {
-                    complete_publish_ack(ctx.publish_waiters, ctx.inflight, ctx.generation, ack_generation, ack);
-                }
-            }
-            // The flush after this drain covers it.
-            Ok(ControlMessage::FlushWrites) => {}
-            Ok(ControlMessage::SubscribeAck {
-                ack,
-                generation: ack_generation,
-            }) => {
-                complete_subscribe_ack(
-                    ctx.waiters,
-                    ctx.inflight,
-                    ctx.subscription_registry,
-                    ctx.generation,
-                    ack_generation,
-                    ack,
-                )?;
-            }
-            Ok(ControlMessage::UnsubscribeAck {
-                ack,
-                generation: ack_generation,
-            }) => {
-                complete_unsubscribe_ack(
-                    ctx.waiters,
-                    ctx.inflight,
-                    ctx.subscription_registry,
-                    ctx.generation,
-                    ack_generation,
-                    ack,
-                )?;
-            }
-            Ok(other) => return Ok(Some(other)),
-            Err(mpsc::error::TryRecvError::Empty) => break,
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                return Err(WriteOutcome::ControlChannelClosed);
+            acknowledgement => {
+                ctx.requests.apply(acknowledgement)?;
             }
         }
+        // Before the next one is taken: what is taken must be handled.
+        if fed_publish_acks >= batch || taken == MAX_READY_DRAIN {
+            break;
+        }
+        message = match ctx.control_rx.try_recv() {
+            Ok(next) => next,
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => return Err(WriteOutcome::ControlChannelClosed),
+        };
     }
     Ok(None)
 }
 
-/// [`drain_ready_control_coalesce`], then one flush for everything it fed, then the
-/// non-coalesceable message it ran into, if any.
-pub(super) async fn coalesce_ready_control_and_flush<W>(
-    ctx: &mut ControlCoalesceCtx<'_, W>,
-    fed_publish_acks: usize,
-) -> Result<(), WriteOutcome>
+/// Handles a control message and the ones queued behind it ([`drain_ready_control`]), with one
+/// flush for everything they fed, then the one that needs a packet of its own, if any.
+pub(super) async fn handle_control<W>(ctx: &mut ControlCtx<'_, W>, first: ControlMessage) -> Result<(), WriteOutcome>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let deferred = drain_ready_control_coalesce(ctx, fed_publish_acks).await?;
+    let deferred = drain_ready_control(ctx, first).await?;
     // Taken up before the flush: one that `shutdown()` cuts short must not lose it.
     if let Some(ControlMessage::ProtocolDisconnect(reason)) = &deferred {
         ctx.pending_acks.owe_disconnect(*reason);
@@ -655,61 +553,17 @@ where
         return Err(outcome);
     }
     match deferred {
-        // Deferred non-coalesceable control (PING / DISCONNECT / ...).
-        Some(deferred) => {
-            match handle_deferred_control(
-                deferred,
-                ctx.framed,
-                ctx.flush_abort,
-                ctx.pending_acks,
-                ctx.inbound_publish_ack_counter,
-            )
-            .await
-            {
-                Some(outcome) => Err(outcome),
-                None => Ok(()),
-            }
-        }
-        None => Ok(()),
-    }
-}
-
-/// Handles a control message that could not be coalesced with inbound PUBACKs.
-async fn handle_deferred_control<W>(
-    control: ControlMessage,
-    framed: &mut FramedWrite<W, V5Codec>,
-    flush_abort: FlushAbort<'_>,
-    pending_acks: &PendingAcks,
-    inbound_publish_ack_counter: Option<&Arc<AtomicUsize>>,
-) -> Option<WriteOutcome>
-where
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    match control {
-        #[cfg(test)]
-        ControlMessage::PingReq => send_packet(framed, Packet::PingRequest, flush_abort).await.err(),
         // The hot exit that follows closes the transport at once, within its budget; the read
         // task that asked has ended with its reason, which decides (see `read_decides`).
-        ControlMessage::ProtocolDisconnect(reason) => Some(
-            send_protocol_disconnect(framed, reason, flush_abort, pending_acks)
-                .await
-                .err()
-                .unwrap_or(WriteOutcome::Cancelled),
-        ),
-        ControlMessage::AcksPending => {
-            if let Err(outcome) = pending_acks.feed(framed, inbound_publish_ack_counter) {
-                return Some(outcome);
-            }
-            flush_writes(framed, flush_abort).await.err()
+        Some(ControlMessage::ProtocolDisconnect(reason)) => {
+            send_protocol_disconnect(ctx.framed, reason, ctx.flush_abort, ctx.pending_acks).await?;
+            Err(WriteOutcome::Cancelled)
         }
-        ControlMessage::Auth(auth) => send_auth(framed, *auth, flush_abort).await.err(),
-        ControlMessage::RefuseQos2(packet) => send_packet(framed, packet, flush_abort).await.err(),
-        ControlMessage::FlushWrites => flush_writes(framed, flush_abort).await.err(),
-        // Coalesce already completed these ACKs; deferred path is a defensive vacuum.
-        ControlMessage::SubscribeAck { .. }
-        | ControlMessage::UnsubscribeAck { .. }
-        | ControlMessage::PublishAck { .. }
-        | ControlMessage::PublishAcks { .. } => None,
+        Some(ControlMessage::Auth(auth)) => send_auth(ctx.framed, *auth, ctx.flush_abort).await,
+        Some(ControlMessage::RefuseQos2(packet)) => send_packet(ctx.framed, packet, ctx.flush_abort).await,
+        #[cfg(test)]
+        Some(ControlMessage::PingReq) => send_packet(ctx.framed, Packet::PingRequest, ctx.flush_abort).await,
+        _ => Ok(()),
     }
 }
 
@@ -905,15 +759,12 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let max_out = framed.encoder().max_outbound_size();
-    if !aliases.enabled() {
+    let Some(alias) = aliases.choose(&message.topic) else {
         return encode_publish(message, delivery, max_out, framed.write_buffer_mut());
-    }
-    let alias = aliases.choose(&message.topic);
-    match encode_publish_with_alias(message, delivery, alias, max_out, framed.write_buffer_mut()) {
+    };
+    match encode_publish_with_alias(message, delivery, Some(alias), max_out, framed.write_buffer_mut()) {
         Ok(()) => {
-            if let Some(alias) = alias {
-                aliases.commit(&message.topic, alias);
-            }
+            aliases.commit(&message.topic, alias);
             Ok(())
         }
         // An alias adds its property: a few bytes next to the full topic when it is bound, more
@@ -921,7 +772,7 @@ where
         // just under the broker's Maximum Packet Size over it; it fits without one. The
         // encoder left nothing behind, an alias not committed was never bound, and a bound
         // one stays bound.
-        Err(EncodeError::OverMaxPacketSize { .. }) if alias.is_some() => {
+        Err(EncodeError::OverMaxPacketSize { .. }) => {
             encode_publish(message, delivery, max_out, framed.write_buffer_mut())
         }
         Err(error) => Err(error),

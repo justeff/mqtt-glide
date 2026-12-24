@@ -56,15 +56,12 @@ async fn timed_out_subscribe_keeps_waiter_until_suback() {
 
     harness
         .control_tx
-        .try_send(ControlMessage::SubscribeAck {
-            ack: SubscribeAck {
-                packet_id,
-                properties: Vec::new(),
-                reason_string: None,
-                status: vec![SubscribeAckReason::GrantedQos1],
-            },
-            generation: Generation(1),
-        })
+        .try_send(ControlMessage::SubscribeAck(SubscribeAck {
+            packet_id,
+            properties: Vec::new(),
+            reason_string: None,
+            status: vec![SubscribeAckReason::GrantedQos1],
+        }))
         .expect("suback");
 
     // Allow write task to apply SUBACK.
@@ -371,55 +368,6 @@ fn finish_publish_encode_error_maps_bad_topic_to_invalid_request(#[case] topic: 
 }
 
 #[tokio::test(start_paused = true)]
-async fn complete_publish_ack_ignores_stale_generation_without_releasing_waiter() {
-    let mut waiters = PublishWaiters::new();
-    let mut inflight = InflightPots::new(nonzero!(4u16));
-    let id = inflight.alloc_publish().expect("alloc");
-    let (tx, ticket) = publish_reply(true);
-    let mut rx = ticket.rx;
-    waiters.insert(id, tx);
-
-    complete_publish_ack(
-        &mut waiters,
-        &mut inflight,
-        Generation(2),
-        Generation(1),
-        PublishAck {
-            packet_id: id,
-            reason_code: PublishAckReason::Success,
-            properties: Vec::new(),
-            reason_string: None,
-        },
-    );
-
-    assert!(
-        !waiters.is_empty(),
-        "stale-generation PUBACK must leave the production PublishWaiters entry in place"
-    );
-    assert!(inflight.publish_contains(id));
-    assert!(
-        timeout(Duration::from_millis(20), &mut rx).await.is_err(),
-        "waiter must stay pending after stale-generation PUBACK"
-    );
-
-    complete_publish_ack(
-        &mut waiters,
-        &mut inflight,
-        Generation(2),
-        Generation(2),
-        PublishAck {
-            packet_id: id,
-            reason_code: PublishAckReason::Success,
-            properties: Vec::new(),
-            reason_string: None,
-        },
-    );
-    assert!(waiters.is_empty());
-    assert!(!inflight.publish_contains(id));
-    assert!(matches!(rx.await, Ok(Ok(_))));
-}
-
-#[tokio::test(start_paused = true)]
 async fn complete_publish_ack_maps_failure_reason_to_publish_rejected() {
     let mut waiters = PublishWaiters::new();
     let mut inflight = InflightPots::new(nonzero!(4u16));
@@ -431,8 +379,6 @@ async fn complete_publish_ack_maps_failure_reason_to_publish_rejected() {
     complete_publish_ack(
         &mut waiters,
         &mut inflight,
-        Generation(1),
-        Generation(1),
         PublishAck {
             packet_id: id,
             reason_code: PublishAckReason::NotAuthorized,

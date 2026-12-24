@@ -104,23 +104,12 @@ pub(super) async fn dispatch_client_command<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let cmd = if let ClientCommand::Publish {
-        message,
-        qos,
-        retain,
-        reply,
-    } = cmd
-    {
+    let cmd = if let ClientCommand::Publish(publish) = cmd {
         handle_publish(
             ctx.framed,
             ctx.inflight,
             ctx.publish_waiters,
-            PendingOutboundPublish {
-                message,
-                qos,
-                retain,
-                reply,
-            },
+            publish,
             ctx.publish_limits,
         )?;
         // Coalesce further ready PUBLISHes into the same TCP write.
@@ -166,63 +155,14 @@ where
         ClientCommand::Shutdown => Err(WriteOutcome::Shutdown),
         #[cfg(test)]
         ClientCommand::Noop => Ok(()),
-        ClientCommand::Publish {
-            message,
-            qos,
-            retain,
-            reply,
-        } => {
-            // Invariant: drain_ready_publishes coalesces Publish and never returns it deferred.
-            // Handle defensively so the oneshot is not silently dropped.
-            handle_publish(
-                ctx.framed,
-                ctx.inflight,
-                ctx.publish_waiters,
-                PendingOutboundPublish {
-                    message,
-                    qos,
-                    retain,
-                    reply,
-                },
-                ctx.publish_limits,
-            )?;
-            Ok(())
-        }
-        #[cfg(test)]
-        // Test-only: no inflight pot alloc — not the production packet-ID ownership model.
-        ClientCommand::InsertPublishWaiter { packet_id, reply } => {
-            if !reply.is_closed() {
-                ctx.publish_waiters.insert(packet_id, reply);
-            }
-            Ok(())
-        }
-        #[cfg(test)]
-        // Test-only: no inflight pot alloc — not the production packet-ID ownership model.
-        ClientCommand::InsertSubscribeWaiter { packet_id, reply } => {
-            if !reply.is_closed() {
-                ctx.waiters.subscribe.insert(
-                    packet_id,
-                    // One filter: the tests answer with a single reason code.
-                    PendingSubscribe::new(
-                        Some(reply),
-                        vec![(ByteString::from_static("test/waiter"), SubscriptionOptions::default())],
-                        None,
-                    ),
-                );
-            }
-            Ok(())
-        }
-        #[cfg(test)]
-        // Test-only: no inflight pot alloc — not the production packet-ID ownership model.
-        ClientCommand::InsertUnsubscribeWaiter { packet_id, reply } => {
-            if !reply.is_closed() {
-                ctx.waiters.unsubscribe.insert(
-                    packet_id,
-                    PendingUnsubscribe::new(reply, vec![ByteString::from_static("test/waiter")]),
-                );
-            }
-            Ok(())
-        }
+        // `drain_ready_publishes` never defers one; handled so that none is silently dropped.
+        ClientCommand::Publish(publish) => handle_publish(
+            ctx.framed,
+            ctx.inflight,
+            ctx.publish_waiters,
+            publish,
+            ctx.publish_limits,
+        ),
         ClientCommand::Subscribe { filters, id, reply } => {
             if id.is_some() && !ctx.subscription_identifiers_available {
                 let _ = reply.send(Err(ClientError::Invalid(
@@ -273,22 +213,12 @@ where
             break;
         }
         match ctx.command_rx.try_recv() {
-            Ok(ClientCommand::Publish {
-                message,
-                qos,
-                retain,
-                reply,
-            }) => {
+            Ok(ClientCommand::Publish(publish)) => {
                 handle_publish(
                     ctx.framed,
                     ctx.inflight,
                     ctx.publish_waiters,
-                    PendingOutboundPublish {
-                        message,
-                        qos,
-                        retain,
-                        reply,
-                    },
+                    publish,
                     ctx.publish_limits,
                 )?;
                 fed_publishes += 1;
@@ -305,13 +235,6 @@ where
             }
             #[cfg(test)]
             Ok(ClientCommand::Noop) => {}
-            #[cfg(test)]
-            // Test-only: no inflight pot alloc — not the production packet-ID ownership model.
-            Ok(ClientCommand::InsertPublishWaiter { packet_id, reply }) => {
-                if !reply.is_closed() {
-                    ctx.publish_waiters.insert(packet_id, reply);
-                }
-            }
             Ok(other) => return Ok(Some(other)),
             Err(mpsc::error::TryRecvError::Empty) if let_callers_in && ctx.caller_turn.take() => {
                 let_callers_in = false;

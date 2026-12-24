@@ -59,7 +59,7 @@ async fn protocol_disconnect_is_terminal_no_frames_after() {
     })
     .await
     .expect("DISCONNECT fed");
-    harness.queue_inbound_acks(&[7]);
+    (harness.queue_acks)(&[7]);
     drop(harness.control_tx);
 
     // Peer must see DISCONNECT then EOF without waiting for supervisor cancel.
@@ -122,12 +122,12 @@ async fn shutdown_during_a_blocked_protocol_disconnect_sends_nothing_after_it() 
     let (reply, _ticket) = publish_reply(true);
     harness
         .command_tx
-        .send(ClientCommand::Publish {
+        .send(ClientCommand::Publish(PendingOutboundPublish {
             message: filling,
             qos: QoS::AtMostOnce,
             retain: false,
             reply,
-        })
+        }))
         .await
         .expect("publish");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -317,12 +317,12 @@ async fn a_cancel_during_the_flush_before_a_protocol_disconnect_still_sends_it()
     let (reply, _ticket) = publish_reply(true);
     harness
         .command_tx
-        .send(ClientCommand::Publish {
+        .send(ClientCommand::Publish(PendingOutboundPublish {
             message: pipe_filling_publish(),
             qos: QoS::AtMostOnce,
             retain: false,
             reply,
-        })
+        }))
         .await
         .expect("publish");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -357,7 +357,7 @@ async fn a_bad_suback_ends_the_session_but_completes_the_puback_behind_it() {
     let (reply, ticket) = publish_reply(true);
     harness
         .command_tx
-        .send(ClientCommand::Publish {
+        .send(ClientCommand::Publish(PendingOutboundPublish {
             message: PublishMessage {
                 topic: ByteString::from_static("t/a"),
                 payload: Bytes::from_static(b"x"),
@@ -366,7 +366,7 @@ async fn a_bad_suback_ends_the_session_but_completes_the_puback_behind_it() {
             qos: QoS::AtLeastOnce,
             retain: false,
             reply,
-        })
+        }))
         .await
         .expect("publish");
     let (subscribed, _subscribe_rx) = oneshot::channel();
@@ -393,14 +393,13 @@ async fn a_bad_suback_ends_the_session_but_completes_the_puback_behind_it() {
             _ => {}
         }
     }
-    let ControlMessage::SubscribeAck { mut ack, generation } = subscribe_ack(subscribe_id.expect("subscribe id"))
-    else {
+    let ControlMessage::SubscribeAck(mut ack) = subscribe_ack(subscribe_id.expect("subscribe id")) else {
         unreachable!()
     };
     ack.status.push(crate::codec::SubscribeAckReason::GrantedQos1);
     harness
         .control_tx
-        .try_send(ControlMessage::SubscribeAck { ack, generation })
+        .try_send(ControlMessage::SubscribeAck(ack))
         .expect("suback");
     harness
         .control_tx
@@ -453,13 +452,13 @@ async fn a_bad_suback_left_at_a_cancel_leaves_the_end_to_the_read_task() {
             break subscribe.packet_id;
         }
     };
-    let ControlMessage::SubscribeAck { mut ack, generation } = subscribe_ack(subscribe_id) else {
+    let ControlMessage::SubscribeAck(mut ack) = subscribe_ack(subscribe_id) else {
         unreachable!()
     };
     ack.status.push(crate::codec::SubscribeAckReason::GrantedQos1);
     harness
         .control_tx
-        .try_send(ControlMessage::SubscribeAck { ack, generation })
+        .try_send(ControlMessage::SubscribeAck(ack))
         .expect("suback");
     harness.cancel.cancel();
 
@@ -536,15 +535,17 @@ async fn a_lost_connection_sends_no_parked_publish() {
             ..Default::default()
         },
     );
-    let publish = |reply| ClientCommand::Publish {
-        message: PublishMessage {
-            topic: ByteString::from_static("t/parked"),
-            payload: Bytes::from_static(b"x"),
-            properties: Default::default(),
-        },
-        qos: QoS::AtLeastOnce,
-        retain: false,
-        reply,
+    let publish = |reply| {
+        ClientCommand::Publish(PendingOutboundPublish {
+            message: PublishMessage {
+                topic: ByteString::from_static("t/parked"),
+                payload: Bytes::from_static(b"x"),
+                properties: Default::default(),
+            },
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            reply,
+        })
     };
     let (first_tx, mut first) = publish_reply(true);
     let (second_tx, _second) = publish_reply(true);
@@ -556,15 +557,12 @@ async fn a_lost_connection_sends_no_parked_publish() {
     gate.close();
     harness
         .control_tx
-        .try_send(ControlMessage::PublishAck {
-            ack: PublishAck {
-                packet_id: nonzero!(1u16),
-                reason_code: PublishAckReason::Success,
-                properties: Vec::new(),
-                reason_string: None,
-            },
-            generation: Generation(1),
-        })
+        .try_send(ControlMessage::PublishAck(PublishAck {
+            packet_id: nonzero!(1u16),
+            reason_code: PublishAckReason::Success,
+            properties: Vec::new(),
+            reason_string: None,
+        }))
         .expect("PUBACK");
     let acked = timeout(Duration::from_secs(2), &mut first.rx).await.expect("answered");
     assert!(matches!(acked, Ok(Ok(_))), "{acked:?}");
@@ -630,12 +628,12 @@ async fn queued_pubacks_go_out_before_the_last_disconnect_of_a_cancelled_connect
     let (reply, _ticket) = publish_reply(true);
     harness
         .command_tx
-        .send(ClientCommand::Publish {
+        .send(ClientCommand::Publish(PendingOutboundPublish {
             message: pipe_filling_publish(),
             qos: QoS::AtMostOnce,
             retain: false,
             reply,
-        })
+        }))
         .await
         .expect("publish");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -684,11 +682,13 @@ async fn a_drain_takes_no_publish_after_its_connection_ended() {
             ..Default::default()
         },
     );
-    let publish = |len: usize, reply| ClientCommand::Publish {
-        message: message_of(len),
-        qos: QoS::AtLeastOnce,
-        retain: false,
-        reply,
+    let publish = |len: usize, reply| {
+        ClientCommand::Publish(PendingOutboundPublish {
+            message: message_of(len),
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            reply,
+        })
     };
     gate.close();
     let (r1, _t1) = publish_reply(true);
@@ -808,12 +808,12 @@ async fn parked_publishes_stop_once_their_connection_ended() {
         tickets.push(ticket);
         harness
             .command_tx
-            .send(ClientCommand::Publish {
+            .send(ClientCommand::Publish(PendingOutboundPublish {
                 message: message_of(len),
                 qos: QoS::AtLeastOnce,
                 retain: false,
                 reply,
-            })
+            }))
             .await
             .expect("publish");
         if len == 10 {
@@ -823,17 +823,14 @@ async fn parked_publishes_stop_once_their_connection_ended() {
     tokio::time::sleep(Duration::from_millis(50)).await; // three in flight, three parked
     gate.close_writes();
     let acks = [1u16, 2, 3].map(|id| {
-        let ControlMessage::PublishAck { ack, .. } = publish_ack(NonZeroU16::new(id).expect("id")) else {
+        let ControlMessage::PublishAck(ack) = publish_ack(NonZeroU16::new(id).expect("id")) else {
             unreachable!()
         };
         ack
     });
     harness
         .control_tx
-        .try_send(ControlMessage::PublishAcks {
-            acks: acks.to_vec(),
-            generation: Generation(1),
-        })
+        .try_send(ControlMessage::PublishAcks(acks.to_vec()))
         .expect("acks");
     tokio::time::sleep(Duration::from_millis(100)).await; // the flush of 1.2 MiB hangs
     harness.cancel.cancel();

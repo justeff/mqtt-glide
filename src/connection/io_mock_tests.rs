@@ -29,7 +29,7 @@ use crate::connection::packet_id::InflightPots;
 use crate::connection::read::{ReadOutcome, ReadSession};
 use crate::connection::subscriptions::SubscriptionRegistry;
 use crate::connection::write::{WriteOutcome, WriteSession};
-use crate::connection::{ClientCommand, ControlMessage, Generation, StopSignal};
+use crate::connection::{ClientCommand, ControlMessage, Generation, PendingOutboundPublish, StopSignal};
 use crate::error::{ProtocolError, TransportError};
 
 /// Encoded QoS0 PUBLISH used as a multi-byte frame for split / reset tests.
@@ -150,14 +150,15 @@ where
     let _ = read_done_tx.send(());
 
     let session = WriteSession {
-        generation: Generation(1),
         keep_alive: Duration::from_secs(3600),
         subscription_registry: Arc::new(RwLock::new(SubscriptionRegistry::default())),
         cancel: cancel.clone(),
         shutdown_notify: shutdown_notify.clone(),
         shutdown_timeout: Duration::from_millis(200),
-        max_qos: QoS::AtLeastOnce,
-        retain_available: true,
+        publish_limits: super::write::BrokerPublishLimits {
+            max_qos: QoS::AtLeastOnce,
+            retain_available: true,
+        },
         handoff_stalled: Arc::default(),
         inbound_activity: Arc::new(AtomicBool::new(false)),
         bench_inbound_publish_ack_counter: None,
@@ -543,12 +544,12 @@ async fn subscribe_behind_a_failed_publish_flush_is_answered() {
     let (reply, _ticket) = crate::connection::publish_reply(false);
     harness
         .command_tx
-        .try_send(ClientCommand::Publish {
+        .try_send(ClientCommand::Publish(PendingOutboundPublish {
             message: PublishMessage::new("t/batch", "x"),
             qos: QoS::AtMostOnce,
             retain: false,
             reply,
-        })
+        }))
         .expect("publish");
     let (reply_tx, reply_rx) = oneshot::channel();
     harness
@@ -581,12 +582,12 @@ async fn subscribe_behind_a_flush_cut_by_shutdown_is_answered_shutting_down() {
     let (reply, _ticket) = crate::connection::publish_reply(false);
     harness
         .command_tx
-        .try_send(ClientCommand::Publish {
+        .try_send(ClientCommand::Publish(PendingOutboundPublish {
             message: PublishMessage::new("t/batch", "x"),
             qos: QoS::AtMostOnce,
             retain: false,
             reply,
-        })
+        }))
         .expect("publish");
     let (reply_tx, reply_rx) = oneshot::channel();
     harness
@@ -913,15 +914,14 @@ async fn read_task_hands_over_a_burst_of_pubacks_at_once() {
             .expect("control")
     };
     match next().await {
-        ControlMessage::PublishAcks { acks, generation } => {
+        ControlMessage::PublishAcks(acks) => {
             let ids: Vec<u16> = acks.iter().map(|ack| ack.packet_id.get()).collect();
             assert_eq!(ids, [1, 2, 3, 4, 5]);
-            assert_eq!(generation, Generation(1));
         }
         other => panic!("expected the five PUBACKs in one message, got {other:?}"),
     }
-    assert!(matches!(next().await, ControlMessage::SubscribeAck { ack, .. } if ack.packet_id.get() == 9));
-    assert!(matches!(next().await, ControlMessage::PublishAck { ack, .. } if ack.packet_id.get() == 6));
+    assert!(matches!(next().await, ControlMessage::SubscribeAck(ack) if ack.packet_id.get() == 9));
+    assert!(matches!(next().await, ControlMessage::PublishAck(ack) if ack.packet_id.get() == 6));
     harness.cancel.cancel();
 }
 

@@ -18,8 +18,8 @@ use zeroize::Zeroizing;
 use crate::ack::{Delivery, PublishError, PublishResponse, SubscribeResponse, UnsubscribeResponse};
 use crate::codec::{QoS, RetainHandling, SubscriptionOptions};
 use crate::connection::{
-    Abandoned, AckDeadlines, CONTROL_CHANNEL_CAPACITY, ClientCommand, CommandSender, Connection, ConnectionChannels,
-    LifecycleHook, PublishTicket, SessionPhase, publish_reply,
+    Abandoned, AckDeadlines, ClientCommand, CommandSender, Connection, ConnectionChannels, LifecycleHook,
+    PendingOutboundPublish, PublishTicket, SessionPhase, publish_reply,
 };
 use crate::error::{AuthError, ClientError, ConnectError, ConnectionOutcome};
 use crate::inbound_sink::InboundSink;
@@ -1038,12 +1038,12 @@ impl MqttClient {
             return Err(ClientError::Invalid("QoS 2 publish is not supported".into()));
         }
         let (reply, ticket) = publish_reply(publish.qos == QoS::AtLeastOnce);
-        let command = ClientCommand::Publish {
+        let command = ClientCommand::Publish(PendingOutboundPublish {
             message: publish.message,
             qos: publish.qos,
             retain: publish.retain,
             reply,
-        };
+        });
         Ok((command, ticket))
     }
 
@@ -1283,39 +1283,6 @@ impl MqttClient {
     pub(crate) fn try_send_noop(&self) -> Result<(), ClientError> {
         self.try_send_command(ClientCommand::Noop)
     }
-
-    /// Test hook: registers a QoS-1 publish waiter on the live write task (no encode).
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn try_insert_publish_waiter(
-        &self,
-        packet_id: std::num::NonZeroU16,
-        reply: crate::connection::PublishReply,
-    ) -> Result<(), ClientError> {
-        self.try_send_command(ClientCommand::InsertPublishWaiter { packet_id, reply })
-    }
-
-    /// Test hook: registers a subscribe waiter on the live write task (no encode).
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn try_insert_subscribe_waiter(
-        &self,
-        packet_id: std::num::NonZeroU16,
-        reply: crate::connection::SubscribeReply,
-    ) -> Result<(), ClientError> {
-        self.try_send_command(ClientCommand::InsertSubscribeWaiter { packet_id, reply })
-    }
-
-    /// Test hook: registers an unsubscribe waiter on the live write task (no encode).
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn try_insert_unsubscribe_waiter(
-        &self,
-        packet_id: std::num::NonZeroU16,
-        reply: crate::connection::UnsubscribeReply,
-    ) -> Result<(), ClientError> {
-        self.try_send_command(ClientCommand::InsertUnsubscribeWaiter { packet_id, reply })
-    }
 }
 
 /// Establishes an MQTT 5 session and returns a client handle, driver, and phase watch.
@@ -1372,7 +1339,6 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     let command_channel_capacity = options.command_channel_capacity.get();
     let (command_tx, command_rx) = mpsc::channel(command_channel_capacity);
     let command_tx = Arc::new(ArcSwap::from_pointee(command_tx));
-    let (control_tx, control_rx) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
     let (phase_tx, phase_rx) = watch::channel(SessionPhase::initial());
     let (refused_tx, refused_rx) = watch::channel(Vec::new());
     #[cfg(test)]
@@ -1393,8 +1359,6 @@ pub(crate) fn connect_with_shared<H: InboundSink>(
     let shutdown_wait = options.shutdown_timeout.saturating_add(SHUTDOWN_WAIT_GRACE);
 
     let channels = ConnectionChannels {
-        control_tx,
-        control_rx,
         command_tx: Arc::clone(&command_tx),
         command_rx: Some(command_rx),
         handoff: inbound,

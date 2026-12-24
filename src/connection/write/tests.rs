@@ -1,4 +1,4 @@
-use super::acks::{app_error_from_write_outcome, fail_all_waiters};
+use super::acks::{app_error_from_write_outcome, complete_publish_ack, fail_all_waiters, fail_waiters_for_outcome};
 use super::commands::{
     finish_publish_encode_error, send_request, validate_subscribe_request, validate_unsubscribe_request,
 };
@@ -6,8 +6,8 @@ use super::*;
 use crate::codec::PublishAck;
 use crate::codec::{DisconnectReason, PublishAckReason, PublishDelivery, PublishMessage, QoS, V5Codec, encode_publish};
 use crate::connection::ClientCommand;
+use crate::connection::ControlMessage;
 use crate::connection::publish_reply;
-use crate::connection::{ControlMessage, Generation};
 use crate::error::ClientError;
 use bytes::{Bytes, BytesMut};
 use bytestring::ByteString;
@@ -66,7 +66,7 @@ impl WriteTaskHandle {
 }
 
 /// [`WriteSession`] fields that vary across write-task unit tests; everything else uses a
-/// fixed skeleton (generation 1, 3600s keep-alive so the ping timer never fires within a
+/// fixed skeleton (3600s keep-alive so the ping timer never fires within a
 /// test, 2s graceful-disconnect timeout, no bench counter).
 struct WriteSessionOverrides {
     max_qos: QoS,
@@ -158,14 +158,15 @@ where
         queue_writer.pending_acks().push(&mut ids)
     });
     let session = WriteSession {
-        generation: Generation(1),
         keep_alive: overrides.keep_alive,
         subscription_registry: Arc::clone(&subscription_registry),
         cancel: cancel.clone(),
         shutdown_notify: shutdown_notify.clone(),
         shutdown_timeout: Duration::from_secs(2),
-        max_qos: overrides.max_qos,
-        retain_available: overrides.retain_available,
+        publish_limits: BrokerPublishLimits {
+            max_qos: overrides.max_qos,
+            retain_available: overrides.retain_available,
+        },
         handoff_stalled: overrides.handoff_stalled,
         inbound_activity: Arc::new(AtomicBool::new(false)),
         bench_inbound_publish_ack_counter: None,
@@ -326,27 +327,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for BuffersWhole<S> {
 }
 
 fn subscribe_ack(packet_id: NonZeroU16) -> ControlMessage {
-    ControlMessage::SubscribeAck {
-        ack: crate::codec::SubscribeAck {
-            packet_id,
-            properties: Vec::new(),
-            reason_string: None,
-            status: vec![crate::codec::SubscribeAckReason::GrantedQos1],
-        },
-        generation: Generation(1),
-    }
+    ControlMessage::SubscribeAck(crate::codec::SubscribeAck {
+        packet_id,
+        properties: Vec::new(),
+        reason_string: None,
+        status: vec![crate::codec::SubscribeAckReason::GrantedQos1],
+    })
 }
 
 fn publish_ack(packet_id: NonZeroU16) -> ControlMessage {
-    ControlMessage::PublishAck {
-        ack: PublishAck {
-            packet_id,
-            reason_code: PublishAckReason::Success,
-            properties: Vec::new(),
-            reason_string: None,
-        },
-        generation: Generation(1),
-    }
+    ControlMessage::PublishAck(PublishAck {
+        packet_id,
+        reason_code: PublishAckReason::Success,
+        properties: Vec::new(),
+        reason_string: None,
+    })
 }
 
 /// Session state for calling [`graceful_disconnect`] directly.
@@ -354,10 +349,7 @@ struct GracefulParts {
     control_rx: ControlReceiver,
     command_rx: CommandReceiver,
     _command_tx: crate::connection::CommandSender,
-    waiters: SubUnsubWaiters,
-    publish_waiters: PublishWaiters,
-    inflight: InflightPots,
-    registry: Arc<RwLock<SubscriptionRegistry>>,
+    requests: Requests,
     read_stop: StopSignal,
     pending_acks: PendingAcks,
 }
@@ -369,10 +361,12 @@ impl GracefulParts {
             control_rx,
             command_rx,
             _command_tx: command_tx,
-            waiters: SubUnsubWaiters::new(),
-            publish_waiters: PublishWaiters::new(),
-            inflight: InflightPots::new(window),
-            registry: Arc::new(RwLock::new(SubscriptionRegistry::default())),
+            requests: Requests {
+                waiters: SubUnsubWaiters::new(),
+                publish_waiters: PublishWaiters::new(),
+                inflight: InflightPots::new(window),
+                registry: Arc::new(RwLock::new(SubscriptionRegistry::default())),
+            },
             read_stop: StopSignal::new(),
             pending_acks: PendingAcks::default(),
         }
@@ -380,9 +374,9 @@ impl GracefulParts {
 
     /// A SUBSCRIBE of `t/1` on the wire; `None` once its caller gave up.
     fn subscribe(&mut self, caller: bool) -> (NonZeroU16, Option<oneshot::Receiver<SubscribeResult>>) {
-        let packet_id = self.inflight.alloc_subscribe().expect("alloc subscribe");
+        let packet_id = self.requests.inflight.alloc_subscribe().expect("alloc subscribe");
         let (reply, reply_rx) = oneshot::channel();
-        self.waiters.subscribe.insert(
+        self.requests.waiters.subscribe.insert(
             packet_id,
             PendingSubscribe::new(
                 Some(reply),
@@ -394,7 +388,8 @@ impl GracefulParts {
     }
 
     fn subscribed(&self) -> bool {
-        self.registry
+        self.requests
+            .registry
             .read()
             .expect("registry")
             .snapshot()
@@ -415,9 +410,7 @@ impl GracefulParts {
             framed,
             GracefulDisconnectCtx {
                 control_rx: &mut self.control_rx,
-                waiters: &mut self.waiters,
-                publish_waiters: &mut self.publish_waiters,
-                inflight: &mut self.inflight,
+                requests: &mut self.requests,
                 ping: None,
                 flush_budget,
                 command_rx: &mut self.command_rx,
@@ -425,8 +418,6 @@ impl GracefulParts {
                     max_qos: QoS::AtLeastOnce,
                     retain_available: true,
                 },
-                subscription_registry: &self.registry,
-                generation: Generation(1),
                 read_stop: &self.read_stop,
                 pending_acks: &self.pending_acks,
                 will_on_drop: None,
