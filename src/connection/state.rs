@@ -9,13 +9,6 @@ impl Generation {
     pub(crate) fn next(self) -> Self {
         Self(self.0.saturating_add(1))
     }
-
-    /// Returns whether `observed` matches the active generation.
-    ///
-    /// Frames, ACKs, and waiters from a stale generation are discarded.
-    pub(crate) fn accepts(self, observed: Self) -> bool {
-        self == observed
-    }
 }
 
 #[cfg(test)]

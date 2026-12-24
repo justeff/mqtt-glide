@@ -90,7 +90,7 @@ where
     // The window has room again, yet a publish still waits in the parked queue.
     let mut parts = GracefulParts::new(control_rx, nonzero!(1u16));
     let (reply, _reply_ticket) = publish_reply(true);
-    parts.publish_waiters.parked.push_back(PendingOutboundPublish {
+    parts.requests.publish_waiters.parked.push_back(PendingOutboundPublish {
         message: PublishMessage {
             topic: ByteString::from_static("t/parked"),
             payload: Bytes::from_static(b"x"),
@@ -233,13 +233,14 @@ async fn shutdown_waits_for_the_unsuback_of_an_unsubscribe_already_sent() {
     let (control_tx, control_rx) = mpsc::channel(8);
     let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
     parts
+        .requests
         .registry
         .write()
         .expect("registry")
         .upsert(vec![(ByteString::from_static("t/1"), SubscriptionOptions::default())]);
-    let packet_id = parts.inflight.alloc_subscribe().expect("alloc unsubscribe");
+    let packet_id = parts.requests.inflight.alloc_subscribe().expect("alloc unsubscribe");
     let (reply, reply_rx) = oneshot::channel();
-    parts.waiters.unsubscribe.insert(
+    parts.requests.waiters.unsubscribe.insert(
         packet_id,
         PendingUnsubscribe {
             reply,
@@ -260,7 +261,7 @@ async fn shutdown_waits_for_the_unsuback_of_an_unsubscribe_already_sent() {
                     status: vec![crate::codec::UnsubscribeAckReason::Success],
                 };
                 control_tx
-                    .send(ControlMessage::UnsubscribeAck { ack, generation: Generation(1) })
+                    .send(ControlMessage::UnsubscribeAck(ack))
                     .await
                     .expect("unsuback");
                 read_stop.cancelled().await;
@@ -296,7 +297,7 @@ async fn a_suback_met_while_draining_is_applied() {
     let outcome = parts.disconnect(&mut framed, Duration::from_secs(2), read_done).await;
     assert_eq!(outcome, WriteOutcome::Shutdown);
     assert!(parts.subscribed(), "the SUBACK was dropped");
-    assert!(!parts.inflight.subscribe_contains(packet_id));
+    assert!(!parts.requests.inflight.subscribe_contains(packet_id));
 }
 
 /// A PUBACK the read task queued just before it exited completes its publish instead of
@@ -305,25 +306,18 @@ async fn a_suback_met_while_draining_is_applied() {
 async fn a_puback_queued_by_the_exited_read_task_completes_its_publish() {
     let (control_tx, control_rx) = mpsc::channel(8);
     let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
-    let packet_id = parts.inflight.alloc_publish().expect("alloc publish");
+    let packet_id = parts.requests.inflight.alloc_publish().expect("alloc publish");
     let (reply, ticket) = publish_reply(true);
-    parts.publish_waiters.insert(packet_id, reply);
+    parts.requests.publish_waiters.insert(packet_id, reply);
     control_tx.try_send(publish_ack(packet_id)).expect("puback");
     let (mut framed, _peer) = duplex_framed_write();
-    let mut targets = io::AckTargets {
-        waiters: &mut parts.waiters,
-        publish_waiters: &mut parts.publish_waiters,
-        inflight: &mut parts.inflight,
-        subscription_registry: &parts.registry,
-        generation: Generation(1),
-    };
     let mut reason = DisconnectReason::NormalDisconnection;
 
     io::drain_inbound_publish_acks_until_read_done(
         &mut framed,
         &mut parts.control_rx,
         &parts.pending_acks,
-        &mut targets,
+        &mut parts.requests,
         None,
         FlushAbort::Graceful,
         &mut reason,
@@ -332,7 +326,7 @@ async fn a_puback_queued_by_the_exited_read_task_completes_its_publish() {
     .expect("drain");
     let mut reply = ticket.rx;
     assert!(matches!(reply.try_recv(), Ok(Ok(_))), "the PUBACK was dropped");
-    assert!(!parts.inflight.publish_contains(packet_id));
+    assert!(!parts.requests.inflight.publish_contains(packet_id));
     assert_eq!(reason, DisconnectReason::NormalDisconnection);
 }
 
@@ -343,30 +337,21 @@ async fn a_bad_suback_does_not_hold_back_the_pubacks_behind_it() {
     let (control_tx, control_rx) = mpsc::channel(8);
     let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
     let (subscribe_id, _) = parts.subscribe(false);
-    let publish_id = parts.inflight.alloc_publish().expect("alloc publish");
+    let publish_id = parts.requests.inflight.alloc_publish().expect("alloc publish");
     let (reply, ticket) = publish_reply(true);
-    parts.publish_waiters.insert(publish_id, reply);
-    let ControlMessage::SubscribeAck { mut ack, generation } = subscribe_ack(subscribe_id) else {
+    parts.requests.publish_waiters.insert(publish_id, reply);
+    let ControlMessage::SubscribeAck(mut ack) = subscribe_ack(subscribe_id) else {
         unreachable!()
     };
     ack.status.push(crate::codec::SubscribeAckReason::GrantedQos1);
-    control_tx
-        .try_send(ControlMessage::SubscribeAck { ack, generation })
-        .expect("suback");
+    control_tx.try_send(ControlMessage::SubscribeAck(ack)).expect("suback");
     control_tx.try_send(publish_ack(publish_id)).expect("puback");
 
-    let queued = apply_queued_acks(
-        &mut parts.control_rx,
-        &mut parts.waiters,
-        &mut parts.publish_waiters,
-        &mut parts.inflight,
-        &parts.registry,
-        Generation(1),
-    );
+    let queued = parts.requests.apply_queued(&mut parts.control_rx);
     assert!(queued.is_err(), "{queued:?}");
     let mut reply = ticket.rx;
     assert!(matches!(reply.try_recv(), Ok(Ok(_))), "the PUBACK was dropped");
-    assert!(!parts.inflight.publish_contains(publish_id));
+    assert!(!parts.requests.inflight.publish_contains(publish_id));
 }
 
 /// PUBACKs the read task handed over together each complete their publish.
@@ -377,36 +362,24 @@ async fn pubacks_handed_over_together_complete_each_publish() {
     let mut acks = Vec::new();
     let mut tickets = Vec::new();
     for _ in 0..3 {
-        let packet_id = parts.inflight.alloc_publish().expect("alloc publish");
+        let packet_id = parts.requests.inflight.alloc_publish().expect("alloc publish");
         let (reply, ticket) = publish_reply(true);
-        parts.publish_waiters.insert(packet_id, reply);
-        let ControlMessage::PublishAck { ack, .. } = publish_ack(packet_id) else {
+        parts.requests.publish_waiters.insert(packet_id, reply);
+        let ControlMessage::PublishAck(ack) = publish_ack(packet_id) else {
             unreachable!()
         };
         acks.push(ack);
         tickets.push(ticket);
     }
-    control_tx
-        .try_send(ControlMessage::PublishAcks {
-            acks,
-            generation: Generation(1),
-        })
-        .expect("pubacks");
+    control_tx.try_send(ControlMessage::PublishAcks(acks)).expect("pubacks");
     let (mut framed, _peer) = duplex_framed_write();
-    let mut targets = io::AckTargets {
-        waiters: &mut parts.waiters,
-        publish_waiters: &mut parts.publish_waiters,
-        inflight: &mut parts.inflight,
-        subscription_registry: &parts.registry,
-        generation: Generation(1),
-    };
     let mut reason = DisconnectReason::NormalDisconnection;
 
     io::drain_inbound_publish_acks_until_read_done(
         &mut framed,
         &mut parts.control_rx,
         &parts.pending_acks,
-        &mut targets,
+        &mut parts.requests,
         None,
         FlushAbort::Graceful,
         &mut reason,
@@ -420,17 +393,52 @@ async fn pubacks_handed_over_together_complete_each_publish() {
     assert_eq!(reason, DisconnectReason::NormalDisconnection);
 }
 
+/// More PUBACKs queued than one turn of the write loop takes: the rest stay for the next turn.
+#[tokio::test(start_paused = true)]
+async fn pubacks_beyond_one_turn_complete_their_publishes() {
+    let count = 2 * MAX_READY_DRAIN + 1;
+    let (control_tx, control_rx) = mpsc::channel(count);
+    let mut parts = GracefulParts::new(control_rx, NonZeroU16::MAX);
+    let mut tickets = Vec::new();
+    for _ in 0..count {
+        let packet_id = parts.requests.inflight.alloc_publish().expect("alloc publish");
+        let (reply, ticket) = publish_reply(true);
+        parts.requests.publish_waiters.insert(packet_id, reply);
+        control_tx.try_send(publish_ack(packet_id)).expect("puback");
+        tickets.push(ticket);
+    }
+    let (mut framed, _peer) = duplex_framed_write();
+
+    while let Ok(first) = parts.control_rx.try_recv() {
+        let mut ctx = ControlCtx {
+            framed: &mut framed,
+            control_rx: &mut parts.control_rx,
+            command_rx: &parts.command_rx,
+            requests: &mut parts.requests,
+            inbound_publish_ack_counter: None,
+            pending_acks: &parts.pending_acks,
+            flush_abort: FlushAbort::Graceful,
+        };
+        handle_control(&mut ctx, first).await.expect("handled");
+    }
+    let dropped = tickets
+        .into_iter()
+        .filter_map(|mut ticket| ticket.rx.try_recv().err())
+        .count();
+    assert_eq!(dropped, 0, "PUBACKs dropped");
+}
+
 /// When the shutdown budget runs out, a PUBACK already queued still completes its publish.
 #[tokio::test(start_paused = true)]
 async fn a_queued_puback_completes_its_publish_when_the_budget_runs_out() {
     let (control_tx, control_rx) = mpsc::channel(8);
     let mut parts = GracefulParts::new(control_rx, nonzero!(4u16));
-    let packet_id = parts.inflight.alloc_publish().expect("alloc publish");
+    let packet_id = parts.requests.inflight.alloc_publish().expect("alloc publish");
     let (reply, ticket) = publish_reply(true);
-    parts.publish_waiters.insert(packet_id, reply);
+    parts.requests.publish_waiters.insert(packet_id, reply);
     // A parked publish larger than the pipe, which nobody reads: its flush never ends.
     let (parked, _parked_ticket) = publish_reply(true);
-    parts.publish_waiters.parked.push_back(PendingOutboundPublish {
+    parts.requests.publish_waiters.parked.push_back(PendingOutboundPublish {
         message: PublishMessage {
             topic: ByteString::from_static("t/parked"),
             payload: Bytes::from(vec![0u8; 4 * DUPLEX_BUFFER]),
@@ -543,12 +551,12 @@ async fn shutdown_during_the_flush_before_a_protocol_disconnect_keeps_its_reason
     let (reply, _ticket) = publish_reply(true);
     harness
         .command_tx
-        .send(ClientCommand::Publish {
+        .send(ClientCommand::Publish(PendingOutboundPublish {
             message: filling,
             qos: QoS::AtMostOnce,
             retain: false,
             reply,
-        })
+        }))
         .await
         .expect("publish");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -646,12 +654,12 @@ async fn shutdown_during_the_flush_before_an_auth_still_sends_it() {
     let (reply, _ticket) = publish_reply(true);
     harness
         .command_tx
-        .send(ClientCommand::Publish {
+        .send(ClientCommand::Publish(PendingOutboundPublish {
             message: pipe_filling_publish(),
             qos: QoS::AtMostOnce,
             retain: false,
             reply,
-        })
+        }))
         .await
         .expect("publish");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -691,12 +699,12 @@ async fn an_auth_the_drain_has_not_sent_yet_is_not_counted_as_written() {
     let (reply, _ticket) = publish_reply(true);
     harness
         .command_tx
-        .send(ClientCommand::Publish {
+        .send(ClientCommand::Publish(PendingOutboundPublish {
             message: pipe_filling_publish(),
             qos: QoS::AtMostOnce,
             retain: false,
             reply,
-        })
+        }))
         .await
         .expect("publish");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -742,12 +750,12 @@ async fn shutdown_during_a_subscribe_flush_waits_for_its_suback() {
     let (reply, _ticket) = publish_reply(true);
     harness
         .command_tx
-        .send(ClientCommand::Publish {
+        .send(ClientCommand::Publish(PendingOutboundPublish {
             message: pipe_filling_publish(),
             qos: QoS::AtMostOnce,
             retain: false,
             reply,
-        })
+        }))
         .await
         .expect("publish");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -866,12 +874,12 @@ async fn a_qos2_refusal_survives_a_shutdown_that_cuts_its_flush_short() {
     let (reply, _ticket) = publish_reply(true);
     harness
         .command_tx
-        .send(ClientCommand::Publish {
+        .send(ClientCommand::Publish(PendingOutboundPublish {
             message: pipe_filling_publish(),
             qos: QoS::AtMostOnce,
             retain: false,
             reply,
-        })
+        }))
         .await
         .expect("publish");
     tokio::time::sleep(Duration::from_millis(50)).await;

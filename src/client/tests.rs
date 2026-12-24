@@ -16,7 +16,7 @@ use crate::connection::test_support::{
     NoReconnect, accept_connect_send_connack, accept_connect_send_connack_with, await_connected, spawn_broker_once,
     spawn_mock_broker, static_test_credentials,
 };
-use crate::connection::{COMMAND_CHANNEL_CAPACITY, ControlMessage, Generation, NoopLifecycle};
+use crate::connection::{COMMAND_CHANNEL_CAPACITY, NoopLifecycle};
 use crate::options::ConnectOptions;
 use crate::test_util::{
     options_for, puback, puback_with, qos_id_payload, recorded_at_least, spawn_puback_broker, start, start_with,
@@ -213,57 +213,6 @@ async fn connect_test_client(
     let options = client_options(port);
     let (tx, _rx) = flume::bounded::<InboundMessage>(4);
     connect(options, static_test_credentials(), NoReconnect, tx, NoopLifecycle).expect("connect wiring")
-}
-
-/// [`connect_test_client`], then spawns `run()` and waits for the live connection generation.
-async fn connect_with_live_generation(
-    port: u16,
-) -> (
-    MqttClient,
-    tokio::task::JoinHandle<Result<(), ConnectionOutcome>>,
-    mpsc::Sender<ControlMessage>,
-    Generation,
-) {
-    let (client, connection, mut phase) = connect_test_client(port).await;
-    let control = connection.control_sender();
-    let run = tokio::spawn(connection.run());
-
-    await_connected(&mut phase).await;
-    let live_generation = match &*phase.borrow() {
-        SessionPhase::Connected { generation, .. } => Generation(*generation),
-        other => panic!("expected Connected, got {other:?}"),
-    };
-    assert!(
-        live_generation.0 >= 1,
-        "successful connect must bump the connection generation"
-    );
-
-    (client, run, control, live_generation)
-}
-
-/// Live Connection path: a stale-generation ack must not complete the waiter, but the same
-/// ack tagged with the live generation must.
-async fn assert_stale_generation_then_live_completes<T>(
-    control: &mpsc::Sender<ControlMessage>,
-    mut reply_rx: oneshot::Receiver<Result<T, ClientError>>,
-    stale_message: ControlMessage,
-    live_message: ControlMessage,
-) {
-    control
-        .send(stale_message)
-        .await
-        .expect("inject stale-generation ack on real control path");
-    assert!(
-        timeout(Duration::from_millis(100), &mut reply_rx).await.is_err(),
-        "ack from a prior Connection generation must not complete the live waiter"
-    );
-
-    control.send(live_message).await.expect("inject current-generation ack");
-    let completed = timeout(Duration::from_secs(2), reply_rx)
-        .await
-        .expect("current-generation ack must complete the waiter")
-        .expect("oneshot open");
-    assert!(completed.is_ok());
 }
 
 /// CONNACK, then SUBACK/UNSUBACK with mixed per-filter reason codes echoing the request packet id.
@@ -1011,118 +960,6 @@ async fn duplicate_ack_after_completion_is_harmless(#[case] kind: AckKind) {
                 .send(Publish::new("t/dup2", "twice").qos(QoS::AtLeastOnce))
                 .await
                 .expect("packet id must be reusable after completion despite duplicate PUBACK");
-        }
-    }
-
-    client.shutdown().await;
-    let _ = run.await;
-}
-
-/// Live Connection path: an ack tagged with a prior generation must not complete a waiter
-/// bound to the write task's current generation.
-#[rstest]
-#[case::subscribe(AckKind::Subscribe)]
-#[case::unsubscribe(AckKind::Unsubscribe)]
-#[case::publish(AckKind::Publish)]
-#[tokio::test]
-async fn stale_generation_ack_does_not_complete_live_waiter(#[case] kind: AckKind) {
-    let (port, observed) = spawn_puback_broker(NonZeroU16::new(8).expect("nz"), qos_id_payload).await;
-    let (client, run, control, live_generation) = connect_with_live_generation(port).await;
-    // Commands are handled in order: once a QoS 0 PUBLISH queued after the insert is on the
-    // wire, the waiter is registered, so the stale ack below meets a live waiter.
-    let waiter_registered = || async {
-        client.publish("t/sync", "after-insert").await.expect("QoS 0 marker");
-        recorded_at_least(&observed, 1).await;
-    };
-
-    let packet_id = NonZeroU16::new(42).expect("nz");
-    let stale = Generation(live_generation.0.saturating_sub(1));
-    assert_ne!(stale, live_generation);
-
-    match kind {
-        AckKind::Subscribe => {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            client
-                .try_insert_subscribe_waiter(packet_id, reply_tx)
-                .expect("insert subscribe waiter on live write task");
-            waiter_registered().await;
-
-            let ack = SubscribeAck {
-                packet_id,
-                properties: Vec::new(),
-                reason_string: None,
-                status: vec![SubscribeAckReason::GrantedQos1],
-            };
-            assert_stale_generation_then_live_completes(
-                &control,
-                reply_rx,
-                ControlMessage::SubscribeAck {
-                    ack: ack.clone(),
-                    generation: stale,
-                },
-                ControlMessage::SubscribeAck {
-                    ack,
-                    generation: live_generation,
-                },
-            )
-            .await;
-        }
-        AckKind::Unsubscribe => {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            client
-                .try_insert_unsubscribe_waiter(packet_id, reply_tx)
-                .expect("insert unsubscribe waiter on live write task");
-            waiter_registered().await;
-
-            let ack = UnsubscribeAck {
-                packet_id,
-                properties: Vec::new(),
-                reason_string: None,
-                status: vec![UnsubscribeAckReason::Success],
-            };
-            assert_stale_generation_then_live_completes(
-                &control,
-                reply_rx,
-                ControlMessage::UnsubscribeAck {
-                    ack: ack.clone(),
-                    generation: stale,
-                },
-                ControlMessage::UnsubscribeAck {
-                    ack,
-                    generation: live_generation,
-                },
-            )
-            .await;
-        }
-        AckKind::Publish => {
-            use crate::codec::PublishAckReason;
-
-            let (reply, ticket) = publish_reply(true);
-            let reply_rx = ticket.rx;
-            client
-                .try_insert_publish_waiter(packet_id, reply)
-                .expect("insert publish waiter on live write task");
-            waiter_registered().await;
-
-            let ack = PublishAck {
-                packet_id,
-                reason_code: PublishAckReason::Success,
-                properties: Vec::new(),
-                reason_string: None,
-            };
-            assert_stale_generation_then_live_completes(
-                &control,
-                reply_rx,
-                ControlMessage::PublishAck {
-                    ack: ack.clone(),
-                    generation: stale,
-                },
-                ControlMessage::PublishAck {
-                    ack,
-                    generation: live_generation,
-                },
-            )
-            .await;
         }
     }
 
