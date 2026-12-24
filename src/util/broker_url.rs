@@ -62,8 +62,11 @@ pub enum BrokerUrlError {
     #[error("proxy URL user name must be UTF-8 without ':'")]
     InvalidProxyCredentials,
     /// A `ws://` / `wss://` path with characters an HTTP request target cannot carry
-    /// (whitespace, control characters, non-ASCII) or a `#fragment`; percent-encode them.
-    #[error("WebSocket path must be ASCII without spaces, control characters or a fragment")]
+    /// (whitespace, control characters, non-ASCII, `<`, `>`, a backtick before the query, `"` in
+    /// it) or a `#fragment`; percent-encode them.
+    #[error(
+        "WebSocket path must be ASCII without spaces, control characters, '<', '>', a '`' before or a '\"' in the query, or a fragment"
+    )]
     InvalidWebSocketPath,
     /// A `scheme://` other than `mqtt`, `mqtts`, `ssl`, `ws` or `wss`.
     #[error("mqtt broker URL scheme must be mqtt://, mqtts://, ssl://, ws:// or wss://")]
@@ -119,7 +122,13 @@ impl BrokerUrl {
         };
         // Checked here, not on every connect: a path the HTTP request cannot carry failed each
         // attempt after TCP (and TLS) were already up, and a fragment was dropped unsaid.
-        if path.bytes().any(|byte| !byte.is_ascii_graphic() || byte == b'#') {
+        let query_at = path.find('?').unwrap_or(path.len());
+        if path.bytes().enumerate().any(|(at, byte)| match byte {
+            b'#' | b'<' | b'>' => true,
+            b'`' => at < query_at,
+            b'"' => at > query_at,
+            _ => !byte.is_ascii_graphic(),
+        }) {
             return Err(BrokerUrlError::InvalidWebSocketPath);
         }
         let default_port = if use_tls { DEFAULT_WSS_PORT } else { DEFAULT_WS_PORT };
@@ -359,8 +368,28 @@ mod tests {
     #[case::fragment("ws://h/mqtt#frag")]
     #[case::non_ascii("ws://h/m\u{e4}tt")]
     #[case::control("ws://h/a\tb")]
+    #[case::angle_brackets("ws://h/<tenant>")]
+    #[case::backtick("ws://h/a`b")]
+    #[case::quote_in_the_query("ws://h/a?b\"c")]
     fn websocket_paths_must_fit_a_request_target(#[case] input: &str) {
         assert_eq!(BrokerUrl::parse(input), Err(BrokerUrlError::InvalidWebSocketPath));
+    }
+
+    /// Nothing the HTTP layer takes is refused, but for a fragment, which it drops unsaid.
+    #[cfg(feature = "websocket")]
+    #[test]
+    fn websocket_paths_are_checked_like_the_http_layer_does() {
+        use tokio_tungstenite::tungstenite::http::uri::PathAndQuery;
+
+        for byte in (0..=0x7f_u8).filter(|byte| *byte != b'#') {
+            for target in [format!("/a{}b", char::from(byte)), format!("/a?b{}c", char::from(byte))] {
+                assert_eq!(
+                    BrokerUrl::parse(&format!("ws://h{target}")).is_ok(),
+                    PathAndQuery::try_from(target.as_str()).is_ok(),
+                    "{target:?}"
+                );
+            }
+        }
     }
 
     #[cfg(not(feature = "websocket"))]

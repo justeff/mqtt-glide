@@ -143,10 +143,14 @@ impl TcpKeepalive {
         }
     }
 
-    /// How long until a dead path ends the connection: `idle + interval × retries`.
+    /// How long until a dead path ends the connection: `idle + interval × retries`, at most
+    /// what `TCP_USER_TIMEOUT` takes (almost 25 days).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn give_up_after(&self) -> Duration {
-        self.idle.saturating_add(self.interval.saturating_mul(self.retries))
+        const MAX: Duration = Duration::from_millis(i32::MAX as u64);
+        self.idle
+            .saturating_add(self.interval.saturating_mul(self.retries))
+            .min(MAX)
     }
 }
 
@@ -570,6 +574,16 @@ impl ConnectOptions {
 mod tests {
     use super::*;
     use crate::QoS;
+
+    /// The longest valid probing still fits the kernel's signed 32-bit milliseconds.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn the_longest_keepalive_fits_the_user_timeout() {
+        let longest = Duration::from_secs(32_767);
+        let keepalive = TcpKeepalive::new(longest, longest, 127);
+        assert_eq!(keepalive.invalid_reason(), None);
+        assert!(i32::try_from(keepalive.give_up_after().as_millis()).is_ok());
+    }
 
     /// [`ConnectOptions::new`] applies every documented default.
     #[test]

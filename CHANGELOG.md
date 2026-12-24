@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A QoS 1 request returns a response that arrived even when its PUBACK did not
 - `Debug` of `BrokerUrl`, `ConnectOptions` and `WillMessage` leaves out a WebSocket URL's query, which can hold a token, and the Will payload
 - An `Authenticator` step that runs into `connect_timeout` ends the attempt with DISCONNECT 0x80 instead of a bare close
+- Settings that failed every connect: `BrokerUrl::parse` refuses a WebSocket path HTTP cannot carry, and a `TcpKeepalive` of more than 25 days works on Linux
 
 ## [0.6.0] - 2026-12-12
 
