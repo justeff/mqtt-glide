@@ -5,7 +5,6 @@
 //! # Errors
 //! Decode rejects unknown Reason Codes and trailing bytes after the ack body (§2.1.4).
 
-use std::convert::TryFrom;
 use std::num::NonZeroU16;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -42,48 +41,44 @@ pub(crate) fn encode_publish_ack(
 /// Packet Identifier (2) + Reason Code (1).
 const HEADER_LEN: u32 = 2 + 1;
 
-/// PUBACK / PUBREC body (§3.4 / §3.5).
+/// Body of PUBACK, PUBREC, PUBREL and PUBCOMP (§3.4 to §3.7), which differ in their Reason Codes.
 #[derive(Debug, PartialEq, Eq, Clone)]
-pub struct PublishAck {
+pub struct PacketIdAck<R> {
     /// Packet Identifier (§2.2.1).
     pub packet_id: NonZeroU16,
-    pub reason_code: PublishAckReason,
+    pub reason_code: R,
     pub properties: UserProperties,
     pub reason_string: Option<ByteString>,
 }
+
+/// PUBACK / PUBREC body (§3.4 / §3.5).
+pub type PublishAck = PacketIdAck<PublishAckReason>;
 
 /// PUBREL / PUBCOMP body (§3.6 / §3.7).
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub struct PubRelComp {
-    /// Packet Identifier (§2.2.1).
-    pub packet_id: NonZeroU16,
-    pub reason_code: PubRelCompReason,
-    pub properties: UserProperties,
-    pub reason_string: Option<ByteString>,
-}
+pub type PubRelComp = PacketIdAck<PubRelCompReason>;
 
-/// PUBACK / PUBREC Reason Codes (§3.4.2.1 / §3.5.2.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum PublishAckReason {
-    /// The message is accepted.
-    Success = 0,
-    /// The message is accepted, but no subscriber matches it.
-    NoMatchingSubscribers = 16,
-    /// The broker refuses the message without saying why.
-    UnspecifiedError = 128,
-    /// The broker refuses the message for a reason of its own.
-    ImplementationSpecificError = 131,
-    /// The client may not publish to this topic.
-    NotAuthorized = 135,
-    /// The broker does not accept the Topic Name.
-    TopicNameInvalid = 144,
-    /// The Packet Identifier is already in use.
-    PacketIdentifierInUse = 145,
-    /// An administrative quota is exceeded.
-    QuotaExceeded = 151,
-    /// The payload does not match its Payload Format Indicator.
-    PayloadFormatInvalid = 153,
+wire_codes! {
+    /// PUBACK / PUBREC Reason Codes (§3.4.2.1 / §3.5.2.1).
+    pub enum PublishAckReason {
+        /// The message is accepted.
+        Success = 0,
+        /// The message is accepted, but no subscriber matches it.
+        NoMatchingSubscribers = 16,
+        /// The broker refuses the message without saying why.
+        UnspecifiedError = 128,
+        /// The broker refuses the message for a reason of its own.
+        ImplementationSpecificError = 131,
+        /// The client may not publish to this topic.
+        NotAuthorized = 135,
+        /// The broker does not accept the Topic Name.
+        TopicNameInvalid = 144,
+        /// The Packet Identifier is already in use.
+        PacketIdentifierInUse = 145,
+        /// An administrative quota is exceeded.
+        QuotaExceeded = 151,
+        /// The payload does not match its Payload Format Indicator.
+        PayloadFormatInvalid = 153,
+    }
 }
 
 impl PublishAckReason {
@@ -95,61 +90,42 @@ impl PublishAckReason {
     }
 }
 
-impl TryFrom<u8> for PublishAckReason {
-    type Error = UnknownCode;
-
-    fn try_from(v: u8) -> Result<Self, Self::Error> {
-        match v {
-            0 => Ok(Self::Success),
-            16 => Ok(Self::NoMatchingSubscribers),
-            128 => Ok(Self::UnspecifiedError),
-            131 => Ok(Self::ImplementationSpecificError),
-            135 => Ok(Self::NotAuthorized),
-            144 => Ok(Self::TopicNameInvalid),
-            145 => Ok(Self::PacketIdentifierInUse),
-            151 => Ok(Self::QuotaExceeded),
-            153 => Ok(Self::PayloadFormatInvalid),
-            _ => Err(UnknownCode(v)),
-        }
+wire_codes! {
+    /// PUBREL / PUBCOMP Reason Codes (§3.6.2.1 / §3.7.2.1).
+    pub enum PubRelCompReason {
+        Success = 0,
+        PacketIdNotFound = 146,
     }
 }
 
-impl From<PublishAckReason> for u8 {
-    fn from(v: PublishAckReason) -> Self {
-        v as u8
+/// The Reason Code of one of the four acknowledgements.
+pub trait AckReason: Copy + PartialEq + Into<u8> {
+    /// 0x00: may be left out on the wire.
+    const SUCCESS: Self;
+
+    fn decode(code: u8) -> Result<Self, DecodeError>;
+}
+
+impl AckReason for PublishAckReason {
+    const SUCCESS: Self = Self::Success;
+
+    fn decode(code: u8) -> Result<Self, DecodeError> {
+        super::lenient_failure_code("PUBACK", code, Self::UnspecifiedError)
     }
 }
 
-/// PUBREL / PUBCOMP Reason Codes (§3.6.2.1 / §3.7.2.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum PubRelCompReason {
-    Success = 0,
-    PacketIdNotFound = 146,
-}
+impl AckReason for PubRelCompReason {
+    const SUCCESS: Self = Self::Success;
 
-impl TryFrom<u8> for PubRelCompReason {
-    type Error = UnknownCode;
-
-    fn try_from(v: u8) -> Result<Self, Self::Error> {
-        match v {
-            0 => Ok(Self::Success),
-            146 => Ok(Self::PacketIdNotFound),
-            _ => Err(UnknownCode(v)),
-        }
+    fn decode(code: u8) -> Result<Self, DecodeError> {
+        Ok(code.try_into()?)
     }
 }
 
-impl From<PubRelCompReason> for u8 {
-    fn from(v: PubRelCompReason) -> Self {
-        v as u8
-    }
-}
-
-impl PublishAck {
+impl<R: AckReason> PacketIdAck<R> {
     #[inline]
     fn is_minimal_success(&self) -> bool {
-        self.reason_code == PublishAckReason::Success && self.properties.is_empty() && self.reason_string.is_none()
+        self.reason_code == R::SUCCESS && !self.has_ack_properties()
     }
 
     #[inline]
@@ -157,139 +133,37 @@ impl PublishAck {
         !self.properties.is_empty() || self.reason_string.is_some()
     }
 
+    /// Reason Code and properties may both be left out, or only the properties (§3.4.2.1).
     pub(crate) fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
-        let packet_id = NonZeroU16::decode(src)?; // §2.2.1 — Packet Identifier must be non-zero
-        if !src.has_remaining() {
-            return Ok(Self {
-                packet_id,
-                ..Default::default()
-            });
+        let mut ack = Self {
+            packet_id: NonZeroU16::decode(src)?, // §2.2.1: must be non-zero
+            ..Self::default()
+        };
+        if src.has_remaining() {
+            ack.reason_code = R::decode(src.get_u8())?;
         }
-
-        let reason_code = super::lenient_failure_code("PUBACK", src.get_u8(), PublishAckReason::UnspecifiedError)?;
-        if !src.has_remaining() {
-            return Ok(Self {
-                packet_id,
-                reason_code,
-                ..Default::default()
-            });
+        if src.has_remaining() {
+            (ack.properties, ack.reason_string) = ack_props::decode(src)?;
+            // No payload after properties (§2.1.4).
+            ensure!(src.is_empty(), DecodeError::InvalidLength);
         }
-
-        let (properties, reason_string) = ack_props::decode(src)?;
-        // No payload after properties (§2.1.4).
-        ensure!(src.is_empty(), DecodeError::InvalidLength);
-        Ok(Self {
-            packet_id,
-            reason_code,
-            properties,
-            reason_string,
-        })
+        Ok(ack)
     }
 }
 
-impl Default for PublishAck {
+impl<R: AckReason> Default for PacketIdAck<R> {
     fn default() -> Self {
         Self {
             packet_id: NonZeroU16::MIN,
-            reason_code: PublishAckReason::Success,
+            reason_code: R::SUCCESS,
             properties: UserProperties::default(),
             reason_string: None,
         }
     }
 }
 
-impl PubRelComp {
-    #[inline]
-    fn is_minimal_success(&self) -> bool {
-        self.reason_code == PubRelCompReason::Success && self.properties.is_empty() && self.reason_string.is_none()
-    }
-
-    #[inline]
-    fn has_ack_properties(&self) -> bool {
-        !self.properties.is_empty() || self.reason_string.is_some()
-    }
-
-    pub(crate) fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
-        let packet_id = NonZeroU16::decode(src)?; // §2.2.1 — Packet Identifier must be non-zero
-        if !src.has_remaining() {
-            return Ok(Self {
-                packet_id,
-                ..Default::default()
-            });
-        }
-
-        let reason_code = src.get_u8().try_into()?;
-        if !src.has_remaining() {
-            return Ok(Self {
-                packet_id,
-                reason_code,
-                ..Default::default()
-            });
-        }
-
-        let (properties, reason_string) = ack_props::decode(src)?;
-        // No payload after properties (§2.1.4).
-        ensure!(src.is_empty(), DecodeError::InvalidLength);
-        Ok(Self {
-            packet_id,
-            reason_code,
-            properties,
-            reason_string,
-        })
-    }
-}
-
-impl Default for PubRelComp {
-    fn default() -> Self {
-        Self {
-            packet_id: NonZeroU16::MIN,
-            reason_code: PubRelCompReason::Success,
-            properties: UserProperties::default(),
-            reason_string: None,
-        }
-    }
-}
-
-impl WireBodyEncode for PublishAck {
+impl<R: AckReason> WireBodyEncode for PacketIdAck<R> {
     fn encoded_body_len(&self, max_out: u32) -> Result<usize, EncodeError> {
-        if self.is_minimal_success() {
-            return Ok(2);
-        }
-        if !self.has_ack_properties() {
-            return Ok(HEADER_LEN as usize);
-        }
-        // What remains after Packet Identifier + Reason Code; the property block reserves its
-        // own Property Length out of that.
-        let prop_len = ack_props::encoded_size(
-            &self.properties,
-            &self.reason_string,
-            reduce_limit(max_out, HEADER_LEN as usize),
-        );
-        Ok(HEADER_LEN as usize + prop_len)
-    }
-
-    fn encode_body(&self, buf: &mut BytesMut, max_out: u32) -> Result<(), EncodeError> {
-        self.packet_id.get().encode(buf)?;
-        if self.is_minimal_success() {
-            return Ok(());
-        }
-        buf.put_u8(self.reason_code.into());
-        if !self.has_ack_properties() {
-            return Ok(());
-        }
-        ack_props::encode(
-            &self.properties,
-            &self.reason_string,
-            buf,
-            reduce_limit(max_out, HEADER_LEN as usize),
-        )?;
-        Ok(())
-    }
-}
-
-impl WireBodyEncode for PubRelComp {
-    fn encoded_body_len(&self, max_out: u32) -> Result<usize, EncodeError> {
-        // Packet Identifier + Reason Code.
         if self.is_minimal_success() {
             return Ok(2);
         }

@@ -8,26 +8,12 @@
 use std::{num::NonZeroU16, num::NonZeroU32};
 
 use bytes::{Buf, Bytes};
-use bytestring::ByteString;
 
 use crate::codec::error::DecodeError;
 use crate::codec::publish::{Properties, PublishMessage, PublishPacket, PublishPacketMeta, PublishProperties};
 use crate::codec::types::QoS;
 use crate::codec::utils::{self, Decode, Property};
-use crate::codec::v5::{UserProperties, UserProperty, property_type as pt};
-
-/// MQTT v5 PUBLISH wire properties (includes Topic Alias on the wire).
-#[derive(Debug, PartialEq, Eq, Clone, Default)]
-pub(crate) struct PublishWireProperties {
-    pub topic_alias: Option<NonZeroU16>,
-    pub correlation_data: Option<Bytes>,
-    pub message_expiry_interval: Option<u32>,
-    pub content_type: Option<ByteString>,
-    pub user_properties: UserProperties,
-    pub payload_format_indicator: bool,
-    pub response_topic: Option<ByteString>,
-    pub subscription_ids: Vec<NonZeroU32>,
-}
+use crate::codec::v5::{UserProperty, property_type as pt};
 
 impl PublishPacket {
     /// Decode a PUBLISH packet body (variable header + properties + payload).
@@ -51,28 +37,12 @@ impl PublishPacket {
             Some(NonZeroU16::decode(&mut src)?)
         };
 
-        let properties = parse_publish_properties(&mut src)?;
-        let wire_topic_alias = properties.as_ref().and_then(|p| p.topic_alias);
+        let (properties, wire_topic_alias, subscription_ids) = parse_publish_properties(&mut src)?;
         if topic.is_empty() && wire_topic_alias.is_none() {
             // Protocol Error if Topic Name is zero length and there is no Topic Alias (§3.3.2.1).
             return Err(DecodeError::ProtocolViolation("empty topic without topic alias"));
         }
         let payload = src;
-        let (properties, subscription_ids) = match properties {
-            None => (Properties::default(), Vec::new()),
-            Some(props) => (
-                PublishProperties {
-                    correlation_data: props.correlation_data,
-                    message_expiry_interval: props.message_expiry_interval,
-                    content_type: props.content_type,
-                    user_properties: props.user_properties,
-                    payload_format_indicator: props.payload_format_indicator,
-                    response_topic: props.response_topic,
-                }
-                .into(),
-                props.subscription_ids,
-            ),
-        };
 
         Ok(PublishPacket {
             message: PublishMessage {
@@ -115,13 +85,13 @@ fn properties_fit(bytes: &[u8]) -> bool {
     )
 }
 
-/// Parses the PUBLISH property block. Property Length `0` (common ingress case) returns
-/// [`None`] without allocating property locals or empty vectors.
-fn parse_publish_properties(src: &mut Bytes) -> Result<Option<PublishWireProperties>, DecodeError> {
+/// Parses the PUBLISH property block into the transferable properties, the Topic Alias and the
+/// Subscription Identifiers. Property Length `0` (common ingress case) allocates nothing.
+fn parse_publish_properties(src: &mut Bytes) -> Result<(Properties, Option<NonZeroU16>, Vec<NonZeroU32>), DecodeError> {
     // Minimal encoding of length 0 is a single `0x00` byte ([MQTT-1.5.5-1]).
     if src.first() == Some(&0) {
         src.advance(1);
-        return Ok(None);
+        return Ok((Properties::default(), None, Vec::new()));
     }
 
     let prop_src = &mut utils::take_properties(src)?;
@@ -132,7 +102,7 @@ fn parse_publish_properties(src: &mut Bytes) -> Result<Option<PublishWirePropert
     let mut correlation_data = None;
     let mut response_topic = None;
     let mut payload_format_indicator = None;
-    let mut user_props = Vec::new();
+    let mut user_properties = Vec::new();
     let mut subscription_ids = Vec::new();
 
     while prop_src.has_remaining() {
@@ -153,33 +123,29 @@ fn parse_publish_properties(src: &mut Bytes) -> Result<Option<PublishWirePropert
                 }
             }
             pt::TOPIC_ALIAS => {
-                let mut alias: Option<u16> = None;
-                alias.read_value(prop_src)?;
-                ensure!(
-                    topic_alias.is_none(),
-                    DecodeError::ProtocolViolation("property included more than once")
-                );
-                topic_alias = Some(NonZeroU16::new(alias.unwrap_or(0)).ok_or(DecodeError::TopicAliasInvalid)?);
+                utils::ensure_unset(&topic_alias)?;
+                topic_alias = Some(NonZeroU16::new(u16::decode(prop_src)?).ok_or(DecodeError::TopicAliasInvalid)?);
             }
-            pt::USER => user_props.push(UserProperty::decode(prop_src)?),
+            pt::USER => user_properties.push(UserProperty::decode(prop_src)?),
             _ => return Err(DecodeError::MalformedPacket("unknown PUBLISH property")),
         }
     }
 
-    Ok(Some(PublishWireProperties {
-        message_expiry_interval,
-        topic_alias,
-        content_type,
+    let properties = PublishProperties {
         correlation_data,
-        subscription_ids,
-        response_topic,
+        message_expiry_interval,
+        content_type,
+        user_properties,
         payload_format_indicator: payload_format_indicator.unwrap_or(false),
-        user_properties: user_props,
-    }))
+        response_topic,
+    };
+    Ok((properties.into(), topic_alias, subscription_ids))
 }
 
 #[cfg(test)]
 mod tests {
+    use bytestring::ByteString;
+
     use super::*;
     use crate::codec::v5::{DisconnectReason, ToReasonCode};
     use bytes::{BufMut, BytesMut};

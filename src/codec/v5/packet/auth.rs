@@ -6,15 +6,12 @@
 //! Decode rejects unknown Reason Codes, Continue/Re-authenticate without Authentication
 //! Method (§3.15.2.2.2), and trailing bytes after the properties (§2.1.4).
 
-use std::convert::TryFrom;
-
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use bytestring::ByteString;
 
 use crate::codec::error::{DecodeError, EncodeError, UnknownCode};
 use crate::codec::properties::{
-    encode_opt_props, encode_property, encoded_property_size, encoded_size_opt_props, reduce_limit, var_int_len,
-    var_int_len_from_size,
+    body_len_with_opt_props, encode_opt_props, encode_property, encoded_property_size, var_int_len_from_size,
 };
 use crate::codec::utils::{self, Decode, Property};
 use crate::codec::v5::body_encode::WireBodyEncode;
@@ -30,42 +27,19 @@ pub struct Auth {
     pub user_properties: UserProperties,
 }
 
-/// AUTH Reason Codes (§3.15.2.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum AuthReasonCode {
-    Success = 0,
-    ContinueAuth = 24,
-    ReAuth = 25,
-}
-
-impl TryFrom<u8> for AuthReasonCode {
-    type Error = UnknownCode;
-
-    fn try_from(v: u8) -> Result<Self, Self::Error> {
-        match v {
-            0 => Ok(Self::Success),
-            24 => Ok(Self::ContinueAuth),
-            25 => Ok(Self::ReAuth),
-            _ => Err(UnknownCode(v)),
-        }
-    }
-}
-
-impl From<AuthReasonCode> for u8 {
-    fn from(v: AuthReasonCode) -> Self {
-        v as u8
+wire_codes! {
+    /// AUTH Reason Codes (§3.15.2.1).
+    pub enum AuthReasonCode {
+        Success = 0,
+        ContinueAuth = 24,
+        ReAuth = 25,
     }
 }
 
 impl Auth {
     #[inline]
     fn is_minimal_success(&self) -> bool {
-        self.reason_code == AuthReasonCode::Success
-            && self.auth_method.is_none()
-            && self.auth_data.is_none()
-            && self.reason_string.is_none()
-            && self.user_properties.is_empty()
+        *self == Self::default()
     }
 
     pub(crate) fn decode(src: &mut Bytes) -> Result<Self, DecodeError> {
@@ -118,15 +92,14 @@ impl WireBodyEncode for Auth {
         }
         const HEADER_LEN: usize = 1; // Reason Code (§3.15.2.1)
 
-        let mut prop_len = encoded_property_size(&self.auth_method) + encoded_property_size(&self.auth_data);
-        // Reason String / User Properties trimmed to fit; reserve ≤4 bytes for Property Length varint.
-        let diag_len = encoded_size_opt_props(
+        let prop_len = encoded_property_size(&self.auth_method) + encoded_property_size(&self.auth_data);
+        Ok(body_len_with_opt_props(
+            HEADER_LEN,
+            prop_len,
             &self.user_properties,
             &self.reason_string,
-            reduce_limit(max_out, prop_len + HEADER_LEN + 4),
-        );
-        prop_len += diag_len;
-        Ok(HEADER_LEN + var_int_len(prop_len) as usize + prop_len)
+            max_out,
+        ))
     }
 
     fn encode_body(&self, buf: &mut BytesMut, max_out: u32) -> Result<(), EncodeError> {

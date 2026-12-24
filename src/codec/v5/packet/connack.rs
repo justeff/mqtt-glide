@@ -13,8 +13,8 @@ use bytestring::ByteString;
 
 use crate::codec::error::{DecodeError, EncodeError, UnknownCode};
 use crate::codec::properties::{
-    encode_opt_props, encode_property, encode_property_default, encoded_property_size, encoded_property_size_default,
-    encoded_size_opt_props, reduce_limit, var_int_len, var_int_len_from_size,
+    body_len_with_opt_props, encode_opt_props, encode_property, encode_property_default, encoded_property_size,
+    encoded_property_size_default, var_int_len_from_size,
 };
 use crate::codec::types::{ConnectAckFlags, QoS};
 use crate::codec::utils::{self, Decode, Property};
@@ -357,7 +357,7 @@ impl WireBodyEncode for ConnectAck {
         // Acknowledge Flags + Reason Code (§3.2.2).
         const HEADER_LEN: usize = 2;
 
-        let mut prop_len = encoded_property_size(&self.session_expiry_interval)
+        let prop_len = encoded_property_size(&self.session_expiry_interval)
             + encoded_property_size_default(&self.receive_max, RECEIVE_MAX_DEFAULT)
             + if self.max_qos < QoS::ExactlyOnce { 1 + 1 } else { 0 }
             + encoded_property_size(&self.max_packet_size)
@@ -373,14 +373,13 @@ impl WireBodyEncode for ConnectAck {
             + encoded_property_size(&self.auth_data)
             + encoded_property_size_default(&self.topic_alias_max, 0);
 
-        // Reason String / User Properties trimmed to fit; reserve ≤4 bytes for Property Length varint.
-        let diag_len = encoded_size_opt_props(
+        Ok(body_len_with_opt_props(
+            HEADER_LEN,
+            prop_len,
             &self.user_properties,
             &self.reason_string,
-            reduce_limit(max_out, HEADER_LEN + 4 + prop_len),
-        );
-        prop_len += diag_len;
-        Ok(HEADER_LEN + var_int_len(prop_len) as usize + prop_len)
+            max_out,
+        ))
     }
 
     fn encode_body(&self, buf: &mut BytesMut, max_out: u32) -> Result<(), EncodeError> {

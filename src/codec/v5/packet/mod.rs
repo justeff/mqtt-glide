@@ -6,6 +6,36 @@
 use crate::codec::publish::PublishPacket;
 use crate::codec::types::packet_type;
 
+/// Defines a one-byte code enum with its conversions from and to `u8`; a byte outside the list
+/// is an [`UnknownCode`].
+macro_rules! wire_codes {
+    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$doc:meta])* $variant:ident = $code:literal,)+ }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum $name {
+            $($(#[$doc])* $variant = $code,)+
+        }
+
+        impl TryFrom<u8> for $name {
+            type Error = UnknownCode;
+
+            fn try_from(code: u8) -> Result<Self, Self::Error> {
+                match code {
+                    $($code => Ok(Self::$variant),)+
+                    _ => Err(UnknownCode(code)),
+                }
+            }
+        }
+
+        impl From<$name> for u8 {
+            fn from(code: $name) -> Self {
+                code as u8
+            }
+        }
+    };
+}
+
 mod auth;
 mod connack;
 mod connect;
@@ -105,72 +135,6 @@ impl Packet {
             Packet::Disconnect(_) => packet_type::DISCONNECT,
             Packet::Auth(_) => packet_type::AUTH,
         }
-    }
-}
-
-impl From<Connect> for Packet {
-    fn from(pkt: Connect) -> Self {
-        Self::Connect(Box::new(pkt))
-    }
-}
-
-impl From<Box<Connect>> for Packet {
-    fn from(pkt: Box<Connect>) -> Self {
-        Self::Connect(pkt)
-    }
-}
-
-impl From<ConnectAck> for Packet {
-    fn from(pkt: ConnectAck) -> Self {
-        Self::ConnectAck(Box::new(pkt))
-    }
-}
-
-impl From<Box<ConnectAck>> for Packet {
-    fn from(pkt: Box<ConnectAck>) -> Self {
-        Self::ConnectAck(pkt)
-    }
-}
-
-impl From<PublishAck> for Packet {
-    fn from(pkt: PublishAck) -> Self {
-        Self::PublishAck(pkt)
-    }
-}
-
-impl From<Subscribe> for Packet {
-    fn from(pkt: Subscribe) -> Self {
-        Self::Subscribe(pkt)
-    }
-}
-
-impl From<SubscribeAck> for Packet {
-    fn from(pkt: SubscribeAck) -> Self {
-        Self::SubscribeAck(pkt)
-    }
-}
-
-impl From<Unsubscribe> for Packet {
-    fn from(pkt: Unsubscribe) -> Self {
-        Self::Unsubscribe(pkt)
-    }
-}
-
-impl From<UnsubscribeAck> for Packet {
-    fn from(pkt: UnsubscribeAck) -> Self {
-        Self::UnsubscribeAck(pkt)
-    }
-}
-
-impl From<Disconnect> for Packet {
-    fn from(pkt: Disconnect) -> Self {
-        Self::Disconnect(pkt)
-    }
-}
-
-impl From<Auth> for Packet {
-    fn from(pkt: Auth) -> Self {
-        Self::Auth(pkt)
     }
 }
 

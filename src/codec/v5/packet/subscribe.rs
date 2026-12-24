@@ -6,7 +6,6 @@
 //! Decode rejects empty topic filter lists, malformed Subscription Options, unknown
 //! Reason Codes, and trailing bytes after the payload (§2.1.4).
 
-use std::convert::TryFrom;
 use std::num::{NonZeroU16, NonZeroU32};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -57,34 +56,15 @@ impl Default for SubscriptionOptions {
     }
 }
 
-/// Retain Handling values in the Subscription Options byte (§3.8.3.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum RetainHandling {
-    /// Send retained messages on every subscribe.
-    AtSubscribe = 0,
-    /// Send retained messages only for a subscription that did not exist yet.
-    AtSubscribeNew = 1,
-    /// Do not send retained messages on subscribing.
-    NoAtSubscribe = 2,
-}
-
-impl TryFrom<u8> for RetainHandling {
-    type Error = UnknownCode;
-
-    fn try_from(v: u8) -> Result<Self, Self::Error> {
-        match v {
-            0 => Ok(Self::AtSubscribe),
-            1 => Ok(Self::AtSubscribeNew),
-            2 => Ok(Self::NoAtSubscribe),
-            _ => Err(UnknownCode(v)),
-        }
-    }
-}
-
-impl From<RetainHandling> for u8 {
-    fn from(v: RetainHandling) -> Self {
-        v as u8
+wire_codes! {
+    /// Retain Handling values in the Subscription Options byte (§3.8.3.1).
+    pub enum RetainHandling {
+        /// Send retained messages on every subscribe.
+        AtSubscribe = 0,
+        /// Send retained messages only for a subscription that did not exist yet.
+        AtSubscribeNew = 1,
+        /// Do not send retained messages on subscribing.
+        NoAtSubscribe = 2,
     }
 }
 
@@ -118,34 +98,34 @@ pub struct UnsubscribeAck {
     pub status: Vec<UnsubscribeAckReason>,
 }
 
-/// SUBACK Reason Codes (§3.9.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum SubscribeAckReason {
-    /// Subscribed; messages arrive with at most QoS 0.
-    GrantedQos0 = 0,
-    /// Subscribed; messages arrive with at most QoS 1.
-    GrantedQos1 = 1,
-    /// Subscribed; messages arrive with at most QoS 2.
-    GrantedQos2 = 2,
-    /// The broker refuses the subscription without saying why.
-    UnspecifiedError = 128,
-    /// The broker refuses the subscription for a reason of its own.
-    ImplementationSpecificError = 131,
-    /// The client may not subscribe to this filter.
-    NotAuthorized = 135,
-    /// The broker does not accept the Topic Filter.
-    TopicFilterInvalid = 143,
-    /// The Packet Identifier is already in use.
-    PacketIdentifierInUse = 145,
-    /// An administrative quota is exceeded.
-    QuotaExceeded = 151,
-    /// The broker does not support Shared Subscriptions.
-    SharedSubscriptionNotSupported = 158,
-    /// The broker does not support Subscription Identifiers.
-    SubscriptionIdentifiersNotSupported = 161,
-    /// The broker does not support wildcards in Topic Filters.
-    WildcardSubscriptionsNotSupported = 162,
+wire_codes! {
+    /// SUBACK Reason Codes (§3.9.3).
+    pub enum SubscribeAckReason {
+        /// Subscribed; messages arrive with at most QoS 0.
+        GrantedQos0 = 0,
+        /// Subscribed; messages arrive with at most QoS 1.
+        GrantedQos1 = 1,
+        /// Subscribed; messages arrive with at most QoS 2.
+        GrantedQos2 = 2,
+        /// The broker refuses the subscription without saying why.
+        UnspecifiedError = 128,
+        /// The broker refuses the subscription for a reason of its own.
+        ImplementationSpecificError = 131,
+        /// The client may not subscribe to this filter.
+        NotAuthorized = 135,
+        /// The broker does not accept the Topic Filter.
+        TopicFilterInvalid = 143,
+        /// The Packet Identifier is already in use.
+        PacketIdentifierInUse = 145,
+        /// An administrative quota is exceeded.
+        QuotaExceeded = 151,
+        /// The broker does not support Shared Subscriptions.
+        SharedSubscriptionNotSupported = 158,
+        /// The broker does not support Subscription Identifiers.
+        SubscriptionIdentifiersNotSupported = 161,
+        /// The broker does not support wildcards in Topic Filters.
+        WildcardSubscriptionsNotSupported = 162,
+    }
 }
 
 impl SubscribeAckReason {
@@ -156,52 +136,24 @@ impl SubscribeAckReason {
     }
 }
 
-impl TryFrom<u8> for SubscribeAckReason {
-    type Error = UnknownCode;
-
-    fn try_from(v: u8) -> Result<Self, Self::Error> {
-        match v {
-            0 => Ok(Self::GrantedQos0),
-            1 => Ok(Self::GrantedQos1),
-            2 => Ok(Self::GrantedQos2),
-            128 => Ok(Self::UnspecifiedError),
-            131 => Ok(Self::ImplementationSpecificError),
-            135 => Ok(Self::NotAuthorized),
-            143 => Ok(Self::TopicFilterInvalid),
-            145 => Ok(Self::PacketIdentifierInUse),
-            151 => Ok(Self::QuotaExceeded),
-            158 => Ok(Self::SharedSubscriptionNotSupported),
-            161 => Ok(Self::SubscriptionIdentifiersNotSupported),
-            162 => Ok(Self::WildcardSubscriptionsNotSupported),
-            _ => Err(UnknownCode(v)),
-        }
+wire_codes! {
+    /// UNSUBACK Reason Codes (§3.11.3).
+    pub enum UnsubscribeAckReason {
+        /// The subscription is deleted.
+        Success = 0,
+        /// There was no such subscription.
+        NoSubscriptionExisted = 17,
+        /// The broker refuses the unsubscribe without saying why.
+        UnspecifiedError = 128,
+        /// The broker refuses the unsubscribe for a reason of its own.
+        ImplementationSpecificError = 131,
+        /// The client may not unsubscribe from this filter.
+        NotAuthorized = 135,
+        /// The broker does not accept the Topic Filter.
+        TopicFilterInvalid = 143,
+        /// The Packet Identifier is already in use.
+        PacketIdentifierInUse = 145,
     }
-}
-
-impl From<SubscribeAckReason> for u8 {
-    fn from(v: SubscribeAckReason) -> Self {
-        v as u8
-    }
-}
-
-/// UNSUBACK Reason Codes (§3.11.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum UnsubscribeAckReason {
-    /// The subscription is deleted.
-    Success = 0,
-    /// There was no such subscription.
-    NoSubscriptionExisted = 17,
-    /// The broker refuses the unsubscribe without saying why.
-    UnspecifiedError = 128,
-    /// The broker refuses the unsubscribe for a reason of its own.
-    ImplementationSpecificError = 131,
-    /// The client may not unsubscribe from this filter.
-    NotAuthorized = 135,
-    /// The broker does not accept the Topic Filter.
-    TopicFilterInvalid = 143,
-    /// The Packet Identifier is already in use.
-    PacketIdentifierInUse = 145,
 }
 
 impl UnsubscribeAckReason {
@@ -210,29 +162,6 @@ impl UnsubscribeAckReason {
     #[inline]
     pub fn is_success(self) -> bool {
         (self as u8) < 0x80
-    }
-}
-
-impl TryFrom<u8> for UnsubscribeAckReason {
-    type Error = UnknownCode;
-
-    fn try_from(v: u8) -> Result<Self, Self::Error> {
-        match v {
-            0 => Ok(Self::Success),
-            17 => Ok(Self::NoSubscriptionExisted),
-            128 => Ok(Self::UnspecifiedError),
-            131 => Ok(Self::ImplementationSpecificError),
-            135 => Ok(Self::NotAuthorized),
-            143 => Ok(Self::TopicFilterInvalid),
-            145 => Ok(Self::PacketIdentifierInUse),
-            _ => Err(UnknownCode(v)),
-        }
-    }
-}
-
-impl From<UnsubscribeAckReason> for u8 {
-    fn from(v: UnsubscribeAckReason) -> Self {
-        v as u8
     }
 }
 

@@ -1,6 +1,5 @@
 //! MQTT fixed header and Remaining Length framing (§2.1, §2.1.4; Variable Byte Integer §1.5.5).
 
-use std::io::Cursor;
 use std::num::NonZeroU16;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -31,23 +30,13 @@ pub(crate) fn ensure_empty_body(src: &mut Bytes) -> Result<(), DecodeError> {
 /// # Returns
 /// (decoded value, bytes consumed) or None if incomplete
 pub(crate) fn decode_variable_length(src: &[u8]) -> Result<Option<(u32, usize)>, DecodeError> {
-    if src.is_empty() {
+    // Fewer than four bytes that all announce another one: the rest has not arrived.
+    if src.len() < 4 && src.iter().all(|byte| byte & 0x80 != 0) {
         return Ok(None);
     }
-    let mut cur = Cursor::new(src);
-    match decode_variable_length_cursor(&mut cur) {
-        Ok(len) => Ok(Some((len, cur.position() as usize))),
-        Err(DecodeError::MalformedPacket(_)) => {
-            let consumed = cur.position() as usize;
-            // Continuation bit on the last consumed byte means the varint is truncated.
-            if consumed > 0 && src[consumed - 1] & 0x80 != 0 {
-                Ok(None)
-            } else {
-                Err(DecodeError::MalformedPacket("invalid variable byte integer"))
-            }
-        }
-        Err(e) => Err(e),
-    }
+    let mut rest = src;
+    let len = decode_variable_length_cursor(&mut rest)?;
+    Ok(Some((len, src.len() - rest.len())))
 }
 
 /// Decodes variable-length integer from buffer

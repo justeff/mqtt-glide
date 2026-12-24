@@ -34,6 +34,21 @@ pub(crate) fn encoded_size_opt_props(
     len
 }
 
+/// Body length of a packet with a `header_len` byte header and `prop_len` bytes of properties it
+/// cannot leave out, plus as much of the User Properties and Reason String as `max_out` allows.
+pub(crate) fn body_len_with_opt_props(
+    header_len: usize,
+    prop_len: usize,
+    user_props: &[UserProperty],
+    reason_str: &Option<ByteString>,
+    max_out: u32,
+) -> usize {
+    // 4: the longest Property Length.
+    let limit = reduce_limit(max_out, header_len + prop_len + 4);
+    let prop_len = prop_len + encoded_size_opt_props(user_props, reason_str, limit);
+    header_len + var_int_len(prop_len) as usize + prop_len
+}
+
 /// Encodes optional user properties and reason string, respecting size limit.
 pub(crate) fn encode_opt_props(
     user_props: &[UserProperty],

@@ -5,15 +5,12 @@
 //! # Errors
 //! Decode rejects unknown Reason Codes and trailing bytes after the properties (§2.1.4).
 
-use std::convert::TryFrom;
-
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use bytestring::ByteString;
 
 use crate::codec::error::{DecodeError, EncodeError, UnknownCode};
 use crate::codec::properties::{
-    encode_opt_props, encode_property, encoded_property_size, encoded_size_opt_props, reduce_limit, var_int_len,
-    var_int_len_from_size,
+    body_len_with_opt_props, encode_opt_props, encode_property, encoded_property_size, var_int_len_from_size,
 };
 use crate::codec::utils::{self, Decode, Property};
 use crate::codec::v5::body_encode::WireBodyEncode;
@@ -34,70 +31,70 @@ pub trait ToReasonCode {
     fn to_reason_code(&self) -> DisconnectReason;
 }
 
-/// DISCONNECT Reason Codes (§3.14.2.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum DisconnectReason {
-    /// Close the connection normally; the Will Message is not published.
-    NormalDisconnection = 0,
-    /// Close the connection, but publish the Will Message.
-    DisconnectWithWillMessage = 4,
-    /// The sender does not say why.
-    UnspecifiedError = 128,
-    /// The received packet could not be parsed.
-    MalformedPacket = 129,
-    /// The received packet was valid but violated the protocol.
-    ProtocolError = 130,
-    /// Valid packet, refused by the implementation.
-    ImplementationSpecificError = 131,
-    /// The request is not authorized.
-    NotAuthorized = 135,
-    /// The broker is busy; try again later.
-    ServerBusy = 137,
-    /// The broker is shutting down.
-    ServerShuttingDown = 139,
-    /// The Authentication Method is not supported or does not match the one in use.
-    BadAuthenticationMethod = 140,
-    /// No packet arrived within 1.5 times the Keep Alive.
-    KeepAliveTimeout = 141,
-    /// Another connection with the same Client Identifier took over the session.
-    SessionTakenOver = 142,
-    /// A Topic Filter is well formed but not accepted.
-    TopicFilterInvalid = 143,
-    /// A Topic Name is well formed but not accepted.
-    TopicNameInvalid = 144,
-    /// The peer sent more unacknowledged QoS 1 publishes than Receive Maximum allows.
-    ReceiveMaximumExceeded = 147,
-    /// A Topic Alias is not valid (zero, or above the Topic Alias Maximum).
-    TopicAliasInvalid = 148,
-    /// The packet exceeds the maximum packet size.
-    PacketTooLarge = 149,
-    /// The message rate is too high.
-    MessageRateTooHigh = 150,
-    /// An implementation or administrative limit was exceeded.
-    QuotaExceeded = 151,
-    /// The connection is closed by administrative action.
-    AdministrativeAction = 152,
-    /// The payload does not match its Payload Format Indicator.
-    PayloadFormatInvalid = 153,
-    /// The broker does not support retained messages.
-    RetainNotSupported = 154,
-    /// The broker does not support the requested QoS.
-    QosNotSupported = 155,
-    /// Connect to another broker (see the Server Reference).
-    UseAnotherServer = 156,
-    /// The broker has moved for good (see the Server Reference).
-    ServerMoved = 157,
-    /// The broker does not support shared subscriptions.
-    SharedSubscriptionNotSupported = 158,
-    /// The connection rate limit was exceeded.
-    ConnectionRateExceeded = 159,
-    /// The maximum connection time authorized for this connection was exceeded.
-    MaximumConnectTime = 160,
-    /// The broker does not support Subscription Identifiers.
-    SubscriptionIdentifiersNotSupported = 161,
-    /// The broker does not support wildcard subscriptions.
-    WildcardSubscriptionsNotSupported = 162,
+wire_codes! {
+    /// DISCONNECT Reason Codes (§3.14.2.1).
+    pub enum DisconnectReason {
+        /// Close the connection normally; the Will Message is not published.
+        NormalDisconnection = 0,
+        /// Close the connection, but publish the Will Message.
+        DisconnectWithWillMessage = 4,
+        /// The sender does not say why.
+        UnspecifiedError = 128,
+        /// The received packet could not be parsed.
+        MalformedPacket = 129,
+        /// The received packet was valid but violated the protocol.
+        ProtocolError = 130,
+        /// Valid packet, refused by the implementation.
+        ImplementationSpecificError = 131,
+        /// The request is not authorized.
+        NotAuthorized = 135,
+        /// The broker is busy; try again later.
+        ServerBusy = 137,
+        /// The broker is shutting down.
+        ServerShuttingDown = 139,
+        /// The Authentication Method is not supported or does not match the one in use.
+        BadAuthenticationMethod = 140,
+        /// No packet arrived within 1.5 times the Keep Alive.
+        KeepAliveTimeout = 141,
+        /// Another connection with the same Client Identifier took over the session.
+        SessionTakenOver = 142,
+        /// A Topic Filter is well formed but not accepted.
+        TopicFilterInvalid = 143,
+        /// A Topic Name is well formed but not accepted.
+        TopicNameInvalid = 144,
+        /// The peer sent more unacknowledged QoS 1 publishes than Receive Maximum allows.
+        ReceiveMaximumExceeded = 147,
+        /// A Topic Alias is not valid (zero, or above the Topic Alias Maximum).
+        TopicAliasInvalid = 148,
+        /// The packet exceeds the maximum packet size.
+        PacketTooLarge = 149,
+        /// The message rate is too high.
+        MessageRateTooHigh = 150,
+        /// An implementation or administrative limit was exceeded.
+        QuotaExceeded = 151,
+        /// The connection is closed by administrative action.
+        AdministrativeAction = 152,
+        /// The payload does not match its Payload Format Indicator.
+        PayloadFormatInvalid = 153,
+        /// The broker does not support retained messages.
+        RetainNotSupported = 154,
+        /// The broker does not support the requested QoS.
+        QosNotSupported = 155,
+        /// Connect to another broker (see the Server Reference).
+        UseAnotherServer = 156,
+        /// The broker has moved for good (see the Server Reference).
+        ServerMoved = 157,
+        /// The broker does not support shared subscriptions.
+        SharedSubscriptionNotSupported = 158,
+        /// The connection rate limit was exceeded.
+        ConnectionRateExceeded = 159,
+        /// The maximum connection time authorized for this connection was exceeded.
+        MaximumConnectTime = 160,
+        /// The broker does not support Subscription Identifiers.
+        SubscriptionIdentifiersNotSupported = 161,
+        /// The broker does not support wildcard subscriptions.
+        WildcardSubscriptionsNotSupported = 162,
+    }
 }
 
 /// The DISCONNECT Reason Code of `byte`, read as [`super::lenient_failure_code`] reads it, with
@@ -126,60 +123,10 @@ impl DisconnectReason {
     }
 }
 
-impl TryFrom<u8> for DisconnectReason {
-    type Error = UnknownCode;
-
-    fn try_from(v: u8) -> Result<Self, Self::Error> {
-        match v {
-            0 => Ok(Self::NormalDisconnection),
-            4 => Ok(Self::DisconnectWithWillMessage),
-            128 => Ok(Self::UnspecifiedError),
-            129 => Ok(Self::MalformedPacket),
-            130 => Ok(Self::ProtocolError),
-            131 => Ok(Self::ImplementationSpecificError),
-            135 => Ok(Self::NotAuthorized),
-            137 => Ok(Self::ServerBusy),
-            139 => Ok(Self::ServerShuttingDown),
-            140 => Ok(Self::BadAuthenticationMethod),
-            141 => Ok(Self::KeepAliveTimeout),
-            142 => Ok(Self::SessionTakenOver),
-            143 => Ok(Self::TopicFilterInvalid),
-            144 => Ok(Self::TopicNameInvalid),
-            147 => Ok(Self::ReceiveMaximumExceeded),
-            148 => Ok(Self::TopicAliasInvalid),
-            149 => Ok(Self::PacketTooLarge),
-            150 => Ok(Self::MessageRateTooHigh),
-            151 => Ok(Self::QuotaExceeded),
-            152 => Ok(Self::AdministrativeAction),
-            153 => Ok(Self::PayloadFormatInvalid),
-            154 => Ok(Self::RetainNotSupported),
-            155 => Ok(Self::QosNotSupported),
-            156 => Ok(Self::UseAnotherServer),
-            157 => Ok(Self::ServerMoved),
-            158 => Ok(Self::SharedSubscriptionNotSupported),
-            159 => Ok(Self::ConnectionRateExceeded),
-            160 => Ok(Self::MaximumConnectTime),
-            161 => Ok(Self::SubscriptionIdentifiersNotSupported),
-            162 => Ok(Self::WildcardSubscriptionsNotSupported),
-            _ => Err(UnknownCode(v)),
-        }
-    }
-}
-
-impl From<DisconnectReason> for u8 {
-    fn from(v: DisconnectReason) -> Self {
-        v as u8
-    }
-}
-
 impl Disconnect {
     #[inline]
     fn is_minimal_success(&self) -> bool {
-        self.reason_code == DisconnectReason::NormalDisconnection
-            && self.session_expiry_interval.is_none()
-            && self.server_reference.is_none()
-            && self.reason_string.is_none()
-            && self.user_properties.is_empty()
+        *self == Self::default()
     }
 
     /// Builds a DISCONNECT with the given Reason Code and empty properties (§3.14).
@@ -230,16 +177,15 @@ impl WireBodyEncode for Disconnect {
         }
         const HEADER_LEN: usize = 1; // Reason Code (§3.14.2.1)
 
-        let mut prop_len =
+        let prop_len =
             encoded_property_size(&self.session_expiry_interval) + encoded_property_size(&self.server_reference);
-        // Reason String / User Properties trimmed to fit; reserve ≤4 bytes for Property Length varint.
-        let diag_len = encoded_size_opt_props(
+        Ok(body_len_with_opt_props(
+            HEADER_LEN,
+            prop_len,
             &self.user_properties,
             &self.reason_string,
-            reduce_limit(max_out, prop_len + HEADER_LEN + 4),
-        );
-        prop_len += diag_len;
-        Ok(HEADER_LEN + var_int_len(prop_len) as usize + prop_len)
+            max_out,
+        ))
     }
 
     fn encode_body(&self, buf: &mut BytesMut, max_out: u32) -> Result<(), EncodeError> {
