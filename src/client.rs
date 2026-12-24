@@ -587,7 +587,9 @@ impl MqttClient {
     /// Pick a topic only this client uses (for example including its client id) that the
     /// broker's ACLs allow it to subscribe to; no wildcards and no `$share/` prefix. Responses
     /// on it are routed to the waiting requests and never reach the inbound sink. The
-    /// subscription is restored on reconnect like any other.
+    /// subscription is restored on reconnect like any other. Requesters on one
+    /// topic are made and closed one after another; a call waits up to
+    /// [`ConnectOptions::ack_timeout`] for its turn.
     ///
     /// # Errors
     ///
@@ -751,7 +753,9 @@ impl MqttClient {
 
     /// Whether a session is currently up (between `Connected` and `Disconnected`). After a
     /// reconnect that restores subscriptions, only once the broker answered them (see
-    /// [`SessionPhase::Connected`]).
+    /// [`SessionPhase::Connected`]). `Disconnected` follows
+    /// [`CredentialsProvider::invalidate`](crate::CredentialsProvider::invalidate), so this stays
+    /// `true` while that runs.
     ///
     /// A snapshot: the connection can drop right after this returns. For readiness waits use
     /// the [`SessionPhase`] watch or a [`LifecycleHook`].

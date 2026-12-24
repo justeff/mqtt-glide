@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Messages taken right before the client ends the connection over a bad packet are acknowledged first; a resumed session could deliver them again
 - A QoS 1 request returns a response that arrived even when its PUBACK did not
 - `Debug` of `BrokerUrl`, `ConnectOptions` and `WillMessage` leaves out a WebSocket URL's query, which can hold a token, and the Will payload
+- `MqttClient::requester` and `Requester::close` no longer wait for calls on other response topics; many at once added up their timeouts while the broker did not answer
 - An `Authenticator` step that runs into `connect_timeout` ends the attempt with DISCONNECT 0x80 instead of a bare close
 - Settings that failed every connect: `BrokerUrl::parse` refuses a WebSocket path HTTP cannot carry, and a `TcpKeepalive` of more than 25 days works on Linux
 

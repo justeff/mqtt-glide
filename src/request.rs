@@ -29,20 +29,16 @@ pub(crate) struct ResponseRouter {
     /// Fast path: no requester exists, nothing to route.
     active: AtomicBool,
     state: std::sync::Mutex<RouterState>,
-    /// Held while a requester takes or gives back a topic, through its SUBSCRIBE or
-    /// UNSUBSCRIBE: an UNSUBSCRIBE of one requester must not overtake the SUBSCRIBE of the
-    /// next on the same topic, which would leave that one routed but not subscribed.
-    changes: tokio::sync::Mutex<()>,
 }
-
-// `changes` guards no data, and `state` is a std `Mutex`, which poisons: a panic cannot leave a
-// half-changed router behind for `MqttClient` and `Requester` to see.
-impl std::panic::RefUnwindSafe for ResponseRouter {}
 
 #[derive(Debug, Default)]
 struct RouterState {
     /// Response topics, with how many requesters use each.
     topics: HashMap<ByteString, usize>,
+    /// Per topic, held while a requester takes or gives it back, through its SUBSCRIBE or
+    /// UNSUBSCRIBE: an UNSUBSCRIBE of one requester must not overtake the SUBSCRIBE of the
+    /// next on the same topic, which would leave that one routed but not subscribed.
+    turns: HashMap<ByteString, Arc<tokio::sync::Mutex<()>>>,
     /// Each request's Correlation Data, with the Response Topic it was sent with.
     pending: HashMap<Bytes, (ByteString, oneshot::Sender<InboundMessage>)>,
 }
@@ -55,6 +51,29 @@ impl ResponseRouter {
     fn add_topic(&self, topic: ByteString) {
         *self.lock().topics.entry(topic).or_default() += 1;
         self.active.store(true, Ordering::Release);
+    }
+
+    /// Waits for the turn to change `topic`.
+    async fn turn(&self, topic: &ByteString) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = {
+            let turns = &mut self.lock().turns;
+            // Those nobody holds or waits for.
+            turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+            Arc::clone(turns.entry(topic.clone()).or_default())
+        };
+        turn.lock_owned().await
+    }
+
+    /// [`Self::turn`] within `within`: the changes before this one may each wait out their own
+    /// time.
+    async fn turn_within(
+        &self,
+        topic: &ByteString,
+        within: Duration,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, ClientError> {
+        tokio::time::timeout(within, self.turn(topic))
+            .await
+            .map_err(|_elapsed| ClientError::Timeout(within))
     }
 
     /// Whether a requester uses `topic`.
@@ -212,7 +231,7 @@ impl Drop for RequesterInner {
         let commands = self.client.command_channel();
         let ack_timeout = self.client.ack_timeout;
         runtime.spawn(async move {
-            let _changes = router.changes.lock().await;
+            let _turn = router.turn(&topic).await;
             // A requester made since took the topic again: its subscription stays.
             if router.has_topic(&topic) {
                 return;
@@ -248,13 +267,13 @@ impl Requester {
         // back: a fail-fast client says so at once.
         client.check_accepting()?;
         let router = client.response_router();
-        let _changes = router.changes.lock().await;
+        let _turn = router.turn_within(&response_topic, client.ack_timeout).await?;
         // Route before the subscription exists, so an early response is never missed. The
         // guard takes the route back unless the subscription is granted, also when the caller
         // drops this future mid-way (a timeout around it): the topic would stay routed for
         // good, its messages swallowed, and the count one too high for `close`.
         router.add_topic(response_topic.clone());
-        // Dropped before `_changes` on every return, so the route goes while the lock is held.
+        // Dropped before `_turn` on every return, so the route goes while the lock is held.
         let mut route = RouteGuard {
             router: &router,
             topic: Some(response_topic.clone()),
@@ -315,7 +334,9 @@ impl Requester {
         }
         inner.client.check_accepting()?;
         let router = inner.client.response_router();
-        let _changes = router.changes.lock().await;
+        let _turn = router
+            .turn_within(&inner.response_topic, inner.client.ack_timeout)
+            .await?;
         // Marked only now: a close given up while it waited leaves the topic to the drop.
         // Another clone closed it already: the topic may be another requester's now.
         if inner.closed.swap(true, Ordering::AcqRel) {

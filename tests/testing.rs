@@ -946,6 +946,29 @@ async fn dropping_the_last_clone_of_a_requester_unsubscribes() {
     assert_eq!(&next(&mut asking_rx).await.payload[..], b"free", "no longer swallowed");
 }
 
+/// Requesters on different topics subscribe side by side: many at once on a slow link would else
+/// wait for each other's round trips until their timeout.
+#[tokio::test]
+async fn requesters_on_different_topics_do_not_wait_for_each_other() {
+    let broker = TestBroker::start().await.expect("broker");
+    let proxy = FaultProxy::start(([127, 0, 0, 1], broker.port()).into())
+        .await
+        .expect("proxy");
+    let asking = ClientBuilder::new(proxy.url())
+        .expect("url")
+        .discard_inbound()
+        .options(|options| options.ack_timeout(Duration::from_secs(1)))
+        .connect()
+        .await
+        .expect("connect");
+    proxy.set_latency(Duration::from_millis(100));
+    let topics: Vec<String> = (0..20).map(|i| format!("replies/{i}")).collect();
+    let made = futures_util::future::join_all(topics.iter().map(|topic| asking.requester(topic.as_str()))).await;
+    for requester in made {
+        requester.expect("a prompt broker answers all of them");
+    }
+}
+
 /// A requester whose last clone is dropped in a runtime that then goes away unrun still
 /// stops swallowing its topic: messages on it reach the inbound sink.
 #[tokio::test]
@@ -2251,4 +2274,52 @@ async fn a_disconnect_with_an_error_reason_publishes_the_will() {
 
     let will = next(&mut observer_rx).await;
     assert_eq!((&*will.topic, &will.payload[..]), ("status/w", &b"gone"[..]));
+}
+
+/// A stall set while a chunk waits out the latency holds that chunk back too.
+#[tokio::test]
+async fn a_stalled_proxy_holds_back_a_delayed_chunk() {
+    let broker = TestBroker::start().await.expect("broker");
+    let proxy = FaultProxy::start(([127, 0, 0, 1], broker.port()).into())
+        .await
+        .expect("proxy");
+    let (app, _rx) = client(&proxy.url(), "app").await;
+
+    proxy.set_latency(Duration::from_millis(200));
+    app.publish("t", "held").await.expect("queued");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    proxy.set_stalled(true);
+    tokio::time::sleep(Duration::from_millis(200) + QUIET).await;
+    assert!(broker.received().is_empty(), "stalled");
+    proxy.set_stalled(false);
+    assert_eq!(broker.wait_for_publishes(1, WAIT).await.len(), 1);
+}
+
+/// Requesters are made one after another; while the broker answers none, each call still ends
+/// after its own time, not after that of all before it.
+#[tokio::test]
+async fn requesters_made_at_once_do_not_add_up_their_timeouts() {
+    // Accepts connections and never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = silent.local_addr().expect("address").port();
+    let client = ClientBuilder::new(format!("mqtt://127.0.0.1:{port}"))
+        .expect("url")
+        .options(|options| options.ack_timeout(Duration::from_millis(300)))
+        .wait_connected(false)
+        .discard_inbound()
+        .connect()
+        .await
+        .expect("client");
+    let asked = std::time::Instant::now();
+    let (a, b, c, d, e) = tokio::join!(
+        client.requester("replies/a"),
+        client.requester("replies/b"),
+        client.requester("replies/c"),
+        client.requester("replies/d"),
+        client.requester("replies/e"),
+    );
+    for requester in [a, b, c, d, e] {
+        assert!(matches!(requester, Err(ClientError::Timeout(_))), "{requester:?}");
+    }
+    assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
 }
