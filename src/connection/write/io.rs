@@ -172,11 +172,10 @@ where
                     // A refused QoS 2 exchange ends here instead of coming back next connection.
                     Some(ControlMessage::RefuseQos2(packet)) => send_packet(framed, packet, flush_abort).await?,
                     Some(message) => {
-                        let frees_slots =
-                            matches!(message, ControlMessage::PublishAck(_) | ControlMessage::PublishAcks(_));
                         match requests.apply(message) {
-                            // While draining, a freed slot still sends the publishes parked behind it.
-                            Ok(None) if frees_slots => {
+                            // While draining, a freed slot still sends the publishes parked behind
+                            // it. A SUBACK or UNSUBACK can free one too.
+                            Ok(None) if requests.publish_waiters.waiting_for_window() > 0 => {
                                 super::commands::send_parked_publishes(
                                     framed,
                                     &mut requests.inflight,
@@ -240,11 +239,13 @@ where
     // What the budget left in the channel was never taken up.
     crate::connection::channels::fail_queued_commands(command_rx, &ClientError::ShuttingDown);
     match drained {
-        Ok(Ok(())) => WriteOutcome::Shutdown,
-        // The application asked to end the session: a peer that resets the connection while
-        // it drains does not make that a lost connection (`ConnectionStats::connection_losses`).
-        Ok(Err(WriteOutcome::Transport(_))) => WriteOutcome::Shutdown,
-        Ok(Err(outcome)) => outcome,
+        // The application asked to end the session: a drain that fails (the peer resets the
+        // connection, or takes no packet as large as a DISCONNECT) does not make that a lost
+        // connection (`ConnectionStats::connection_losses`).
+        Ok(_) => {
+            pending_acks.close();
+            WriteOutcome::Shutdown
+        }
         Err(_elapsed) => {
             // Budget exhausted: still attempt DISCONNECT so the peer sees a clean reason. One the
             // drain fed already is only flushed ([MQTT-3.14.4-1]: nothing after it, not a second

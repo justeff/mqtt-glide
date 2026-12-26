@@ -435,9 +435,14 @@ pub(crate) struct ExpiryClock {
 }
 
 impl ExpiryClock {
-    /// For a message about to be sent for the first time, if it has an expiry.
+    /// For a message about to be sent for the first time, if it has an expiry to count down (0,
+    /// "deliver only at once", stays 0).
     fn start(message: &PublishMessage) -> Option<Self> {
-        message.properties.message_expiry_interval.map(|interval| Self {
+        let interval = message
+            .properties
+            .message_expiry_interval
+            .filter(|interval| *interval > 0)?;
+        Some(Self {
             first_sent: tokio::time::Instant::now(),
             interval,
         })

@@ -598,8 +598,7 @@ where
         topic_filters: filters,
     });
 
-    let (failed, sent) = send_request(framed, packet, flush_abort).await;
-    if let Some(error) = failed
+    if let Some(error) = send_request(framed, packet, flush_abort).await?
         && let Some(pending) = waiters.remove_subscribe(packet_id)
     {
         inflight.release_subscribe(packet_id);
@@ -607,7 +606,7 @@ where
             let _ = reply.send(Err(error));
         }
     }
-    sent
+    Ok(())
 }
 
 /// Validates subscribe filters before SUBSCRIBE encode
@@ -689,50 +688,39 @@ where
         topic_filters: filters,
     });
 
-    let (failed, sent) = send_request(framed, packet, flush_abort).await;
-    if let Some(error) = failed
+    if let Some(error) = send_request(framed, packet, flush_abort).await?
         && let Some(pending) = waiters.remove_unsubscribe(packet_id)
     {
         inflight.release_subscribe(packet_id);
         let _ = pending.reply.send(Err(error));
     }
-    sent
+    Ok(())
 }
 
-/// Sends a SUBSCRIBE or UNSUBSCRIBE: gives the error its caller gets (`None` while its answer
-/// may still come) and whether the session goes on. One the broker could not take (a topic
-/// filter over 65535 bytes, a packet over its Maximum Packet Size, [MQTT-3.2.2-15]) is refused
-/// like such a publish: the encoder wrote nothing, so the connection stays.
+/// Sends a SUBSCRIBE or UNSUBSCRIBE, or gives the error to refuse it with: one the broker could
+/// not take (a topic filter over 65535 bytes, a packet over its Maximum Packet Size,
+/// [MQTT-3.2.2-15]) is refused like such a publish; the encoder wrote nothing, so the connection
+/// stays.
+///
+/// A session that ends meanwhile leaves the request waiting: the broker may have it, and its
+/// answer may be queued already. The end of the session answers the caller.
 pub(super) async fn send_request<W>(
     framed: &mut FramedWrite<W, V5Codec>,
     packet: Packet,
     flush_abort: FlushAbort<'_>,
-) -> (Option<ClientError>, Result<(), WriteOutcome>)
+) -> Result<Option<ClientError>, WriteOutcome>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let ended = |outcome: WriteOutcome| (Some(app_error_from_write_outcome(&outcome)), Err(outcome));
     match super::io::buffer_packet(framed, packet) {
-        Ok(()) => match flush_writes(framed, flush_abort).await {
-            Ok(()) => (None, Ok(())),
-            // In the buffer when `shutdown()` cut its flush short: the drain sends it and waits
-            // for its answer, so its Packet Identifier stays taken.
-            Err(WriteOutcome::Shutdown) => (None, Err(WriteOutcome::Shutdown)),
-            Err(outcome) => ended(outcome),
-        },
-        Err(EncodeError::OverMaxPacketSize { size, max }) => (
-            Some(ClientError::Invalid(detail!(
-                "request exceeds maximum packet size ({size} > {max})"
-            ))),
-            Ok(()),
-        ),
-        Err(EncodeError::InvalidLength) => (
-            Some(ClientError::Invalid(
-                "topic filter over 65535 bytes, or a request over 268435455 bytes".into(),
-            )),
-            Ok(()),
-        ),
-        Err(other) => ended(map_encode_error(other)),
+        Ok(()) => flush_writes(framed, flush_abort).await.map(|()| None),
+        Err(EncodeError::OverMaxPacketSize { size, max }) => Ok(Some(ClientError::Invalid(detail!(
+            "request exceeds maximum packet size ({size} > {max})"
+        )))),
+        Err(EncodeError::InvalidLength) => Ok(Some(ClientError::Invalid(
+            "topic filter over 65535 bytes, or a request over 268435455 bytes".into(),
+        ))),
+        Err(other) => Err(map_encode_error(other)),
     }
 }
 
