@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A shutdown while the client waits to reconnect is reported as the last `SessionPhase`, which stayed at the connection loss before it
 - An `Authenticator` step that runs into `connect_timeout` ends the attempt with DISCONNECT 0x80 instead of a bare close
 - Settings that failed every connect: `BrokerUrl::parse` refuses a WebSocket path HTTP cannot carry, and a `TcpKeepalive` of more than 25 days works on Linux
+- The WebSocket upgrade leaves the default port out of its `Host` header (RFC 6455); a presigned URL signs the host without it
 
 ## [0.6.0] - 2026-12-12
 
