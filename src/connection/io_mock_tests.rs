@@ -957,16 +957,25 @@ async fn large_pubacks_the_write_task_has_not_handled_stop_the_read_task() {
 }
 
 /// The write task is gone (its write failed on the closing socket) when the read task hands
-/// over PUBACKs: the broker's DISCONNECT read behind them still decides the outcome.
+/// over answers: the broker's DISCONNECT behind them still decides the outcome.
+#[rstest]
+#[case::puback(vec![vec![0x40, 2, 0, 1]])]
+#[case::suback(vec![vec![0x90, 4, 0, 1, 0, 0]])]
+#[case::puback_and_qos0_publish(vec![vec![0x40, 2, 0, 1, 0x30, 4, 0, 1, b't', 0]])]
+#[case::puback_and_qos1_publish(vec![vec![0x40, 2, 0, 1, 0x32, 6, 0, 1, b't', 0, 7, 0]])]
+#[case::reads_of_their_own(vec![vec![0x40, 2, 0, 1], vec![0x32, 6, 0, 1, b't', 0, 7, 0], vec![0xD0, 0]])]
 #[tokio::test(start_paused = true)]
-async fn a_broker_disconnect_behind_pubacks_survives_a_gone_write_task() {
-    let mut wire = vec![0x40, 0x02, 0x00, 0x01];
-    wire.extend([0xE0, 0x01, 0x8E]); // DISCONNECT 0x8E Session taken over
+async fn a_broker_disconnect_behind_answers_survives_a_gone_write_task(#[case] mut before: Vec<Vec<u8>>) {
     let (task_end, mut peer) = tokio::io::duplex(256);
     let harness = spawn_read_task(FramedRead::new(task_end, V5Codec::with_max_packet_size(0)));
     drop(harness.control_rx);
 
-    peer.write_all(&wire).await.expect("write");
+    // DISCONNECT 0x8E Session taken over, in one read with the last of them
+    before.last_mut().expect("one at least").extend([0xE0, 0x01, 0x8E]);
+    for packets in before {
+        peer.write_all(&packets).await.expect("write");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     let outcome = timeout(Duration::from_secs(2), harness.join)
         .await
         .expect("read task ends")

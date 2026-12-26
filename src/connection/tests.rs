@@ -2361,14 +2361,9 @@ async fn a_panicking_lifecycle_hook_is_not_called_again_while_unwinding() {
     );
 }
 
-/// One outcome from both session tasks, whatever order they ended in: a read task that only
-/// found the write task gone, or was stopped, leaves it to the write task's outcome.
+/// One outcome from both session tasks, whatever order they ended in: a read task that was
+/// stopped leaves it to the write task's outcome.
 #[rstest::rstest]
-#[case::write_gone_defers_to_the_write(
-    ReadOutcome::WriteTaskGone,
-    WriteOutcome::BrokerViolation(ProtocolError::TopicAliasNotSupported),
-    false
-)]
 #[case::shutdown_drain_wins(ReadOutcome::PeerClosed, WriteOutcome::Shutdown, false)]
 #[case::stopped_write_defers(ReadOutcome::PeerClosed, WriteOutcome::Cancelled, true)]
 #[case::stopped_read_defers(ReadOutcome::Cancelled, WriteOutcome::CommandChannelClosed, false)]

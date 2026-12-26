@@ -1115,7 +1115,7 @@ impl<H: InboundSink> Connection<H> {
             (Err(_), _) => true,
             (_, Err(_)) => false,
             // The task the other's end stopped knows nothing of its own.
-            (Ok(ReadOutcome::Cancelled | ReadOutcome::WriteTaskGone), _) => false,
+            (Ok(ReadOutcome::Cancelled), _) => false,
             (_, Ok(WriteOutcome::Cancelled)) => true,
             // The read task knows why the connection ends: that reason decides, not the write
             // error it caused on the closing socket, nor a broken acknowledgement the write task
@@ -1144,9 +1144,6 @@ impl<H: InboundSink> Connection<H> {
             Ok(ReadOutcome::InboundSinkClosed) => ConnectionOutcome::Fatal(FatalError::InboundSinkClosed),
             Ok(ReadOutcome::PeerClosed) => {
                 ConnectionOutcome::Transport(TransportError::Connection("peer closed".into()))
-            }
-            Ok(ReadOutcome::WriteTaskGone) => {
-                ConnectionOutcome::Fatal(FatalError::Internal("the write task dropped its channel".into()))
             }
             Ok(ReadOutcome::BrokerDisconnect(disconnect)) => map_broker_disconnect_outcome(&disconnect),
             Ok(ReadOutcome::Transport(error)) => ConnectionOutcome::Transport(error),
