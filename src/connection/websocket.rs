@@ -36,20 +36,27 @@ const MAX_PENDING_WRITE: usize = 64 * 1024;
 /// [`crate::TlsConfig::server_name`] set, the host is that name: the client then reaches the
 /// broker through an address its certificate does not name (a bare IP, a port-forward), and a
 /// virtual-hosting proxy or ingress routes the upgrade by the real name, like the TLS SNI.
+///
+/// The scheme's default port stays out of it (RFC 6455 §4.1): a presigned URL signs the host
+/// without it.
 fn request_uri(options: &ConnectOptions) -> String {
     let url = &options.broker_url;
-    let scheme = if url.use_tls() { "wss" } else { "ws" };
+    let (scheme, default_port) = if url.use_tls() || options.tls.is_some() {
+        ("wss", 443)
+    } else {
+        ("ws", 80)
+    };
     let host = options
         .tls
         .as_ref()
         .and_then(crate::TlsConfig::server_name_override)
         .unwrap_or_else(|| url.host().to_owned());
     let host = if host.contains(':') { format!("[{host}]") } else { host };
-    format!(
-        "{scheme}://{host}:{}{}",
-        url.port(),
-        url.websocket_path().unwrap_or("/")
-    )
+    let path = url.websocket_path().unwrap_or("/");
+    match url.port() {
+        port if port == default_port => format!("{scheme}://{host}{path}"),
+        port => format!("{scheme}://{host}:{port}{path}"),
+    }
 }
 
 /// Runs the WebSocket client handshake over an established TCP or TLS `stream`.
@@ -82,6 +89,7 @@ where
         .get("Sec-WebSocket-Protocol")
         .and_then(|value| value.to_str().ok());
     if selected != Some(SUBPROTOCOL) {
+        let selected = selected.map(|name| crate::util::printable(name, 100));
         return Err(ConnectionOutcome::Transport(TransportError::Connection(
             format!("WebSocket server selected subprotocol {selected:?}, MQTT requires \"mqtt\" ([MQTT-6.0.0-4])")
                 .into(),
@@ -226,7 +234,7 @@ mod tests {
     use crate::util::BrokerUrl;
 
     #[test]
-    fn upgrade_request_names_the_tls_server_name() {
+    fn upgrade_request_names_the_host() {
         let options = |url: &str| ConnectOptions::new(BrokerUrl::parse(url).expect("url"));
         assert_eq!(
             request_uri(&options("wss://10.0.0.5:8443/mqtt")),
@@ -240,10 +248,13 @@ mod tests {
         // `tls()` turns TLS on for a ws:// URL too, with the same SNI.
         assert_eq!(
             request_uri(&options("ws://10.0.0.5:8080").tls(tls)),
-            "ws://broker.example:8080/"
+            "wss://broker.example:8080/"
         );
         let ip = crate::TlsConfig::default().server_name("::1").expect("ip");
-        assert_eq!(request_uri(&options("wss://host:443").tls(ip)), "wss://[::1]:443/");
+        assert_eq!(request_uri(&options("wss://host:443").tls(ip)), "wss://[::1]/");
+        assert_eq!(request_uri(&options("wss://host/mqtt?a=b")), "wss://host/mqtt?a=b");
+        assert_eq!(request_uri(&options("ws://host")), "ws://host/");
+        assert_eq!(request_uri(&options("ws://host:443")), "ws://host:443/");
     }
 
     /// In-process WebSocket server; `subprotocol` is echoed in the handshake response.
