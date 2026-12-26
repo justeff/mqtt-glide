@@ -130,8 +130,9 @@ impl<'a> PublishWindow<'a> {
 
     /// Awaits all remaining in-flight publishes (FIFO). Consumes the window.
     ///
-    /// Stops at the first error; remaining publishes are dropped (enqueued publishes continue
-    /// in the driver), so the error says nothing about the publishes after the failed one.
+    /// Stops at the first error and drops the remaining publishes: those already written go on,
+    /// those still queued or waiting for the broker's Receive Maximum are not sent. The error says
+    /// nothing about them; call [`Self::wait_one`] in a loop to see every result.
     pub async fn drain(mut self) -> Result<(), PublishError> {
         while let Some(result) = self.wait_one().await {
             result?;

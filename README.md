@@ -307,10 +307,11 @@ Mosquitto `2.1.2-alpine` with its default flow control, 256 B, QoS 1. Linux on a
 | 64 callers sharing one client | **362 616** · **3 961** | 234 304 · 6 310 | 179 111 · 8 657 |
 | 512 callers sharing one client | **360 898** · **3 945** | 236 607 · 6 212 | 179 145 · 8 613 |
 | 50 000 msg/s offered, p50 / p99 | **133 / 232 µs** · **4 884** | 208 / 354 µs · 6 914 | 259 / 475 µs · 9 153 |
-| Receiving, PUBACK after the app queue | 184 746 · **2 959** | **197 721** · 3 861 | n/a |
+| Receiving, Mosquitto is the limit | 184 746 · **2 959** | **197 721** · 3 861 | n/a |
+| Receiving, broker not the limit (mock) | **3 979 295** · **254** | 303 602 · 3 388 | n/a |
 
 - glide publishes fastest and cheapest at every caller count and has the lowest latency at a fixed load. Against a broker that is never the bottleneck (mock), its pipelined publishing is 6 to 11× the peers'.
-- Receiving, all three reach Mosquitto's ceiling (about 190k msg/s at QoS 1); glide at the least CPU per message.
+- Receiving from Mosquitto, the broker is the limit: rumqttc gets 7 % more messages through, glide needs 23 % less CPU per message. Where the broker is not the limit (mock), glide receives 13× as much. Both rows send the PUBACK once the message is in the app's queue, which mqtt5 cannot; the numbers with PUBACK on decode are in the benchmarks.
 
 [`BENCHMARKS.md`](BENCHMARKS.md) has the other scenarios and the fairness rules; [`benches/README.md`](benches/README.md) how to run them yourself.
 

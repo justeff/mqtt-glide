@@ -255,6 +255,8 @@ impl<S: InboundSink> ClientBuilder<InboundSinkReady<S>> {
     /// under a panic-logging supervisor; [`MqttClient::shutdown`], or dropping the last
     /// handle, stops it. On wait failure this method best-effort shuts the client down and
     /// joins the driver so reconnect cannot continue after `Err`.
+    ///
+    /// The wait is one [`ConnectOptions::connect_timeout`] in all, redirects followed included.
     pub async fn connect(self) -> Result<MqttClient, ConnectError> {
         finish_connect(self.config, self.handoff.sink).await
     }
@@ -268,6 +270,8 @@ impl ClientBuilder<InboundSinkDiscard> {
     /// under a panic-logging supervisor; [`MqttClient::shutdown`], or dropping the last
     /// handle, stops it. On wait failure this method best-effort shuts the client down and
     /// joins the driver so reconnect cannot continue after `Err`.
+    ///
+    /// The wait is one [`ConnectOptions::connect_timeout`] in all, redirects followed included.
     pub async fn connect(self) -> Result<MqttClient, ConnectError> {
         // Dropped on the read task as they arrive (and acknowledged), no channel or task.
         finish_connect(self.config, OnInboundSink::new(drop::<InboundMessage>)).await

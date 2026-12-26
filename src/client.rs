@@ -90,7 +90,8 @@ impl<S: Into<ByteString>> From<(S, QoS)> for Subscription {
 /// A password, for CONNECT or an HTTP proxy.
 ///
 /// Opaque bytes: the MQTT Password is Binary Data (§3.1.3.5), so it need not be UTF-8.
-/// Each copy wipes its bytes from memory when dropped, and [`Debug`] never prints them.
+/// Each `Password` wipes its bytes from memory when dropped (the CONNECT packet encoded from it
+/// is not wiped), and [`Debug`] never prints them.
 /// An empty password is not sent.
 #[derive(Clone)]
 pub struct Password(Zeroizing<Vec<u8>>);
