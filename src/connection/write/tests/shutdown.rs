@@ -489,9 +489,8 @@ async fn a_subscribe_shutdown_cut_short_stays_in_the_buffer_for_the_drain() {
         topic_filters: vec![(ByteString::from_static("t/s"), SubscriptionOptions::default())],
     });
 
-    let (error, outcome) = send_request(&mut framed, subscribe, flush_abort).await;
-    assert!(error.is_none(), "{error:?}");
-    assert_eq!(outcome, Err(WriteOutcome::Shutdown));
+    let sent = send_request(&mut framed, subscribe, flush_abort).await;
+    assert_eq!(sent, Err(WriteOutcome::Shutdown));
     assert!(framed.write_buffer().len() > 4, "the SUBSCRIBE waits in the buffer");
 }
 

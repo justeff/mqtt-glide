@@ -422,6 +422,55 @@ async fn a_bad_suback_ends_the_session_but_completes_the_puback_behind_it() {
     );
 }
 
+/// The broker answers a SUBSCRIBE while its flush is not done yet, and the session ends: the SUBACK
+/// already queued still answers the caller.
+#[tokio::test(start_paused = true)]
+async fn a_suback_queued_during_the_subscribe_flush_survives_the_end() {
+    use tokio::io::AsyncReadExt;
+
+    // Room for four bytes: the peer reads the Packet Identifier while the rest still waits.
+    let (task_end, mut peer) = tokio::io::duplex(4);
+    let framed = FramedWrite::new(task_end, V5Codec::with_max_packet_size(0));
+    let harness = spawn_write_task(framed, WriteSessionOverrides::default());
+    let (subscribed, subscribe_rx) = oneshot::channel();
+    harness
+        .command_tx
+        .send(ClientCommand::Subscribe {
+            id: None,
+            filters: vec![(ByteString::from_static("t/s"), SubscriptionOptions::default())],
+            reply: subscribed,
+        })
+        .await
+        .expect("subscribe");
+    let mut head = [0; 4];
+    peer.read_exact(&mut head).await.expect("head of the SUBSCRIBE");
+    let packet_id = NonZeroU16::new(u16::from_be_bytes([head[2], head[3]])).expect("id");
+    harness.control_tx.try_send(subscribe_ack(packet_id)).expect("suback");
+    harness.cancel.cancel();
+
+    let outcome = timeout(Duration::from_secs(3), harness.join)
+        .await
+        .expect("write task ends")
+        .expect("join");
+    assert_eq!(outcome, WriteOutcome::Cancelled);
+    let response = subscribe_rx.await.expect("reply");
+    assert!(response.is_ok(), "{response:?}");
+}
+
+/// A resend counts the Message Expiry Interval down, but "deliver only at once" stays that.
+#[tokio::test(start_paused = true)]
+async fn the_expiry_of_a_resend_counts_down_from_what_was_set() {
+    let clock = |interval| {
+        let mut message = PublishMessage::new("t", "x");
+        message.properties.message_expiry_interval = Some(interval);
+        ExpiryClock::start(&message)
+    };
+    let (ten, one) = (clock(10).expect("counts"), clock(1).expect("counts"));
+    assert!(clock(0).is_none());
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!((ten.remaining(), one.remaining()), (6, 1));
+}
+
 /// A bad SUBACK still queued when the read task's end cancels the write task: the DISCONNECT
 /// says 0x82, but the outcome stays `Cancelled`, so the read task's reason (a broker DISCONNECT,
 /// a closed inbound sink) decides the session's end.
