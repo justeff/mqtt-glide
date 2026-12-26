@@ -270,6 +270,30 @@ impl<H: InboundSink> Connection<H> {
         }
     }
 
+    /// With [`ConnectOptions::fail_fast_when_disconnected`], fails what waits for the next
+    /// connection without ever having been sent. Unacknowledged publishes stay: the broker may
+    /// have them. A shutdown answers its commands itself.
+    fn fail_unsent_fast(&mut self) {
+        if !self.options.fail_fast_when_disconnected || self.cancel.is_cancelled() {
+            return;
+        }
+        let unsent = std::mem::take(
+            &mut self
+                .session_carry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unsent,
+        );
+        for publish in unsent {
+            publish.reply.send(Err(ClientError::NotConnected));
+        }
+        if let Some(command_rx) = self.channels.command_rx.as_mut() {
+            while let Ok(command) = command_rx.try_recv() {
+                command.fail(ClientError::NotConnected, ClientError::NotConnected);
+            }
+        }
+    }
+
     /// A session ended. If the broker ended it with a DISCONNECT whose reason can refuse a
     /// publish, or the ack watchdog ended it because the oldest publish stayed unacknowledged,
     /// charges the oldest publish that was on the wire, which is where the broker stopped, and
@@ -728,6 +752,8 @@ impl<H: InboundSink> Connection<H> {
         // Otherwise once the write task reports every one of them answered.
         // The link is up before anyone can see Connected: a fail-fast command issued on it
         // must be taken.
+        // One that saw the last link still up and was queued only after it had gone fails here.
+        self.fail_unsent_fast();
         let link_up = LinkUp::new(&self.channels.link_up);
         let (restore_ready, unannounced) = if restoring {
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -852,6 +878,7 @@ impl<H: InboundSink> Connection<H> {
         self.channels.command_rx = command_rx;
         // Down before the session's end is reported: a fail-fast command then sees it.
         drop(link_up);
+        self.fail_unsent_fast();
         self.channels.stats.outbound_window(0, 0);
         self.count_broker_refusal(&outcome, broker_reason);
         self.finish_session(outcome, redirect).await

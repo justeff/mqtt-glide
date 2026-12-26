@@ -167,7 +167,7 @@ The defaults are chosen for a predictable first run, not for a long-lived servic
 
 - **A new client ID every process.** For broker-side session resume across restarts, set a stable one (`.client_id("my-service")?`). Two processes must not share one: the broker ends the older connection with 0x8E Session taken over.
 - **No session.** `clean_start` is `true` and `session_expiry_interval` is `0`, so the broker forgets your subscriptions and anything queued for you when the connection ends. Resuming needs `clean_start(false)` and a non-zero `session_expiry_interval`; after a restart also the stable client ID.
-- **Publishes wait out an outage.** A publish made while disconnected is sent once the connection is back, if its caller still waits for it (`ack_timeout`, 5 s; `.ack_timeout(None)` waits as long as it takes). That holds for QoS 0 too, and subscribers take a late value for current. With `fail_fast_when_disconnected(true)` publishes fail with `ClientError::NotConnected` instead.
+- **Publishes wait out an outage.** A publish made while disconnected is sent once the connection is back, if its caller still waits for it (`ack_timeout`, 5 s; `.ack_timeout(None)` waits as long as it takes). That holds for QoS 0 too, and subscribers take a late value for current. With `fail_fast_when_disconnected(true)` publishes not sent yet fail with `ClientError::NotConnected` instead, also those already waiting when the connection drops.
 
 | Setting | Default | Change it when |
 |---------|--------:|----------------|

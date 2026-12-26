@@ -1830,6 +1830,73 @@ async fn carried_publishes_fail_as_connection_lost_when_the_driver_stops() {
     let _ = timeout(Duration::from_secs(5), run).await.expect("driver stops");
 }
 
+/// With `fail_fast_when_disconnected`, commands still waiting when the connection drops fail with
+/// `NotConnected`, wherever they wait: behind a full Receive Maximum window, in the command channel
+/// or for room in it. None goes out on the next connection.
+#[tokio::test]
+async fn fail_fast_when_disconnected_fails_what_waits_when_the_link_drops() {
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let late = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let late_broker = Arc::clone(&late);
+    let port = crate::connection::test_support::spawn_broker_loop(move |mut framed_read, mut framed_write| {
+        let index = connections.fetch_add(1, Ordering::SeqCst);
+        let late = Arc::clone(&late_broker);
+        async move {
+            let mut ack = ConnectAck::default();
+            ack.receive_max = NonZeroU16::new(1).expect("nz");
+            if !accept_connect_send_connack_with(&mut framed_read, &mut framed_write, ack).await {
+                return;
+            }
+            if index == 0 {
+                // Leaves the first publish unanswered until all the others wait behind it.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                return;
+            }
+            while let Some(Ok(frame)) = framed_read.next().await {
+                if matches!(frame, (DecodedFrame::Publish(_), _)) {
+                    late.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    })
+    .await;
+
+    let options = options_for(port)
+        .command_channel_capacity(NonZeroUsize::new(4).expect("nz"))
+        .fail_fast_when_disconnected(true);
+    let (client, _rx, run) = start_with(options, ImmediateReconnect).await;
+    // One on the wire, 32 parked, 4 in the channel, the rest waiting for room.
+    let publishes: Vec<_> = (0..60u8)
+        .map(|i| {
+            let client = client.clone();
+            tokio::spawn(async move { client.publish("t/ff", vec![i]).qos(QoS::AtLeastOnce).await })
+        })
+        .collect();
+
+    let mut not_connected = 0;
+    for publish in publishes {
+        let error = timeout(Duration::from_secs(3), publish)
+            .await
+            .expect("resolves")
+            .expect("join")
+            .expect_err("nothing was acknowledged");
+        match error.error {
+            ClientError::NotConnected => {
+                assert_eq!(error.delivery, Delivery::NotSent);
+                not_connected += 1;
+            }
+            // The one on the wire: a Clean Start session cannot resend it.
+            ClientError::ConnectionLost => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(not_connected, 59);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(late.load(Ordering::SeqCst), 0, "sent on the next connection");
+    client.shutdown().await;
+    let _ = run.await;
+}
+
 /// `is_connected` follows the session; with `fail_fast_when_disconnected` commands issued
 /// while no connection is up fail at once with `NotConnected` instead of queueing.
 #[tokio::test]

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The broker's reason for ending a connection (a session takeover, a redirect, refused credentials) no longer gets lost when a write fails first. The client reported a reset connection, reconnected too soon and did not follow the redirect
 - After a redirect (`follow_server_redirects`), a client that returns to a session on another server subscribes again to what it is missing there
 - Messages taken right before the client ends the connection over a bad packet are acknowledged first; a resumed session could deliver them again
+- With `fail_fast_when_disconnected`, commands still waiting to be sent when the connection drops fail with `NotConnected` too, instead of going out late on the next connection
 - A QoS 1 request returns a response that arrived even when its PUBACK did not
 - `Debug` of `BrokerUrl`, `ConnectOptions` and `WillMessage` leaves out a WebSocket URL's query, which can hold a token, and the Will payload
 - `MqttClient::requester` and `Requester::close` no longer wait for calls on other response topics; many at once added up their timeouts while the broker did not answer

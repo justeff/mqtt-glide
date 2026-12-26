@@ -236,15 +236,25 @@ impl Drop for RequesterInner {
             if router.has_topic(&topic) {
                 return;
             }
-            let (reply, answered) = oneshot::channel();
-            let unsubscribe = ClientCommand::Unsubscribe {
-                filters: vec![topic],
-                reply,
+            let unsubscribed = async {
+                loop {
+                    let (reply, answered) = oneshot::channel();
+                    let unsubscribe = ClientCommand::Unsubscribe {
+                        filters: vec![topic.clone()],
+                        reply,
+                    };
+                    // A full channel or a stopped client: the subscription stays, as before.
+                    if commands.load().try_send(unsubscribe).is_err() {
+                        return;
+                    }
+                    // Fail-fast mode refuses what waited out an outage: once more, on the
+                    // connection that is up now.
+                    if !matches!(answered.await, Ok(Err(ClientError::NotConnected))) {
+                        return;
+                    }
+                }
             };
-            // A full channel or a stopped client: the subscription stays, as before.
-            if commands.load().try_send(unsubscribe).is_ok() {
-                let _ = tokio::time::timeout(ack_timeout, answered).await;
-            }
+            let _ = tokio::time::timeout(ack_timeout, unsubscribed).await;
         });
     }
 }
