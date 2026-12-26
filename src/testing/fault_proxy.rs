@@ -106,9 +106,10 @@ impl FaultProxy {
         self.faults.accepted.load(Ordering::SeqCst)
     }
 
-    /// Delays every forwarded chunk by `latency` (zero: no delay).
+    /// Delays every forwarded chunk by `latency`, in whole milliseconds rounded up (zero: no
+    /// delay).
     pub fn set_latency(&self, latency: Duration) {
-        let ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
+        let ms = u64::try_from(latency.as_micros().div_ceil(1000)).unwrap_or(u64::MAX);
         self.faults.latency_ms.store(ms, Ordering::SeqCst);
     }
 
@@ -216,6 +217,11 @@ async fn pump(from: &mut OwnedReadHalf, to: &mut OwnedWriteHalf, faults: &Faults
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         let read = from.read(&mut buf).await;
+        let latency = faults.latency_ms.load(Ordering::SeqCst);
+        if latency > 0 && matches!(read, Ok(1..)) {
+            tokio::time::sleep(Duration::from_millis(latency)).await;
+        }
+        // Last: a stall set during the latency holds this chunk back too.
         while faults.stalled.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -224,10 +230,6 @@ async fn pump(from: &mut OwnedReadHalf, to: &mut OwnedWriteHalf, faults: &Faults
             Err(_) => return PumpEnd::Failed,
             Ok(n) => n,
         };
-        let latency = faults.latency_ms.load(Ordering::SeqCst);
-        if latency > 0 {
-            tokio::time::sleep(Duration::from_millis(latency)).await;
-        }
         let slice = match slice.load(Ordering::SeqCst) {
             0 => read,
             n => n,

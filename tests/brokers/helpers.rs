@@ -362,6 +362,8 @@ pub async fn start_emqx_scram(user: &str, password: &str) -> Option<(ContainerAs
         .with_env_var("EMQX_AUTHENTICATION__1__BACKEND", "built_in_database")
         .with_env_var("EMQX_AUTHENTICATION__1__ALGORITHM", "sha256")
         .with_env_var("EMQX_AUTHENTICATION__1__ITERATION_COUNT", "4096")
+        // Beside the other containers it can take longer than the default 60 s.
+        .with_startup_timeout(Duration::from_secs(180))
         .start()
         .await
         .expect("failed to start EMQX container");
@@ -419,71 +421,17 @@ async fn emqx_post(api_port: u16, path: &str, body: &str) -> std::io::Result<u16
         .ok_or_else(|| std::io::Error::other(format!("unexpected HTTP response: {response:?}")))
 }
 
-/// Second MQTT 5 session: CONNECT + QoS 0 PUBLISH + DISCONNECT (no client crate publish API yet).
-///
-/// Used so broker integration can deliver application messages without.
+/// Publishes one QoS 0 message from a raw MQTT 5 session of its own.
 pub async fn publish_qos0_via_raw_session(port: u16, client_id: &str, topic: &str, payload: &[u8]) {
-    let stream = TcpStream::connect(("127.0.0.1", port))
-        .await
-        .expect("raw publisher connect");
-    let (read_half, write_half) = stream.into_split();
-    let mut framed_read = FramedRead::new(read_half, V5Codec::with_max_packet_size(0));
-    let mut framed_write = FramedWrite::new(write_half, V5Codec::with_max_packet_size(0));
-
-    let connect = Connect {
-        clean_start: true,
-        keep_alive: 30,
-        client_id: ByteString::from(client_id.to_owned()),
-        topic_alias_max: 0,
-        ..Connect::default()
-    };
-    framed_write
-        .send(Packet::Connect(Box::new(connect)))
-        .await
-        .expect("send CONNECT");
-
-    let connack = timeout(Duration::from_secs(5), framed_read.next())
-        .await
-        .expect("CONNACK wait")
-        .expect("stream closed")
-        .expect("decode CONNACK");
-    match connack {
-        (DecodedFrame::Control(Packet::ConnectAck(ack)), _) if ack.reason_code == ConnectAckReason::Success => {}
-        other => panic!("raw publisher expected Success CONNACK, got {other:?}"),
-    }
-
-    let message = PublishMessage {
-        topic: ByteString::from(topic.to_owned()),
-        payload: Bytes::copy_from_slice(payload),
-        properties: Default::default(),
-    };
-    let delivery = PublishDelivery {
-        dup: false,
-        retain: false,
-        qos: QoS::AtMostOnce,
-        packet_id: None,
-    };
-    let mut buf = BytesMut::new();
-    encode_publish(&message, delivery, DEFAULT_MAXIMUM_PACKET_SIZE.get(), &mut buf).expect("encode QoS0 publish");
-    framed_write
-        .get_mut()
-        .write_all(&buf)
-        .await
-        .expect("write PUBLISH bytes");
-    framed_write.flush().await.expect("flush PUBLISH");
-
-    framed_write
-        .send(Packet::Disconnect(Disconnect::default()))
-        .await
-        .expect("send DISCONNECT");
+    publish_via_raw_session(port, client_id, topic, payload, QoS::AtMostOnce).await;
 }
 
-/// Second MQTT 5 session: CONNECT + QoS 1 PUBLISH + wait for PUBACK + DISCONNECT.
-///
-/// Delivers an application message that the broker will forward as QoS 1 to subscribers.
+/// Publishes one QoS 1 message from a raw MQTT 5 session of its own and waits for its PUBACK.
 pub async fn publish_qos1_via_raw_session(port: u16, client_id: &str, topic: &str, payload: &[u8]) {
-    use std::num::NonZeroU16;
+    publish_via_raw_session(port, client_id, topic, payload, QoS::AtLeastOnce).await;
+}
 
+async fn publish_via_raw_session(port: u16, client_id: &str, topic: &str, payload: &[u8], qos: QoS) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("raw publisher connect");
@@ -521,11 +469,11 @@ pub async fn publish_qos1_via_raw_session(port: u16, client_id: &str, topic: &st
     let delivery = PublishDelivery {
         dup: false,
         retain: false,
-        qos: QoS::AtLeastOnce,
-        packet_id: Some(NonZeroU16::new(1).expect("nz")),
+        qos,
+        packet_id: (qos == QoS::AtLeastOnce).then_some(std::num::NonZeroU16::MIN),
     };
     let mut buf = BytesMut::new();
-    encode_publish(&message, delivery, DEFAULT_MAXIMUM_PACKET_SIZE.get(), &mut buf).expect("encode QoS1 publish");
+    encode_publish(&message, delivery, DEFAULT_MAXIMUM_PACKET_SIZE.get(), &mut buf).expect("encode publish");
     framed_write
         .get_mut()
         .write_all(&buf)
@@ -533,14 +481,16 @@ pub async fn publish_qos1_via_raw_session(port: u16, client_id: &str, topic: &st
         .expect("write PUBLISH bytes");
     framed_write.flush().await.expect("flush PUBLISH");
 
-    let puback = timeout(Duration::from_secs(5), framed_read.next())
-        .await
-        .expect("PUBACK wait")
-        .expect("stream closed")
-        .expect("decode PUBACK");
-    match puback {
-        (DecodedFrame::Control(Packet::PublishAck(_)), _) => {}
-        other => panic!("raw publisher expected PUBACK, got {other:?}"),
+    if qos == QoS::AtLeastOnce {
+        let puback = timeout(Duration::from_secs(5), framed_read.next())
+            .await
+            .expect("PUBACK wait")
+            .expect("stream closed")
+            .expect("decode PUBACK");
+        assert!(
+            matches!(puback, (DecodedFrame::Control(Packet::PublishAck(_)), _)),
+            "raw publisher expected PUBACK, got {puback:?}"
+        );
     }
 
     framed_write

@@ -1,5 +1,7 @@
 //! The `testing` helpers used the way an application test would use them.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mqtt_glide::bytes::Bytes;
@@ -151,6 +153,44 @@ async fn injects_messages_and_balances_shared_subscriptions() {
     jobs.sort();
     assert_eq!(jobs, ["job-0", "job-1", "job-2", "job-3"], "every job once");
     assert_eq!(got, [2, 2], "each job goes to exactly one worker, in turn");
+}
+
+/// The members of each shared subscription take turns, whatever other groups receive in between.
+#[tokio::test]
+async fn every_shared_group_takes_its_own_turns() {
+    let broker = TestBroker::start().await.expect("broker");
+    let mut members = Vec::new();
+    for filter in ["$share/a/ta", "$share/a/ta", "$share/b/tb", "$share/b/tb"] {
+        let received = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&received);
+        let client = ClientBuilder::new(broker.url())
+            .expect("url")
+            .on_inbound(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+            .connect()
+            .await
+            .expect("connect");
+        client.subscribe([(filter, QoS::AtLeastOnce)]).await.expect("subscribe");
+        members.push((client, received));
+    }
+    for _ in 0..10 {
+        broker.publish(Publish::new("ta", "x"));
+        broker.publish(Publish::new("tb", "x"));
+    }
+    let counts = || -> Vec<usize> {
+        members
+            .iter()
+            .map(|(_, received)| received.load(Ordering::SeqCst))
+            .collect()
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while counts().iter().sum::<usize>() < 20 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(counts(), [5, 5, 5, 5]);
 }
 
 /// Two filters under one share name are two shared subscriptions ([MQTT-4.8.2]): a message

@@ -8,7 +8,9 @@
 
 use bytes::BytesMut;
 use libfuzzer_sys::fuzz_target;
-use mqtt_glide::codec::{DecodedFrame, PublishDelivery, V5Codec, encode_publish};
+use mqtt_glide::codec::{
+    DecodedFrame, EncodeError, OutboundTopicAlias, PublishDelivery, V5Codec, encode_publish_with_alias,
+};
 
 /// Bound on frames per input, so a run of tiny frames cannot make one input slow.
 const MAX_FRAMES: usize = 256;
@@ -27,8 +29,6 @@ fuzz_target!(|data: &[u8]| {
         let mut buf = BytesMut::new();
         let encoded = match &frame {
             DecodedFrame::Control(packet) => V5Codec::default().encode_packet(packet.clone(), &mut buf),
-            // An empty topic only makes sense with a connection-local alias; skip those.
-            DecodedFrame::Publish(publish) if publish.wire_topic_alias.is_some() => continue,
             DecodedFrame::Publish(publish) => {
                 let delivery = PublishDelivery {
                     dup: publish.meta.dup,
@@ -36,19 +36,31 @@ fuzz_target!(|data: &[u8]| {
                     qos: publish.meta.qos,
                     packet_id: publish.meta.packet_id,
                 };
-                encode_publish(&publish.message, delivery, 0, &mut buf)
+                let alias = publish
+                    .wire_topic_alias
+                    .map(|alias| match publish.message.topic.is_empty() {
+                        true => OutboundTopicAlias::Reuse(alias),
+                        false => OutboundTopicAlias::Assign(alias),
+                    });
+                encode_publish_with_alias(&publish.message, delivery, alias, 0, &mut buf)
             }
         };
-        // Some decodable packets are not ours to send (e.g. a client never encodes QoS 2
-        // or Subscription Identifiers on PUBLISH); refusing them is fine, panicking is not.
-        if encoded.is_err() {
-            continue;
+        // The encoder is stricter about text (control characters) than the decoder. Any other
+        // refusal of a packet that was on the wire is a bug.
+        match encoded {
+            Ok(()) => {}
+            Err(EncodeError::Malformed { .. }) => continue,
+            Err(error) => panic!("{frame:?} does not encode: {error}"),
         }
         let again = V5Codec::default()
             .decode_frame(&mut buf)
             .expect("re-encoded frame decodes")
             .expect("re-encoded frame is complete");
-        assert_eq!(again, without_server_only_fields(frame), "decode(encode(frame)) == frame");
+        assert_eq!(
+            again,
+            without_server_only_fields(frame),
+            "decode(encode(frame)) == frame"
+        );
         assert!(buf.is_empty(), "re-encoded frame has no trailing bytes");
     }
 });
