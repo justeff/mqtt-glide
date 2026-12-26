@@ -34,6 +34,8 @@ async fn start_light_service(broker_url: &str) -> Result<MqttClient, Box<dyn std
             let state = Publish::new(format!("state/{room}"), command.payload)
                 .qos(QoS::AtLeastOnce)
                 .retain(true);
+            // Fine for a few commands; a busy service publishes from another task, or a full
+            // channel holds up the PUBACK this waits for.
             if let Err(error) = reporter.send(state).await {
                 eprintln!("state report failed: {error}");
             }

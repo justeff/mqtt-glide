@@ -419,6 +419,9 @@ impl ConnectOptions {
     /// can pin. A decoded message costs about its wire size, except that every User Property
     /// costs about 70 bytes however short it is: a PUBLISH of this size made of empty User
     /// Properties decodes to roughly 14 times as much.
+    ///
+    /// Over WebSocket a server may put many packets into one message, which is taken in whole
+    /// first: up to 64 MiB, or twice this size if that is more.
     pub fn maximum_packet_size(mut self, maximum_packet_size: NonZeroU32) -> Self {
         self.max_packet_size = maximum_packet_size;
         self
@@ -518,7 +521,8 @@ impl ConnectOptions {
     /// It catches a broker that silently drops publishes while still answering pings: each lost
     /// publish would hold a slot of the send window until the connection ends. A resumed
     /// session resends the publish. A broker that answers, however slowly, is never blamed, nor
-    /// is time the client itself held things up. It fires after one to one and a half of the
+    /// is time the client itself held things up or the uplink was full: a request may then still
+    /// wait in a send buffer, so a publish lost under such a load is only noticed after it. It fires after one to one and a half of the
     /// timeout, never sooner than [`Self::ack_timeout`], and closes without a DISCONNECT, so the
     /// broker publishes the Will.
     ///
@@ -537,7 +541,7 @@ impl ConnectOptions {
     /// Sets the budget for the [`crate::MqttClient::shutdown`] drain (default:
     /// [`DEFAULT_SHUTDOWN_TIMEOUT`]).
     ///
-    /// The drain sends the queued commands, waits for the `PUBACK`s of outbound QoS 1
+    /// The drain sends the queued publishes, waits for the `PUBACK`s of outbound QoS 1
     /// publishes, then sends `DISCONNECT`; what is still unacknowledged when the budget
     /// runs out fails with [`crate::ClientError::ConnectionLost`].
     pub fn shutdown_timeout(mut self, shutdown_timeout: Duration) -> Self {

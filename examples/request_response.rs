@@ -28,11 +28,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         async move {
             while let Some(request) = requests.recv().await {
                 let answer = format!("pong for {}", String::from_utf8_lossy(&request.payload));
-                if let Some(reply) = Publish::reply_to(&request, answer)
-                    && let Err(error) = responder.send(reply.qos(QoS::AtLeastOnce)).await
-                {
-                    eprintln!("reply failed: {error}");
-                }
+                let Some(reply) = Publish::reply_to(&request, answer) else {
+                    continue;
+                };
+                // In a task of its own: waiting for the PUBACK here would hold up the sink the
+                // PUBACK arrives behind (see "Flow control" in the crate docs).
+                let responder = responder.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = responder.send(reply.qos(QoS::AtLeastOnce)).await {
+                        eprintln!("reply failed: {error}");
+                    }
+                });
             }
         }
     });
