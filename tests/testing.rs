@@ -1009,6 +1009,39 @@ async fn requesters_on_different_topics_do_not_wait_for_each_other() {
     }
 }
 
+/// A requester dropped during an outage unsubscribes once the connection is back, also with
+/// `fail_fast_when_disconnected`: its topic would else be restored on every reconnect and its
+/// messages reach the inbound sink.
+#[tokio::test]
+async fn a_requester_dropped_during_an_outage_unsubscribes_with_fail_fast() {
+    let broker = TestBroker::start().await.expect("broker");
+    let proxy = FaultProxy::start(([127, 0, 0, 1], broker.port()).into())
+        .await
+        .expect("proxy");
+    let asking = ClientBuilder::new(proxy.url())
+        .expect("url")
+        .client_id("asking")
+        .expect("client id")
+        .discard_inbound()
+        .options(|options| options.fail_fast_when_disconnected(true))
+        .reconnect(StandardReconnectPolicy::backoff(
+            Duration::from_millis(20),
+            Duration::from_millis(200),
+        ))
+        .connect()
+        .await
+        .expect("connect");
+    let requester = asking.requester("replies/dropped").await.expect("requester");
+    proxy.set_refusing(true);
+    proxy.reset_all();
+    wait_while(WAIT, "disconnected", || asking.is_connected()).await;
+    drop(requester);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    proxy.set_refusing(false);
+    wait_while(WAIT, "connected", || !asking.is_connected()).await;
+    wait_while(WAIT, "unsubscribed", || !broker.subscriptions("asking").is_empty()).await;
+}
+
 /// A requester whose last clone is dropped in a runtime that then goes away unrun still
 /// stops swallowing its topic: messages on it reach the inbound sink.
 #[tokio::test]

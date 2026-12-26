@@ -286,6 +286,9 @@ impl ConnectOptions {
     /// Commands are taken from the CONNACK on, also while the subscriptions are being restored
     /// and [`crate::MqttClient::is_connected`] is still `false`: they go out at once then.
     ///
+    /// Commands still waiting to be sent when the connection drops fail with it too. A QoS 1
+    /// publish already sent does not: the broker may have it.
+    ///
     /// Default `false`: queueing is what a resumable session wants, and the caller's wait is
     /// still bounded by [`Self::ack_timeout`]. Set it when a publish that cannot go out now is
     /// worthless (live telemetry) or the application keeps its own buffer.
@@ -418,7 +421,7 @@ impl ConnectOptions {
     /// Together with the capacity of the inbound sink this bounds the memory inbound messages
     /// can pin. A decoded message costs about its wire size, except that every User Property
     /// costs about 70 bytes however short it is: a PUBLISH of this size made of empty User
-    /// Properties decodes to roughly 14 times as much.
+    /// Properties decodes to roughly 17 to 26 times as much.
     ///
     /// Over WebSocket a server may put many packets into one message, which is taken in whole
     /// first: up to 64 MiB, or twice this size if that is more.

@@ -815,6 +815,12 @@ impl MqttClient {
         if self.handles.shutting_down.load(Ordering::Acquire) {
             return Err(ClientError::ShuttingDown);
         }
+        self.check_link()
+    }
+
+    /// Refuses a command while no connection is up, in fail-fast mode.
+    #[inline]
+    fn check_link(&self) -> Result<(), ClientError> {
         // The link, not Connected: while subscriptions are restored, commands go out at once.
         if self.fail_fast_when_disconnected && !self.link_up.load(Ordering::Acquire) {
             return Err(ClientError::NotConnected);
@@ -880,6 +886,8 @@ impl MqttClient {
             };
             match reserved {
                 Ok(Ok(permit)) => {
+                    // The connection may have gone meanwhile.
+                    self.check_link()?;
                     permit.send(command);
                     return Ok(deadline.map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now())));
                 }
