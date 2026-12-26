@@ -515,10 +515,9 @@ impl Reauth {
             auth,
             written: Arc::clone(&written),
         };
-        if control_tx.send(ControlMessage::Auth(Box::new(outbound))).await.is_err() {
-            let _ = reply.send(Err(ClientError::ConnectionLost));
-            return Err(ReadOutcome::WriteTaskGone.into());
-        }
+        // With the write task gone `conclude` answers the caller, with the reason if the broker
+        // sent one.
+        let _ = control_tx.send(ControlMessage::Auth(Box::new(outbound))).await;
         self.arm();
         self.state = State::Waiting {
             reply,

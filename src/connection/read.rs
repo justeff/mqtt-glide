@@ -35,8 +35,6 @@ pub(crate) enum ReadOutcome {
     InboundSinkClosed,
     /// Peer closed the TCP stream.
     PeerClosed,
-    /// The write task ended first and dropped the control channel: its outcome decides.
-    WriteTaskGone,
     /// Socket / decode I/O failure.
     Transport(TransportError),
     /// Broker sent DISCONNECT with a reason code (classified in the coordinator).
@@ -253,18 +251,8 @@ where
                 let mut pending = frame;
                 for burst_idx in 0..read_burst {
                     // Anything else may wait or end the session: the PUBACKs before it go first.
-                    if !matches!(pending, Some(Ok((DecodedFrame::Control(Packet::PublishAck(_)), _))))
-                        && let Err(end) = answers.send_publish_acks().await
-                    {
-                        // The write task is gone, but a DISCONNECT the broker sent behind the
-                        // PUBACKs still says why the connection ended (a takeover, a redirect).
-                        if let Some(Ok((DecodedFrame::Control(packet @ Packet::Disconnect(_)), wire_len))) = pending {
-                            return dispatch_control(packet, wire_len, &mut answers)
-                                .await
-                                .err()
-                                .unwrap_or(end);
-                        }
-                        return end;
+                    if !matches!(pending, Some(Ok((DecodedFrame::Control(Packet::PublishAck(_)), _)))) {
+                        answers.send_publish_acks().await;
                     }
                     match pending {
                         None => return ReadOutcome::PeerClosed.into(),
@@ -317,7 +305,7 @@ where
                     }
 
                     if cancel.is_cancelled() {
-                        let _ = answers.send_publish_acks().await;
+                        answers.send_publish_acks().await;
                         return ReadOutcome::Cancelled.into();
                     }
                     if burst_idx + 1 == read_burst {
@@ -332,12 +320,8 @@ where
                 }
                 // Only now: nothing more is buffered, so a broker that waits for these PUBACKs
                 // before it sends more (its window is full) gets them without delay.
-                if let Err(end) = answers.send_publish_acks().await {
-                    return end;
-                }
-                if acks.send(control_tx).await.is_err() {
-                    return ReadOutcome::WriteTaskGone.into();
-                }
+                answers.send_publish_acks().await;
+                acks.send(control_tx).await;
             }
         }
     }
@@ -380,21 +364,23 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcksOut<W> {
     }
 
     /// Writes the held PUBACKs, or queues them for the write task if it holds the writer.
-    async fn send(&mut self, control_tx: &mpsc::Sender<ControlMessage>) -> Result<(), ()> {
-        match self.write_now() {
-            Written::All => Ok(()),
-            Written::Buffered => control_tx.send(ControlMessage::FlushWrites).await.map_err(|_| ()),
+    async fn send(&mut self, control_tx: &mpsc::Sender<ControlMessage>) {
+        let message = match self.write_now() {
+            Written::All => return,
+            Written::Buffered => ControlMessage::FlushWrites,
             Written::WriterBusy => {
-                if self.writer.pending_acks().push(&mut self.ids) {
-                    control_tx.send(ControlMessage::AcksPending).await.map_err(|_| ())?;
+                if !self.writer.pending_acks().push(&mut self.ids) {
+                    return;
                 }
-                Ok(())
+                ControlMessage::AcksPending
             }
             Written::Refused => {
                 self.writer.pending_acks().push(&mut self.ids);
-                control_tx.send(ControlMessage::AcksPending).await.map_err(|_| ())
+                ControlMessage::AcksPending
             }
-        }
+        };
+        // Refused by a write task that is gone: see `hand_over`.
+        let _ = control_tx.send(message).await;
     }
 
     /// On exit: like [`Self::send`] without waiting. The write task's drain feeds the queue
@@ -705,11 +691,7 @@ async fn accept_publish_preferring_completed_push<H: InboundSink, W: AsyncWrite 
         Err(InboundTrySendError::Closed(_)) => Err(ReadOutcome::InboundSinkClosed.into()),
         Err(InboundTrySendError::Full(message)) => {
             // The wait can be long: let the broker have the PUBACKs it is owed meanwhile.
-            if acks.send(control_tx).await.is_err() {
-                // The connection is going down, which is no reason to stop the driver the way a
-                // closed sink is.
-                return Err(ReadOutcome::WriteTaskGone.into());
-            }
+            acks.send(control_tx).await;
             let _stall_guard = handoff_stalled.begin();
             let _stall_timer = stats.handoff_stall();
             tokio::select! {
@@ -766,25 +748,23 @@ async fn refuse_inherited_qos2_publish(
         properties: Default::default(),
         reason_string: None,
     };
-    send_ack(control_tx, ControlMessage::RefuseQos2(Packet::PublishReceived(refusal))).await
+    hand_over(control_tx, ControlMessage::RefuseQos2(Packet::PublishReceived(refusal))).await;
+    Ok(())
 }
 
 /// Hands an acknowledgement to the write task, waiting only while the channel is full.
+///
+/// A write task that is gone takes nothing any more, and the read task reads on: a DISCONNECT the
+/// broker sent before it closed the socket says why the connection ended (a takeover, a redirect).
+/// The supervisor stops the read task when none comes.
 ///
 /// `Sender::send` takes a unit of Tokio's cooperative budget even with room in the channel, and
 /// tasks woken through the LIFO slot (write task, then the publisher awaiting the PUBACK) share
 /// this task's budget. A burst of PUBACKs left the publisher too little to finish its window;
 /// resuming it woke a second worker, which often moved the connection to another core.
-async fn send_ack(control_tx: &mpsc::Sender<ControlMessage>, message: ControlMessage) -> Result<(), ReadEnd> {
-    let sent = match control_tx.try_send(message) {
-        Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(message)) => control_tx.send(message).await.is_ok(),
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
-    };
-    if sent {
-        Ok(())
-    } else {
-        Err(ReadOutcome::WriteTaskGone.into())
+async fn hand_over(control_tx: &mpsc::Sender<ControlMessage>, message: ControlMessage) {
+    if let Err(mpsc::error::TrySendError::Full(message)) = control_tx.try_send(message) {
+        let _ = control_tx.send(message).await;
     }
 }
 
@@ -813,43 +793,41 @@ impl<'a> BrokerAnswers<'a> {
     }
 
     /// Keeps a PUBACK for the end of the burst, unless the burst has grown large.
-    async fn hold(&mut self, ack: PublishAck, bytes: usize) -> Result<(), ReadEnd> {
+    async fn hold(&mut self, ack: PublishAck, bytes: usize) {
         self.publish_acks.push(ack);
         self.publish_acks_bytes += bytes;
         if self.publish_acks_bytes > CONTROL_QUEUE_BYTES {
-            self.send_publish_acks().await?;
+            self.send_publish_acks().await;
         }
-        Ok(())
     }
 
     /// Hands the PUBACKs read so far to the write task: one message for the burst, not one each.
-    async fn send_publish_acks(&mut self) -> Result<(), ReadEnd> {
+    async fn send_publish_acks(&mut self) {
         let acks = &mut self.publish_acks;
         let message = match acks.len() {
-            0 => return Ok(()),
+            0 => return,
             1 => ControlMessage::PublishAck(acks.remove(0)),
             // The next burst starts with room for as many.
             _ => ControlMessage::PublishAcks(std::mem::replace(acks, Vec::with_capacity(acks.len()))),
         };
         let bytes = std::mem::take(&mut self.publish_acks_bytes);
-        self.send(message, bytes).await
+        self.send(message, bytes).await;
     }
 
     /// Hands over one message, first waiting until the write task has handled enough older ones.
-    async fn send(&mut self, message: ControlMessage, bytes: usize) -> Result<(), ReadEnd> {
+    async fn send(&mut self, message: ControlMessage, bytes: usize) {
         let channel = self.control_tx;
         self.keep_newest(channel.max_capacity() - channel.capacity());
         if self.queued_bytes + bytes > CONTROL_QUEUE_BYTES {
             while self.queued_bytes + bytes > CONTROL_QUEUE_BYTES && !self.queued.is_empty() {
                 self.keep_newest(self.queued.len() - 1);
             }
-            // That many free slots: only the messages still counted are left in the channel. A
-            // write task that is gone shows below.
+            // That many free slots: only the messages still counted are left in the channel.
             let _ = channel.reserve_many(channel.max_capacity() - self.queued.len()).await;
         }
         self.queued.push_back(bytes);
         self.queued_bytes += bytes;
-        send_ack(channel, message).await
+        hand_over(channel, message).await;
     }
 
     fn keep_newest(&mut self, count: usize) {
@@ -863,14 +841,14 @@ async fn dispatch_control(packet: Packet, wire_len: u32, answers: &mut BrokerAns
     // With what it takes decoded, or a flood of small PUBACKs would count for next to nothing.
     let bytes = wire_len as usize + size_of::<PublishAck>();
     match packet {
-        Packet::PingResponse => Ok(()),
+        Packet::PingResponse => {}
         Packet::Disconnect(disconnect) => {
             // [MQTT-3.14.2-2] forbids it from a server; the connection ends anyway, so the
             // value is only ignored and named for whoever debugs the broker.
             if let Some(seconds) = disconnect.session_expiry_interval {
                 tracing::debug!(seconds, "ignoring Session Expiry Interval in broker DISCONNECT");
             }
-            Err(ReadOutcome::BrokerDisconnect(Box::new(disconnect)).into())
+            return Err(ReadOutcome::BrokerDisconnect(Box::new(disconnect)).into());
         }
         Packet::SubscribeAck(ack) => answers.send(ControlMessage::SubscribeAck(ack), bytes).await,
         Packet::UnsubscribeAck(ack) => answers.send(ControlMessage::UnsubscribeAck(ack), bytes).await,
@@ -893,24 +871,29 @@ async fn dispatch_control(packet: Packet, wire_len: u32, answers: &mut BrokerAns
                 .await
         }
         // PUBREC and PUBCOMP answer a QoS 2 PUBLISH or PUBREL, which this client never sends.
-        Packet::PublishReceived(_) | Packet::PublishComplete(_) => Err(ReadEnd::protocol(
-            ProtocolError::Violation("QoS 2 control packets are not supported".into()),
-            DisconnectReason::ProtocolError,
-        )),
+        Packet::PublishReceived(_) | Packet::PublishComplete(_) => {
+            return Err(ReadEnd::protocol(
+                ProtocolError::Violation("QoS 2 control packets are not supported".into()),
+                DisconnectReason::ProtocolError,
+            ));
+        }
         // Without an Authentication Method in CONNECT the broker must not send AUTH
         // ([MQTT-4.12.0-6], §3.15): a Protocol Error, as before the CONNACK.
-        Packet::Auth(_) => Err(ReadEnd::protocol(
-            ProtocolError::Violation("AUTH without an Authentication Method in CONNECT".into()),
-            DisconnectReason::ProtocolError,
-        )),
+        Packet::Auth(_) => {
+            return Err(ReadEnd::protocol(
+                ProtocolError::Violation("AUTH without an Authentication Method in CONNECT".into()),
+                DisconnectReason::ProtocolError,
+            ));
+        }
         other => {
             let error = ProtocolError::Violation(detail!(
                 "unexpected control packet on connected session: {:?}",
                 other.packet_type()
             ));
-            Err(ReadEnd::protocol(error, DisconnectReason::ProtocolError))
+            return Err(ReadEnd::protocol(error, DisconnectReason::ProtocolError));
         }
     }
+    Ok(())
 }
 
 /// The next frame. Has it to wait for the socket, it marks the socket read dry first: the
@@ -1156,6 +1139,8 @@ mod tests {
         let _held = writer.lock().await; // the PUBACKs must go to the write task
         let (control_tx, control_rx) = mpsc::channel(8);
         drop(control_rx); // the write task has ended
+        let cancel = StopSignal::new();
+        cancel.cancel(); // so the supervisor stops this one
 
         let outcome = accept_publish_preferring_completed_push(
             &tx,
@@ -1163,12 +1148,12 @@ mod tests {
             &control_tx,
             &mut acks,
             &crate::stats::Stats::default(),
-            &StopSignal::new(),
+            &cancel,
             &super::HandoffStall::default(),
             &AtomicBool::new(false),
         )
         .await;
-        assert_eq!(outcome.expect_err("cut off").outcome, ReadOutcome::WriteTaskGone);
+        assert_eq!(outcome.expect_err("cut off").outcome, ReadOutcome::Cancelled);
         assert!(!tx.is_disconnected(), "the application's sink is open");
     }
 
@@ -1185,12 +1170,12 @@ mod tests {
         let writer = acks.writer.clone();
         let (control_tx, _control_rx) = mpsc::channel(8);
         let held = writer.lock().await;
-        acks.send(&control_tx).await.expect("queued while the writer is taken");
+        acks.send(&control_tx).await;
         assert_eq!(writer.pending_acks().len(), 3);
         assert!(acks.window_full(), "queued for the write task, not sent");
         drop(held);
         acks.hold(std::num::NonZeroU16::new(4).unwrap());
-        acks.send(&control_tx).await.expect("written");
+        acks.send(&control_tx).await;
         assert!(!acks.window_full(), "all written");
     }
 
@@ -1199,7 +1184,7 @@ mod tests {
     async fn failed_flush_goes_to_the_write_task() {
         let mut acks = acks_on(BrokenSocket, 0);
         let (control_tx, mut control_rx) = mpsc::channel(8);
-        acks.send(&control_tx).await.expect("control channel open");
+        acks.send(&control_tx).await;
         assert!(matches!(control_rx.try_recv(), Ok(super::ControlMessage::FlushWrites)));
         assert_eq!(
             acks.writer.lock().await.write_buffer().len(),
@@ -1215,7 +1200,7 @@ mod tests {
         let mut acks = acks_on(tokio::io::sink(), 0);
         acks.writer.pending_acks().close();
         let (control_tx, mut control_rx) = mpsc::channel(8);
-        acks.send(&control_tx).await.expect("control channel open");
+        acks.send(&control_tx).await;
         assert!(control_rx.try_recv().is_err(), "nothing for the write task");
         assert!(acks.ids.is_empty());
         assert!(acks.writer.lock().await.write_buffer().is_empty(), "nothing written");
@@ -1227,7 +1212,7 @@ mod tests {
     async fn refused_puback_goes_to_the_write_task() {
         let mut acks = acks_on(tokio::io::sink(), 3);
         let (control_tx, mut control_rx) = mpsc::channel(8);
-        acks.send(&control_tx).await.expect("control channel open");
+        acks.send(&control_tx).await;
         assert!(matches!(control_rx.try_recv(), Ok(super::ControlMessage::AcksPending)));
         let queued: Vec<u16> = acks
             .writer
@@ -1250,8 +1235,8 @@ mod tests {
         // A task of its own, like the read task: polled with a cooperative budget.
         tokio::spawn(async move {
             for sent in 0..200 {
-                let outcome = super::send_ack(&control_tx, super::ControlMessage::FlushWrites).now_or_never();
-                assert!(matches!(outcome, Some(Ok(()))), "acknowledgement {sent} waited");
+                let outcome = super::hand_over(&control_tx, super::ControlMessage::FlushWrites).now_or_never();
+                assert!(outcome.is_some(), "acknowledgement {sent} waited");
             }
         })
         .await
@@ -1313,24 +1298,24 @@ mod tests {
         let mut answers = super::BrokerAnswers::new(&control_tx);
         let quarter = super::CONTROL_QUEUE_BYTES / 4;
         for sent in 0..20 {
-            answers.hold(puback(), quarter).await.expect("held");
+            answers.hold(puback(), quarter).await;
             let handed_over = answers.send_publish_acks().now_or_never();
-            assert!(matches!(handed_over, Some(Ok(()))), "message {sent} waited");
+            assert!(handed_over.is_some(), "message {sent} waited");
             if sent > 0 {
                 control_rx.try_recv().expect("the write task is one behind");
             }
         }
         // One is queued; three more fit, the next waits for the oldest.
         for _ in 0..3 {
-            answers.hold(puback(), quarter).await.expect("held");
-            answers.send_publish_acks().await.expect("fits");
+            answers.hold(puback(), quarter).await;
+            answers.send_publish_acks().await;
         }
-        answers.hold(puback(), quarter).await.expect("held");
+        answers.hold(puback(), quarter).await;
         let waiting = answers.send_publish_acks();
         tokio::pin!(waiting);
         assert!(futures_util::poll!(waiting.as_mut()).is_pending(), "over the limit");
         control_rx.try_recv().expect("oldest");
-        assert!(matches!(futures_util::poll!(waiting), std::task::Poll::Ready(Ok(()))));
+        assert!(matches!(futures_util::poll!(waiting), std::task::Poll::Ready(())));
     }
 
     /// PUBACKs kept for the end of a burst count too: 64 large ones would pass the limit together.
@@ -1339,36 +1324,32 @@ mod tests {
         let (control_tx, mut control_rx) = mpsc::channel(8);
         let mut answers = super::BrokerAnswers::new(&control_tx);
         for _ in 0..3 {
-            answers
-                .hold(puback(), super::CONTROL_QUEUE_BYTES / 2)
-                .await
-                .expect("held");
+            answers.hold(puback(), super::CONTROL_QUEUE_BYTES / 2).await;
         }
         assert!(matches!(control_rx.try_recv(), Ok(super::ControlMessage::PublishAcks(acks)) if acks.len() == 3));
         assert!(answers.publish_acks.is_empty());
     }
 
-    /// A full channel still holds the read task back, and a closed one ends it.
+    /// A full channel still holds the read task back, a closed one does not.
     #[tokio::test]
     async fn acknowledgement_waits_for_room_in_a_full_channel() {
         let (control_tx, mut control_rx) = mpsc::channel(1);
         control_tx.try_send(super::ControlMessage::FlushWrites).expect("fill");
 
-        let waiting = super::send_ack(&control_tx, super::ControlMessage::AcksPending);
+        let waiting = super::hand_over(&control_tx, super::ControlMessage::AcksPending);
         tokio::pin!(waiting);
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
         assert!(matches!(
             control_rx.recv().await,
             Some(super::ControlMessage::FlushWrites)
         ));
-        assert!(waiting.await.is_ok());
+        waiting.await;
         assert!(matches!(
             control_rx.recv().await,
             Some(super::ControlMessage::AcksPending)
         ));
 
         drop(control_rx);
-        let gone = super::send_ack(&control_tx, super::ControlMessage::FlushWrites).await;
-        assert_eq!(gone.expect_err("closed").outcome, ReadOutcome::WriteTaskGone);
+        super::hand_over(&control_tx, super::ControlMessage::FlushWrites).await;
     }
 }
