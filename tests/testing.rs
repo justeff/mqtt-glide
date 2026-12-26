@@ -7,8 +7,8 @@ use std::time::Duration;
 use mqtt_glide::bytes::Bytes;
 use mqtt_glide::testing::{AuthStep, FaultProxy, PubAck, TestBroker};
 use mqtt_glide::{
-    ClientBuilder, ClientError, ConnectError, Delivery, InboundMessage, MqttClient, Publish, QoS,
-    StandardReconnectPolicy, Subscription, WillMessage,
+    ClientBuilder, ClientError, ConnectError, ConnectionOutcome, Delivery, InboundMessage, MqttClient, Publish, QoS,
+    SessionPhase, ShutdownError, StandardReconnectPolicy, Subscription, WillMessage,
 };
 use mqtt_glide::{ConnectAckReason, DisconnectReason, PublishAckReason, SubscribeAckReason, TransportError};
 use tokio::sync::mpsc;
@@ -153,6 +153,46 @@ async fn injects_messages_and_balances_shared_subscriptions() {
     jobs.sort();
     assert_eq!(jobs, ["job-0", "job-1", "job-2", "job-3"], "every job once");
     assert_eq!(got, [2, 2], "each job goes to exactly one worker, in turn");
+}
+
+/// A shutdown while the driver waits to reconnect is the last phase, not the loss before it.
+#[tokio::test]
+async fn a_shutdown_between_attempts_is_the_last_phase() {
+    for drop_handle in [false, true] {
+        let broker = TestBroker::start().await.expect("broker");
+        let client = ClientBuilder::new(broker.url())
+            .expect("url")
+            .discard_inbound()
+            .reconnect(StandardReconnectPolicy::backoff(
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            ))
+            .connect()
+            .await
+            .expect("connect");
+        let mut phase = client.session_phase();
+        broker.refuse_connections(Some(ConnectAckReason::ServerUnavailable));
+        broker.drop_connections();
+        phase
+            .wait_for(|phase| matches!(phase, SessionPhase::Disconnected(ConnectionOutcome::Transport(_))))
+            .await
+            .expect("lost");
+        let expected = if drop_handle {
+            drop(client);
+            ShutdownError::ClientDropped
+        } else {
+            client.shutdown().await;
+            ShutdownError::Requested
+        };
+        tokio::time::timeout(WAIT, async { while phase.changed().await.is_ok() {} })
+            .await
+            .expect("the driver ends");
+        assert!(
+            matches!(&*phase.borrow(), SessionPhase::Disconnected(ConnectionOutcome::Shutdown(why)) if *why == expected),
+            "{:?}",
+            *phase.borrow()
+        );
+    }
 }
 
 /// The members of each shared subscription take turns, whatever other groups receive in between.
@@ -463,7 +503,7 @@ async fn refusals_and_rejections_reach_the_application() {
     assert!(
         matches!(
             &refused,
-            Err(ConnectError::Failed(mqtt_glide::ConnectionOutcome::Transport(
+            Err(ConnectError::Failed(ConnectionOutcome::Transport(
                 TransportError::ConnectRefused {
                     reason: ConnectAckReason::ServerUnavailable,
                     ..
@@ -718,7 +758,7 @@ async fn the_builder_reconnects_by_default_but_fails_the_first_connect_at_once()
     assert!(
         matches!(
             &refused,
-            Err(ConnectError::Failed(mqtt_glide::ConnectionOutcome::Transport(TransportError::Connection(failure))))
+            Err(ConnectError::Failed(ConnectionOutcome::Transport(TransportError::Connection(failure))))
                 if failure.kind() == Some(std::io::ErrorKind::ConnectionRefused)
         ),
         "the I/O error's kind is kept: {:?}",
@@ -2296,9 +2336,10 @@ async fn disconnect_all_reaches_the_clients_with_its_reason() {
     let reason = tokio::time::timeout(WAIT, async {
         loop {
             phase.changed().await.expect("driver alive");
-            if let mqtt_glide::SessionPhase::Disconnected(mqtt_glide::ConnectionOutcome::Transport(
-                TransportError::BrokerDisconnect { reason, .. },
-            )) = &*phase.borrow_and_update()
+            if let SessionPhase::Disconnected(ConnectionOutcome::Transport(TransportError::BrokerDisconnect {
+                reason,
+                ..
+            })) = &*phase.borrow_and_update()
             {
                 return *reason;
             }

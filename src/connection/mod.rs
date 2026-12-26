@@ -454,7 +454,14 @@ impl<H: InboundSink> Connection<H> {
             lifecycle: Arc::clone(&self.channels.lifecycle),
         };
         loop {
+            // Asked for between two attempts: no session is there to report it.
             if self.cancel.is_cancelled() {
+                let shutdown = if self.handles_dropped() {
+                    ShutdownError::ClientDropped
+                } else {
+                    ShutdownError::Requested
+                };
+                self.report_phase(SessionPhase::Disconnected(ConnectionOutcome::Shutdown(shutdown)));
                 self.fail_carried();
                 return Ok(());
             }
@@ -1018,6 +1025,8 @@ impl<H: InboundSink> Connection<H> {
         match &outcome {
             // A shutdown (requested, or cancelled before it could drain) ends the driver as asked.
             ConnectionOutcome::Shutdown(_) => SessionDisposition::Stop(Ok(())),
+            // Asked for while this session ended: [`Self::run`] stops, the policy has no say.
+            _ if self.cancel.is_cancelled() => SessionDisposition::Retry,
             ConnectionOutcome::Fatal(_) => SessionDisposition::Stop(Err(outcome)),
             ConnectionOutcome::Auth(_) | ConnectionOutcome::Transport(_) | ConnectionOutcome::Protocol(_) => {
                 match self.reconnect_delay(&outcome, session_lasted) {
@@ -1051,23 +1060,19 @@ impl<H: InboundSink> Connection<H> {
         }
     }
 
+    /// Waits out the reconnect delay, or until a shutdown.
     async fn backoff_then_retry(&mut self, delay: Duration) -> SessionDisposition {
         self.channels
             .replenish_session_channels(self.options.command_channel_capacity.get());
 
-        if self.cancel.is_cancelled() {
-            return SessionDisposition::Stop(Ok(()));
-        }
-        if delay.is_zero() {
-            return SessionDisposition::Retry;
-        }
-
-        tokio::select! {
-            () = tokio::time::sleep(delay) => SessionDisposition::Retry,
-            () = self.cancel.cancelled() => {
-                SessionDisposition::Stop(Ok(()))
+        if !delay.is_zero() {
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                // [`Self::run`] stops before the next attempt.
+                () = self.cancel.cancelled() => {}
             }
         }
+        SessionDisposition::Retry
     }
 
     /// Waits for both session tasks; the write task's command receiver goes back into
