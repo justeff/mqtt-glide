@@ -20,8 +20,8 @@ use crate::codec::v5::ToReasonCode;
 use crate::codec::{
     Auth, AuthReasonCode, ConnectAck, ConnectAckReason, DecodeError, DecodedFrame, Disconnect, DisconnectReason,
     Packet, PublishAck, PublishAckReason, PublishDelivery, PublishMessage, PublishProperties, QoS, RetainHandling,
-    SubscribeAck, SubscribeAckReason, UnsubscribeAck, UnsubscribeAckReason, UserProperties, UserProperty, V5Codec,
-    WillMessage, encode_publish,
+    Subscribe, SubscribeAck, SubscribeAckReason, Unsubscribe, UnsubscribeAck, UnsubscribeAckReason, UserProperties,
+    UserProperty, V5Codec, WillMessage, encode_publish,
 };
 use crate::util::topic_matches;
 
@@ -156,7 +156,8 @@ struct State {
     refused_filters: HashMap<String, SubscribeAckReason>,
     /// Topic filters every UNSUBSCRIBE gets refused, with the reason code to answer.
     refused_unsubscribes: HashMap<String, UnsubscribeAckReason>,
-    shared_cursor: usize,
+    /// Messages each shared subscription (share name, filter) has had: its members take turns.
+    shared_turns: HashMap<(ByteString, ByteString), usize>,
     /// Sessions of disconnected clients, by Client Identifier.
     sessions: HashMap<String, Session>,
     /// Accept QoS 1 PUBLISHes without answering them (PUBACKs lost on the way).
@@ -938,24 +939,19 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
 
     let mut clean_disconnect = false;
     let mut reauthenticating = false;
-    loop {
+    // Why the broker ends the connection, if it is the one to end it.
+    let refusal = loop {
         let frame = tokio::select! {
             frame = frames.next() => frame,
             // The broker ended the connection with a DISCONNECT of its own: it reads nothing
             // after it ([MQTT-3.14.4-2]).
-            _ = &mut writer.0 => break,
+            _ = &mut writer.0 => break None,
         };
         let frame = match frame {
             Some(Ok((frame, _))) => frame,
             // A Malformed Packet or Protocol Error: a DISCONNECT with its reason (§4.13).
-            Some(Err(error)) => {
-                if !matches!(error, DecodeError::Io(_)) {
-                    let reason = error.to_reason_code();
-                    let _ = tx.send(Outgoing::Packet(Packet::Disconnect(Disconnect::new(reason))));
-                }
-                break;
-            }
-            None => break,
+            Some(Err(error)) => break (!matches!(error, DecodeError::Io(_))).then(|| error.to_reason_code()),
+            None => break None,
         };
         match frame {
             DecodedFrame::Publish(packet) => {
@@ -968,9 +964,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                     retain: packet.meta.retain,
                 };
                 if !fits(&delivery, 0) {
-                    let refusal = Disconnect::new(DisconnectReason::MalformedPacket);
-                    let _ = tx.send(Outgoing::Packet(Packet::Disconnect(refusal)));
-                    break;
+                    break Some(DisconnectReason::MalformedPacket);
                 }
                 let received = ReceivedPublish {
                     client_id: client_id.clone(),
@@ -1010,116 +1004,8 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                     })));
                 }
             }
-            DecodedFrame::Control(Packet::Subscribe(subscribe)) => {
-                let mut status = Vec::with_capacity(subscribe.topic_filters.len());
-                let mut retained = Vec::new();
-                {
-                    let mut state = lock(&shared);
-                    for (filter, options) in &subscribe.topic_filters {
-                        if crate::util::check_topic_filter(filter).is_err() {
-                            status.push(SubscribeAckReason::TopicFilterInvalid);
-                            continue;
-                        }
-                        if let Some(reason) = state.refused_filters.get(&**filter) {
-                            status.push(*reason);
-                            continue;
-                        }
-                        let (group, filter) = split_shared(filter);
-                        let qos = options.qos.min(QoS::AtLeastOnce);
-                        status.push(if qos == QoS::AtMostOnce {
-                            SubscribeAckReason::GrantedQos0
-                        } else {
-                            SubscribeAckReason::GrantedQos1
-                        });
-                        // Retain Handling (§3.8.3.1): 0 always, 1 only for a new subscription,
-                        // 2 never; a shared subscription gets none ([MQTT-3.8.4-4]).
-                        let existed = state.connections.get(&id).is_some_and(|conn| {
-                            conn.subscriptions
-                                .iter()
-                                .any(|sub| sub.filter == filter && sub.group == group)
-                        });
-                        let send_retained = match options.retain_handling {
-                            RetainHandling::AtSubscribe => true,
-                            RetainHandling::AtSubscribeNew => !existed,
-                            RetainHandling::NoAtSubscribe => false,
-                        };
-                        if group.is_none() && send_retained {
-                            retained.extend(
-                                state
-                                    .retained
-                                    .iter()
-                                    .filter(|(topic, _)| topic_matches(&filter, topic))
-                                    .map(|(_, delivery)| Delivery {
-                                        qos: delivery.qos.min(qos),
-                                        ..delivery.clone()
-                                    }),
-                            );
-                        }
-                        if let Some(conn) = state.connections.get_mut(&id) {
-                            conn.subscriptions
-                                .retain(|sub| !(sub.filter == filter && sub.group == group));
-                            conn.subscriptions.push(Subscription {
-                                filter,
-                                group,
-                                qos,
-                                no_local: options.no_local,
-                                retain_as_published: options.retain_as_published,
-                            });
-                        }
-                    }
-                    // The SUBACK, then the retained messages, under the lock: a message routed
-                    // meanwhile comes after them, not before.
-                    let _ = tx.send(Outgoing::Packet(Packet::SubscribeAck(SubscribeAck {
-                        packet_id: subscribe.packet_id,
-                        status,
-                        properties: Vec::new(),
-                        reason_string: None,
-                    })));
-                    if let Some(conn) = state.connections.get_mut(&id) {
-                        for delivery in retained {
-                            conn.deliver(delivery);
-                        }
-                    }
-                }
-                shared.changed.notify_waiters();
-            }
-            DecodedFrame::Control(Packet::Unsubscribe(unsubscribe)) => {
-                let status = {
-                    let mut state = lock(&shared);
-                    let state = &mut *state;
-                    let conn = state.connections.get_mut(&id);
-                    let mut status = Vec::new();
-                    if let Some(conn) = conn {
-                        for filter in &unsubscribe.topic_filters {
-                            if crate::util::check_topic_filter(filter).is_err() {
-                                status.push(UnsubscribeAckReason::TopicFilterInvalid);
-                                continue;
-                            }
-                            if let Some(&reason) = state.refused_unsubscribes.get(&**filter) {
-                                status.push(reason);
-                                continue;
-                            }
-                            let (group, filter) = split_shared(filter);
-                            let before = conn.subscriptions.len();
-                            conn.subscriptions
-                                .retain(|sub| !(sub.filter == filter && sub.group == group));
-                            status.push(if conn.subscriptions.len() < before {
-                                UnsubscribeAckReason::Success
-                            } else {
-                                UnsubscribeAckReason::NoSubscriptionExisted
-                            });
-                        }
-                    }
-                    status
-                };
-                let _ = tx.send(Outgoing::Packet(Packet::UnsubscribeAck(UnsubscribeAck {
-                    packet_id: unsubscribe.packet_id,
-                    status,
-                    properties: Vec::new(),
-                    reason_string: None,
-                })));
-                shared.changed.notify_waiters();
-            }
+            DecodedFrame::Control(Packet::Subscribe(packet)) => subscribe(&shared, id, &tx, packet),
+            DecodedFrame::Control(Packet::Unsubscribe(packet)) => unsubscribe(&shared, id, &tx, packet),
             DecodedFrame::Control(Packet::PingRequest) => {
                 let _ = tx.send(Outgoing::Packet(Packet::PingResponse));
             }
@@ -1138,10 +1024,7 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                         .as_ref()
                         .is_none_or(|(method, _)| Some(method) != auth_method.as_ref())
                 {
-                    let _ = tx.send(Outgoing::Packet(Packet::Disconnect(Disconnect::new(
-                        DisconnectReason::BadAuthenticationMethod,
-                    ))));
-                    break;
+                    break Some(DisconnectReason::BadAuthenticationMethod);
                 }
                 let step = answer.filter(|_| valid).map(|(_, answer)| {
                     answer(&AuthRequest {
@@ -1164,19 +1047,9 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                         reauthenticating = false;
                         let _ = tx.send(Outgoing::Packet(auth_packet(AuthReasonCode::Success, method, data)));
                     }
-                    Some(AuthStep::Refuse) => {
-                        let _ = tx.send(Outgoing::Packet(Packet::Disconnect(Disconnect::new(
-                            DisconnectReason::NotAuthorized,
-                        ))));
-                        break;
-                    }
+                    Some(AuthStep::Refuse) => break Some(DisconnectReason::NotAuthorized),
                     // AUTH without an exchange to belong to ([MQTT-4.12.0-7], [MQTT-4.12.1-1]).
-                    None => {
-                        let _ = tx.send(Outgoing::Packet(Packet::Disconnect(Disconnect::new(
-                            DisconnectReason::ProtocolError,
-                        ))));
-                        break;
-                    }
+                    None => break Some(DisconnectReason::ProtocolError),
                 }
             }
             DecodedFrame::Control(Packet::PublishAck(ack)) => {
@@ -1194,10 +1067,13 @@ async fn serve(shared: Arc<Shared>, id: u64, stream: TcpStream) {
                 {
                     conn.session_expiry = expiry;
                 }
-                break;
+                break None;
             }
             DecodedFrame::Control(_) => {}
         }
+    };
+    if let Some(reason) = refusal {
+        let _ = tx.send(Outgoing::Packet(Packet::Disconnect(Disconnect::new(reason))));
     }
 
     let will = {
@@ -1286,9 +1162,126 @@ impl Drop for AbortOnDrop {
 }
 
 fn unregister(shared: &Shared, id: u64) {
-    let mut state = lock(shared);
-    state.connections.remove(&id);
-    state.connecting.remove(&id);
+    let _ = lock(shared).end_connection(id);
+}
+
+/// Answers a SUBSCRIBE of connection `id`, with the retained messages that go with it.
+fn subscribe(shared: &Shared, id: u64, tx: &mpsc::UnboundedSender<Outgoing>, subscribe: Subscribe) {
+    let mut status = Vec::with_capacity(subscribe.topic_filters.len());
+    let mut retained = Vec::new();
+    {
+        let mut state = lock(shared);
+        // Dropped meanwhile: nobody to answer.
+        if !state.connections.contains_key(&id) {
+            return;
+        }
+        for (filter, options) in &subscribe.topic_filters {
+            if crate::util::check_topic_filter(filter).is_err() {
+                status.push(SubscribeAckReason::TopicFilterInvalid);
+                continue;
+            }
+            if let Some(reason) = state.refused_filters.get(&**filter) {
+                status.push(*reason);
+                continue;
+            }
+            let (group, filter) = split_shared(filter);
+            let qos = options.qos.min(QoS::AtLeastOnce);
+            status.push(if qos == QoS::AtMostOnce {
+                SubscribeAckReason::GrantedQos0
+            } else {
+                SubscribeAckReason::GrantedQos1
+            });
+            // Retain Handling (§3.8.3.1): 0 always, 1 only for a new subscription,
+            // 2 never; a shared subscription gets none ([MQTT-3.8.4-4]).
+            let existed = state.connections.get(&id).is_some_and(|conn| {
+                conn.subscriptions
+                    .iter()
+                    .any(|sub| sub.filter == filter && sub.group == group)
+            });
+            let send_retained = match options.retain_handling {
+                RetainHandling::AtSubscribe => true,
+                RetainHandling::AtSubscribeNew => !existed,
+                RetainHandling::NoAtSubscribe => false,
+            };
+            if group.is_none() && send_retained {
+                retained.extend(
+                    state
+                        .retained
+                        .iter()
+                        .filter(|(topic, _)| topic_matches(&filter, topic))
+                        .map(|(_, delivery)| Delivery {
+                            qos: delivery.qos.min(qos),
+                            ..delivery.clone()
+                        }),
+                );
+            }
+            if let Some(conn) = state.connections.get_mut(&id) {
+                conn.subscriptions
+                    .retain(|sub| !(sub.filter == filter && sub.group == group));
+                conn.subscriptions.push(Subscription {
+                    filter,
+                    group,
+                    qos,
+                    no_local: options.no_local,
+                    retain_as_published: options.retain_as_published,
+                });
+            }
+        }
+        // The SUBACK, then the retained messages, under the lock: a message routed
+        // meanwhile comes after them, not before.
+        let _ = tx.send(Outgoing::Packet(Packet::SubscribeAck(SubscribeAck {
+            packet_id: subscribe.packet_id,
+            status,
+            properties: Vec::new(),
+            reason_string: None,
+        })));
+        if let Some(conn) = state.connections.get_mut(&id) {
+            for delivery in retained {
+                conn.deliver(delivery);
+            }
+        }
+    }
+    shared.changed.notify_waiters();
+}
+
+/// Answers an UNSUBSCRIBE of connection `id`.
+fn unsubscribe(shared: &Shared, id: u64, tx: &mpsc::UnboundedSender<Outgoing>, unsubscribe: Unsubscribe) {
+    let status = {
+        let mut state = lock(shared);
+        let state = &mut *state;
+        // Dropped meanwhile: nobody to answer.
+        let Some(conn) = state.connections.get_mut(&id) else {
+            return;
+        };
+        let mut status = Vec::new();
+        for filter in &unsubscribe.topic_filters {
+            if crate::util::check_topic_filter(filter).is_err() {
+                status.push(UnsubscribeAckReason::TopicFilterInvalid);
+                continue;
+            }
+            if let Some(&reason) = state.refused_unsubscribes.get(&**filter) {
+                status.push(reason);
+                continue;
+            }
+            let (group, filter) = split_shared(filter);
+            let before = conn.subscriptions.len();
+            conn.subscriptions
+                .retain(|sub| !(sub.filter == filter && sub.group == group));
+            status.push(if conn.subscriptions.len() < before {
+                UnsubscribeAckReason::Success
+            } else {
+                UnsubscribeAckReason::NoSubscriptionExisted
+            });
+        }
+        status
+    };
+    let _ = tx.send(Outgoing::Packet(Packet::UnsubscribeAck(UnsubscribeAck {
+        packet_id: unsubscribe.packet_id,
+        status,
+        properties: Vec::new(),
+        reason_string: None,
+    })));
+    shared.changed.notify_waiters();
 }
 
 async fn write_loop(mut write: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<Outgoing>) {
@@ -1362,13 +1355,11 @@ fn route(shared: &Shared, from: Option<u64>, delivery: Delivery) {
             targets.push((*id, qos, rap));
         }
     }
-    for members in groups.values_mut() {
+    for (group, mut members) in groups {
         members.sort_by_key(|(id, _, _)| *id);
-        let pick = state.shared_cursor % members.len();
-        targets.push(members[pick]);
-    }
-    if !groups.is_empty() {
-        state.shared_cursor += 1;
+        let turn = state.shared_turns.entry(group).or_default();
+        targets.push(members[*turn % members.len()]);
+        *turn += 1;
     }
     // Forwarded as a live message: RETAIN only for Retain As Published ([MQTT-3.3.1-12], [MQTT-3.3.1-13]).
     let forward = |qos: QoS, rap: bool| Delivery {
