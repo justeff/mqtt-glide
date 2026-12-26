@@ -19,6 +19,13 @@ use crate::error::ClientError;
 /// written would then wait for the read task. The channel allocates as it fills.
 pub(crate) const CONTROL_CHANNEL_CAPACITY: usize = u16::MAX as usize + 128;
 
+/// How many bytes of the broker's answers the read task queues before it waits for the write task.
+///
+/// A PUBACK may carry a Reason String and User Properties of any size, so the number of messages
+/// alone does not bound the memory. About twice what a plain PUBACK for every packet identifier
+/// takes, so that wait stays out of a working connection's way.
+pub(crate) const CONTROL_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Prioritized control messages to the write task (PUBACK, protocol DISCONNECT, SUBACK).
 ///
 /// This path is separate from [`ClientCommand`] so control traffic is never

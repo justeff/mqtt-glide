@@ -84,7 +84,7 @@ fn spawn_read_task_with_handoff_cap<R>(framed: FramedRead<R, V5Codec>, handoff_c
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let (control_tx, control_rx) = mpsc::channel(8);
+    let (control_tx, control_rx) = mpsc::channel(crate::connection::CONTROL_CHANNEL_CAPACITY);
     let (stub_tx, stub_rx) = mpsc::channel(1);
     let (handoff_tx, handoff_rx) = flume::bounded(handoff_cap);
     let cancel = StopSignal::new();
@@ -922,6 +922,37 @@ async fn read_task_hands_over_a_burst_of_pubacks_at_once() {
     }
     assert!(matches!(next().await, ControlMessage::SubscribeAck(ack) if ack.packet_id.get() == 9));
     assert!(matches!(next().await, ControlMessage::PublishAck(ack) if ack.packet_id.get() == 6));
+    harness.cancel.cancel();
+}
+
+/// A broker that floods the client with large PUBACKs while the write task waits for the socket
+/// is read no further than [`CONTROL_QUEUE_BYTES`](crate::connection::CONTROL_QUEUE_BYTES).
+#[tokio::test(start_paused = true)]
+async fn large_pubacks_the_write_task_has_not_handled_stop_the_read_task() {
+    let puback = Packet::PublishAck(crate::codec::PublishAck {
+        packet_id: NonZeroU16::MIN,
+        reason_code: crate::codec::PublishAckReason::Success,
+        properties: Default::default(),
+        reason_string: Some("a".repeat(60_000).into()),
+    });
+    let mut wire = BytesMut::new();
+    tokio_util::codec::Encoder::encode(&mut V5Codec::with_max_packet_size(0), puback, &mut wire).expect("encode");
+    let (task_end, mut peer) = tokio::io::duplex(wire.len());
+    let mut harness = spawn_read_task(FramedRead::new(task_end, V5Codec::with_max_packet_size(0)));
+
+    let limit = crate::connection::CONTROL_QUEUE_BYTES;
+    let mut sent = 0;
+    while timeout(Duration::from_secs(1), peer.write_all(&wire)).await.is_ok() {
+        sent += wire.len();
+        assert!(sent < 2 * limit, "read on without a bound");
+    }
+    assert!(sent > limit - wire.len(), "stopped early, at {sent} bytes");
+
+    while harness.control_rx.try_recv().is_ok() {}
+    timeout(Duration::from_secs(1), peer.write_all(&wire[..1]))
+        .await
+        .expect("reads on once the write task caught up")
+        .expect("write");
     harness.cancel.cancel();
 }
 

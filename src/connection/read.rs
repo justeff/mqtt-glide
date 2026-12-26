@@ -1,5 +1,6 @@
 //! Read task: decode frames; control inline; PUBLISH → injectable handoff.
 
+use std::collections::VecDeque;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,7 +17,9 @@ use crate::codec::{
 };
 use crate::connection::reauth::{self, Reauth};
 use crate::connection::write::{SharedWriter, feed_inbound_publish_ack};
-use crate::connection::{ControlMessage, Generation, StopSignal, inbound_publish_policy, io_batch};
+use crate::connection::{
+    CONTROL_QUEUE_BYTES, ControlMessage, Generation, StopSignal, inbound_publish_policy, io_batch,
+};
 use crate::error::{ProtocolError, TransportError};
 use crate::inbound_sink::{InboundSink, InboundTrySendError};
 
@@ -203,8 +206,7 @@ where
     tokio::pin!(cancel_wait);
     // A frame read ahead of a re-authentication timeout, handled before anything else.
     let mut read_ahead = None;
-    // PUBACKs of the current burst, handed over together.
-    let mut publish_acks = Vec::new();
+    let mut answers = BrokerAnswers::new(control_tx);
 
     loop {
         // Do not put `#[cfg(test)]` on a `tokio::select!` arm — the macro rejects it.
@@ -251,14 +253,13 @@ where
                 let mut pending = frame;
                 for burst_idx in 0..read_burst {
                     // Anything else may wait or end the session: the PUBACKs before it go first.
-                    if !publish_acks.is_empty()
-                        && !matches!(pending, Some(Ok((DecodedFrame::Control(Packet::PublishAck(_)), _))))
-                        && let Err(end) = send_publish_acks(control_tx, &mut publish_acks).await
+                    if !matches!(pending, Some(Ok((DecodedFrame::Control(Packet::PublishAck(_)), _))))
+                        && let Err(end) = answers.send_publish_acks().await
                     {
                         // The write task is gone, but a DISCONNECT the broker sent behind the
                         // PUBACKs still says why the connection ended (a takeover, a redirect).
-                        if let Some(Ok((DecodedFrame::Control(packet @ Packet::Disconnect(_)), _))) = pending {
-                            return dispatch_control(packet, control_tx, &mut publish_acks)
+                        if let Some(Ok((DecodedFrame::Control(packet @ Packet::Disconnect(_)), wire_len))) = pending {
+                            return dispatch_control(packet, wire_len, &mut answers)
                                 .await
                                 .err()
                                 .unwrap_or(end);
@@ -307,16 +308,16 @@ where
                                 return end;
                             }
                         }
-                        Some(Ok((DecodedFrame::Control(packet), _wire_len))) => {
+                        Some(Ok((DecodedFrame::Control(packet), wire_len))) => {
                             inbound_activity.store(true, Ordering::Release);
-                            if let Err(end) = dispatch_control(packet, control_tx, &mut publish_acks).await {
+                            if let Err(end) = dispatch_control(packet, wire_len, &mut answers).await {
                                 return end;
                             }
                         }
                     }
 
                     if cancel.is_cancelled() {
-                        let _ = send_publish_acks(control_tx, &mut publish_acks).await;
+                        let _ = answers.send_publish_acks().await;
                         return ReadOutcome::Cancelled.into();
                     }
                     if burst_idx + 1 == read_burst {
@@ -331,7 +332,7 @@ where
                 }
                 // Only now: nothing more is buffered, so a broker that waits for these PUBACKs
                 // before it sends more (its window is full) gets them without delay.
-                if let Err(end) = send_publish_acks(control_tx, &mut publish_acks).await {
+                if let Err(end) = answers.send_publish_acks().await {
                     return end;
                 }
                 if acks.send(control_tx).await.is_err() {
@@ -787,25 +788,80 @@ async fn send_ack(control_tx: &mpsc::Sender<ControlMessage>, message: ControlMes
     }
 }
 
-/// Hands the PUBACKs read so far to the write task: one message for the burst, not one each.
-async fn send_publish_acks(
-    control_tx: &mpsc::Sender<ControlMessage>,
-    acks: &mut Vec<PublishAck>,
-) -> Result<(), ReadEnd> {
-    let message = match acks.len() {
-        0 => return Ok(()),
-        1 => ControlMessage::PublishAck(acks.remove(0)),
-        // The next burst starts with room for as many.
-        _ => ControlMessage::PublishAcks(std::mem::replace(acks, Vec::with_capacity(acks.len()))),
-    };
-    send_ack(control_tx, message).await
+/// The broker's answers (PUBACK, SUBACK, …) on their way to the write task, no more than
+/// [`CONTROL_QUEUE_BYTES`] of them queued at a time.
+struct BrokerAnswers<'a> {
+    control_tx: &'a mpsc::Sender<ControlMessage>,
+    /// PUBACKs of the current burst, handed over together, and their size.
+    publish_acks: Vec<PublishAck>,
+    publish_acks_bytes: usize,
+    /// Size of each message queued, oldest first, and their sum. Messages queued past
+    /// this struct (`AcksPending`, …) make it keep as many handled ones, never forget a queued one.
+    queued: VecDeque<usize>,
+    queued_bytes: usize,
 }
 
-async fn dispatch_control(
-    packet: Packet,
-    control_tx: &mpsc::Sender<ControlMessage>,
-    publish_acks: &mut Vec<PublishAck>,
-) -> Result<(), ReadEnd> {
+impl<'a> BrokerAnswers<'a> {
+    fn new(control_tx: &'a mpsc::Sender<ControlMessage>) -> Self {
+        Self {
+            control_tx,
+            publish_acks: Vec::new(),
+            publish_acks_bytes: 0,
+            queued: VecDeque::new(),
+            queued_bytes: 0,
+        }
+    }
+
+    /// Keeps a PUBACK for the end of the burst, unless the burst has grown large.
+    async fn hold(&mut self, ack: PublishAck, bytes: usize) -> Result<(), ReadEnd> {
+        self.publish_acks.push(ack);
+        self.publish_acks_bytes += bytes;
+        if self.publish_acks_bytes > CONTROL_QUEUE_BYTES {
+            self.send_publish_acks().await?;
+        }
+        Ok(())
+    }
+
+    /// Hands the PUBACKs read so far to the write task: one message for the burst, not one each.
+    async fn send_publish_acks(&mut self) -> Result<(), ReadEnd> {
+        let acks = &mut self.publish_acks;
+        let message = match acks.len() {
+            0 => return Ok(()),
+            1 => ControlMessage::PublishAck(acks.remove(0)),
+            // The next burst starts with room for as many.
+            _ => ControlMessage::PublishAcks(std::mem::replace(acks, Vec::with_capacity(acks.len()))),
+        };
+        let bytes = std::mem::take(&mut self.publish_acks_bytes);
+        self.send(message, bytes).await
+    }
+
+    /// Hands over one message, first waiting until the write task has handled enough older ones.
+    async fn send(&mut self, message: ControlMessage, bytes: usize) -> Result<(), ReadEnd> {
+        let channel = self.control_tx;
+        self.keep_newest(channel.max_capacity() - channel.capacity());
+        if self.queued_bytes + bytes > CONTROL_QUEUE_BYTES {
+            while self.queued_bytes + bytes > CONTROL_QUEUE_BYTES && !self.queued.is_empty() {
+                self.keep_newest(self.queued.len() - 1);
+            }
+            // That many free slots: only the messages still counted are left in the channel. A
+            // write task that is gone shows below.
+            let _ = channel.reserve_many(channel.max_capacity() - self.queued.len()).await;
+        }
+        self.queued.push_back(bytes);
+        self.queued_bytes += bytes;
+        send_ack(channel, message).await
+    }
+
+    fn keep_newest(&mut self, count: usize) {
+        while self.queued.len() > count {
+            self.queued_bytes -= self.queued.pop_front().unwrap_or_default();
+        }
+    }
+}
+
+async fn dispatch_control(packet: Packet, wire_len: u32, answers: &mut BrokerAnswers<'_>) -> Result<(), ReadEnd> {
+    // With what it takes decoded, or a flood of small PUBACKs would count for next to nothing.
+    let bytes = wire_len as usize + size_of::<PublishAck>();
     match packet {
         Packet::PingResponse => Ok(()),
         Packet::Disconnect(disconnect) => {
@@ -816,13 +872,9 @@ async fn dispatch_control(
             }
             Err(ReadOutcome::BrokerDisconnect(Box::new(disconnect)).into())
         }
-        Packet::SubscribeAck(ack) => send_ack(control_tx, ControlMessage::SubscribeAck(ack)).await,
-        Packet::UnsubscribeAck(ack) => send_ack(control_tx, ControlMessage::UnsubscribeAck(ack)).await,
-        // Handed over with the rest of the burst: see `send_publish_acks`.
-        Packet::PublishAck(ack) => {
-            publish_acks.push(ack);
-            Ok(())
-        }
+        Packet::SubscribeAck(ack) => answers.send(ControlMessage::SubscribeAck(ack), bytes).await,
+        Packet::UnsubscribeAck(ack) => answers.send(ControlMessage::UnsubscribeAck(ack), bytes).await,
+        Packet::PublishAck(ack) => answers.hold(ack, bytes).await,
         // This client holds no QoS 2 exchange: a PUBREL (one another client left in a resumed
         // session) gets PUBCOMP 0x92 Packet Identifier not found ([MQTT-4.3.3-11], §3.7.2.1).
         Packet::PublishRelease(release) => {
@@ -836,11 +888,9 @@ async fn dispatch_control(
                 properties: Default::default(),
                 reason_string: None,
             };
-            send_ack(
-                control_tx,
-                ControlMessage::RefuseQos2(Packet::PublishComplete(complete)),
-            )
-            .await
+            answers
+                .send(ControlMessage::RefuseQos2(Packet::PublishComplete(complete)), bytes)
+                .await
         }
         // PUBREC and PUBCOMP answer a QoS 2 PUBLISH or PUBREL, which this client never sends.
         Packet::PublishReceived(_) | Packet::PublishComplete(_) => Err(ReadEnd::protocol(
@@ -1242,6 +1292,60 @@ mod tests {
         })
         .await
         .expect("read task");
+    }
+
+    fn puback() -> crate::codec::PublishAck {
+        crate::codec::PublishAck {
+            packet_id: std::num::NonZeroU16::MIN,
+            reason_code: crate::codec::PublishAckReason::Success,
+            properties: Default::default(),
+            reason_string: None,
+        }
+    }
+
+    /// Answers the write task has handled no longer count, although the channel is never empty:
+    /// counting on, a busy connection would one day wait for the write task and stall.
+    #[tokio::test]
+    async fn handled_answers_leave_the_byte_limit() {
+        use futures_util::FutureExt;
+
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let mut answers = super::BrokerAnswers::new(&control_tx);
+        let quarter = super::CONTROL_QUEUE_BYTES / 4;
+        for sent in 0..20 {
+            answers.hold(puback(), quarter).await.expect("held");
+            let handed_over = answers.send_publish_acks().now_or_never();
+            assert!(matches!(handed_over, Some(Ok(()))), "message {sent} waited");
+            if sent > 0 {
+                control_rx.try_recv().expect("the write task is one behind");
+            }
+        }
+        // One is queued; three more fit, the next waits for the oldest.
+        for _ in 0..3 {
+            answers.hold(puback(), quarter).await.expect("held");
+            answers.send_publish_acks().await.expect("fits");
+        }
+        answers.hold(puback(), quarter).await.expect("held");
+        let waiting = answers.send_publish_acks();
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending(), "over the limit");
+        control_rx.try_recv().expect("oldest");
+        assert!(matches!(futures_util::poll!(waiting), std::task::Poll::Ready(Ok(()))));
+    }
+
+    /// PUBACKs kept for the end of a burst count too: 64 large ones would pass the limit together.
+    #[tokio::test]
+    async fn a_burst_of_large_pubacks_is_handed_over_early() {
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let mut answers = super::BrokerAnswers::new(&control_tx);
+        for _ in 0..3 {
+            answers
+                .hold(puback(), super::CONTROL_QUEUE_BYTES / 2)
+                .await
+                .expect("held");
+        }
+        assert!(matches!(control_rx.try_recv(), Ok(super::ControlMessage::PublishAcks(acks)) if acks.len() == 3));
+        assert!(answers.publish_acks.is_empty());
     }
 
     /// A full channel still holds the read task back, and a closed one ends it.

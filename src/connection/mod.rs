@@ -47,9 +47,9 @@ use bytestring::ByteString;
 pub(crate) const COMMAND_CHANNEL_CAPACITY: usize = crate::options::DEFAULT_COMMAND_CHANNEL_CAPACITY.get();
 pub(crate) use ack_deadlines::AckDeadlines;
 pub(crate) use channels::{
-    Abandoned, CONTROL_CHANNEL_CAPACITY, ClientCommand, CommandReceiver, CommandSender, ControlMessage,
-    ControlReceiver, PendingOutboundPublish, PublishReply, PublishTicket, SubscribeReply, UnsubscribeReply,
-    publish_reply,
+    Abandoned, CONTROL_CHANNEL_CAPACITY, CONTROL_QUEUE_BYTES, ClientCommand, CommandReceiver, CommandSender,
+    ControlMessage, ControlReceiver, PendingOutboundPublish, PublishReply, PublishTicket, SubscribeReply,
+    UnsubscribeReply, publish_reply,
 };
 pub use handshake::SessionParams;
 pub(crate) use handshake::validate_will_message;
